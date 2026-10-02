@@ -1,0 +1,84 @@
+# AgentOS 权限清单 — chat-auth 注册核验基准
+#
+# 规则：
+#   - code 格式：{app_id}.{group}.{action}
+#   - 新增权限只追加，不修改或删除已有 code
+#   - effect 默认 allow；如需明确拒绝可设为 deny
+#   - 此文件是权限注册审批、回滚和审计的追溯来源
+
+permissions:
+  # ── Run 管理 ─────────────────────────────────
+  - code: agentos.run.create
+    group_name: run
+    description: 创建 Agent Run
+    effect: allow
+
+  - code: agentos.run.read
+    group_name: run
+    description: 查询 Agent Run 详情与步骤
+    effect: allow
+
+  - code: agentos.run.cancel
+    group_name: run
+    description: 取消正在执行的 Run
+    effect: allow
+
+  # ── Session 管理 ──────────────────────────────
+  - code: agentos.session.create
+    group_name: session
+    description: 创建 Agent Session
+    effect: allow
+
+  - code: agentos.session.read
+    group_name: session
+    description: 查询 Session 及其 Task 列表
+    effect: allow
+
+  - code: agentos.session.archive
+    group_name: session
+    description: 归档 Session（终态操作）
+    effect: allow
+
+  # ── Agent 管理 ────────────────────────────────
+  - code: agentos.agent.create
+    group_name: agent
+    description: 创建 Agent 定义
+    effect: allow
+
+  - code: agentos.agent.update
+    group_name: agent
+    description: 更新 Agent 配置或发布新版本
+    effect: allow
+
+  - code: agentos.agent.read
+    group_name: agent
+    description: 查询 Agent 及其版本列表
+    effect: allow
+
+  - code: agentos.agent.archive
+    group_name: agent
+    description: 归档 Agent（终态操作）
+    effect: allow
+
+  # ── Approval 审批 ─────────────────────────────
+  - code: agentos.approval.decide
+    group_name: approval
+    description: 批准或拒绝人工审批请求
+    effect: allow
+
+  - code: agentos.approval.read
+    group_name: approval
+    description: 查询待审批列表
+    effect: allow
+
+  # ── Artifact 产物 ─────────────────────────────
+  - code: agentos.artifact.read
+    group_name: artifact
+    description: 查询并下载 Task 产物（经访问控制）
+    effect: allow
+
+  # ── Usage 用量 ────────────────────────────────
+  - code: agentos.usage.read
+    group_name: usage
+    description: 查询租户用量统计
+    effect: allow

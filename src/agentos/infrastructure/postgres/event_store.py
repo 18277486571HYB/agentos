@@ -1,0 +1,119 @@
+"""PostgresEventStore：基于 asyncpg 实现 EventStore Port（append-only 事件流）。
+
+规则：
+- 所有 SQL 从 sql/ 目录加载，禁止在 Python 中硬编码 SQL。
+- sequence 在同一事务内由 SELECT MAX(sequence) + 1 计算后传入，保证单调不重复。
+- UNIQUE(session_id, sequence) 约束防止并发乱序写入——约束冲突意味着乐观锁失败。
+- expected_sequence 校验在 Python 侧完成：先查最大序号，不匹配时抛出 OptimisticLockError。
+- 接受 Connection，由 UnitOfWork 统一管理事务。
+- 不引入任何 ORM。
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import asyncpg  # type: ignore[import-untyped]
+
+from agentos.domain.errors import OptimisticLockError
+from agentos.domain.event import AgentEvent, EventType
+
+_SQL_DIR = Path(__file__).parent / "sql"
+
+
+def _load_sql(name: str) -> str:
+    return (_SQL_DIR / name).read_text(encoding="utf-8")
+
+
+_SQL_INSERT = _load_sql("event_insert.sql")
+_SQL_LIST = _load_sql("event_list.sql")
+_SQL_MAX_SEQUENCE = _load_sql("event_max_sequence.sql")
+
+
+def _utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt
+
+
+def _row_to_event(row: asyncpg.Record) -> AgentEvent:
+    raw_payload: Any = row["payload"]
+    payload: dict[str, Any] = (
+        json.loads(raw_payload) if isinstance(raw_payload, str) else (raw_payload or {})
+    )
+    task_id_raw = row["task_id"]
+    return AgentEvent(
+        id=uuid.UUID(str(row["id"])),
+        tenant_id=str(row["tenant_id"]),
+        session_id=uuid.UUID(str(row["session_id"])),
+        task_id=uuid.UUID(str(task_id_raw)) if task_id_raw else None,
+        event_type=EventType(row["event_type"]),
+        payload=payload,
+        schema_version=int(row["schema_version"]),
+        sequence=int(row["sequence"]),
+        step_index=row["step_index"],
+        correlation_id=row["correlation_id"],
+        occurred_at=_utc(row["occurred_at"]) or datetime.now(UTC),
+    )
+
+
+class PostgresEventStore:
+    """asyncpg 实现的 EventStore。接受 Connection，由 UnitOfWork 管理事务。
+
+    sequence 由此类在事务内计算：先 SELECT MAX(sequence)，再 INSERT sequence+1。
+    调用方必须在 UnitOfWork 事务内调用 append()，否则 SELECT+INSERT 不在同一事务，
+    无法保证 sequence 单调性。
+    """
+
+    def __init__(self, conn: asyncpg.Connection) -> None:
+        self._conn = conn
+
+    async def append(
+        self,
+        event: AgentEvent,
+        *,
+        expected_sequence: int | None = None,
+    ) -> AgentEvent:
+        """追加事件到 session 事件流。
+
+        在同一事务内计算下一 sequence；若提供 expected_sequence，
+        则校验当前最大序号，不匹配时抛出 OptimisticLockError。
+        返回携带 sequence 的新不可变副本。
+        """
+        row_seq = await self._conn.fetchrow(_SQL_MAX_SEQUENCE, event.session_id)
+        current_max: int = int(row_seq["max_seq"]) if row_seq else 0
+
+        if expected_sequence is not None and current_max != expected_sequence:
+            raise OptimisticLockError("AgentEvent", str(event.session_id))
+
+        next_sequence = current_max + 1
+        row = await self._conn.fetchrow(
+            _SQL_INSERT,
+            event.id,
+            event.tenant_id,
+            event.session_id,
+            event.task_id,
+            event.event_type.value,
+            json.dumps(event.payload, ensure_ascii=False),
+            event.schema_version,
+            next_sequence,
+            event.step_index,
+            event.correlation_id,
+            event.occurred_at,
+        )
+        return _row_to_event(row)
+
+    async def load_session_events(
+        self,
+        session_id: uuid.UUID,
+        tenant_id: str,
+        *,
+        after_sequence: int | None = None,
+    ) -> list[AgentEvent]:
+        """加载 Session 事件流，可从指定 sequence 后分页加载。"""
+        rows = await self._conn.fetch(_SQL_LIST, session_id, tenant_id, after_sequence)
+        return [_row_to_event(r) for r in rows]

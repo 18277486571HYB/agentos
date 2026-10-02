@@ -1,0 +1,23 @@
+name: agentos-ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - run: uv sync --locked --group dev
+      - run: uv run --locked pre-commit validate-config
+      - run: uv run --locked ruff format --check .
+      - run: uv run --locked ruff check .
+      - run: uv run --locked mypy src
+      - run: uv run --locked pytest tests/unit
+      - run: uv run --locked pytest tests/contract
+      - run: uv run --locked pytest --cov=agentos --cov-branch --cov-report=term-missing

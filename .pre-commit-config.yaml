@@ -1,0 +1,33 @@
+repos:
+  - repo: local
+    hooks:
+      - id: agentos-format
+        name: AgentOS format check
+        entry: uv run --locked ruff format --check .
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: agentos-lint
+        name: AgentOS lint
+        entry: uv run --locked ruff check .
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: agentos-type
+        name: AgentOS type check
+        entry: uv run --locked mypy src
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: agentos-unit
+        name: AgentOS unit tests
+        entry: uv run --locked pytest tests/unit
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: agentos-contract
+        name: AgentOS repository contracts
+        entry: uv run --locked pytest tests/contract
+        language: system
+        pass_filenames: false
+        always_run: true

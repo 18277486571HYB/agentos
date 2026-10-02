@@ -1,0 +1,130 @@
+"""Model Gateway：统一模型调用入口，隔离具体 Provider SDK。
+
+规则：
+- 只依赖 domain/ports.py 中的 ModelGateway Port 和 domain/loop.py 类型。
+- 不直接持有任何 Provider SDK 实例；SDK 通过 Provider Adapter 注入。
+- 供应商错误不向上层暴露内部细节，统一包装为 ExternalDependencyError。
+- 预算检查在调用前完成；token 用量在调用后写入 EventStore（由调用方负责）。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import Any, AsyncIterator
+
+from agentos.domain.errors import DeadlineExceededError, ExternalDependencyError
+from agentos.domain.loop import LoopConfig, ModelMessage, ModelResponse, ToolCall
+
+LOGGER = logging.getLogger(__name__)
+
+
+class ModelGateway:
+    """统一模型推理入口，委托给 Provider Adapter 执行实际调用。
+
+    使用方式：
+        gateway = ModelGateway(adapter=anthropic_adapter)
+        response = await gateway.complete(messages=..., model_config=..., loop_config=...)
+
+    超时：使用 loop_config 中的参数和 asyncio.wait_for 强制截止。
+    重试：可重试错误自动重试，最多 max_retries 次，使用指数退避。
+    """
+
+    _MAX_RETRIES = 3
+    _BASE_DELAY_SECONDS = 1.0
+
+    def __init__(self, adapter: "ProviderAdapter") -> None:
+        self._adapter = adapter
+
+    async def complete(
+        self,
+        *,
+        messages: list[ModelMessage],
+        model_config: dict[str, Any],
+        loop_config: LoopConfig,
+        timeout_seconds: float = 60.0,
+    ) -> ModelResponse:
+        """单次非流式推理，带超时和重试。"""
+        last_exc: Exception | None = None
+
+        for attempt in range(self._MAX_RETRIES):
+            try:
+                response = await asyncio.wait_for(
+                    self._adapter.complete(messages=messages, model_config=model_config),
+                    timeout=timeout_seconds,
+                )
+                return response
+            except asyncio.TimeoutError as exc:
+                raise DeadlineExceededError(
+                    "model_complete", timeout_seconds=timeout_seconds
+                ) from exc
+            except ExternalDependencyError as exc:
+                if not exc.retryable or attempt == self._MAX_RETRIES - 1:
+                    raise
+                last_exc = exc
+                delay = self._BASE_DELAY_SECONDS * (2**attempt)
+                LOGGER.warning(
+                    "模型调用失败，第 %d 次重试，等待 %.1fs",
+                    attempt + 1,
+                    delay,
+                    extra={"model_config": str(model_config)},
+                )
+                await asyncio.sleep(delay)
+            except Exception as exc:
+                # 其他异常不重试，包装后向上抛
+                raise ExternalDependencyError(
+                    service_name="model_provider",
+                    retryable=False,
+                ) from exc
+
+        raise last_exc or ExternalDependencyError("model_provider", retryable=False)
+
+    async def stream_complete(
+        self,
+        *,
+        messages: list[ModelMessage],
+        model_config: dict[str, Any],
+        loop_config: LoopConfig,
+        timeout_seconds: float = 120.0,
+    ) -> AsyncIterator[str]:
+        """流式推理，逐 token 返回 delta 字符串。"""
+        try:
+            async for delta in self._adapter.stream_complete(
+                messages=messages, model_config=model_config
+            ):
+                yield delta
+        except asyncio.TimeoutError as exc:
+            raise DeadlineExceededError(
+                "model_stream_complete", timeout_seconds=timeout_seconds
+            ) from exc
+        except Exception as exc:
+            raise ExternalDependencyError(
+                service_name="model_provider_stream",
+                retryable=False,
+            ) from exc
+
+
+class ProviderAdapter:
+    """Provider SDK 适配器的接口定义（Stub 实现，生产环境替换为真实 SDK）。
+
+    步骤七只提供接口契约；Anthropic / OpenAI 等具体适配器在集成阶段引入。
+    """
+
+    async def complete(
+        self,
+        *,
+        messages: list[ModelMessage],
+        model_config: dict[str, Any],
+    ) -> ModelResponse:
+        """非流式推理接口。"""
+        raise NotImplementedError("ProviderAdapter.complete 未实现")
+
+    async def stream_complete(
+        self,
+        *,
+        messages: list[ModelMessage],
+        model_config: dict[str, Any],
+    ) -> AsyncIterator[str]:  # type: ignore[return]
+        """流式推理接口，逐 token yield delta。"""
+        raise NotImplementedError("ProviderAdapter.stream_complete 未实现")
+        yield  # 使方法成为 AsyncGenerator（类型检查用）

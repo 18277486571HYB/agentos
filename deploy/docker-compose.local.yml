@@ -1,0 +1,77 @@
+name: agentos-local
+
+services:
+  postgres:
+    image: postgres:16.15
+    environment:
+      POSTGRES_DB: agentos
+      POSTGRES_USER: agentos
+      POSTGRES_PASSWORD: ${AGENTOS_LOCAL_POSTGRES_PASSWORD:?local password required}
+    ports:
+      - "127.0.0.1:${AGENTOS_LOCAL_POSTGRES_PORT:-55432}:5432"
+    volumes:
+      - agentos-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agentos -d agentos"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  redis:
+    image: redis:7
+    ports:
+      - "127.0.0.1:${AGENTOS_LOCAL_REDIS_PORT:-56379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  rabbitmq:
+    image: rabbitmq:4.3.6-management
+    environment:
+      RABBITMQ_DEFAULT_USER: agentos
+      RABBITMQ_DEFAULT_PASS: ${AGENTOS_LOCAL_RABBITMQ_PASSWORD:?local password required}
+    ports:
+      - "127.0.0.1:${AGENTOS_LOCAL_RABBITMQ_PORT:-55672}:5672"
+      - "127.0.0.1:${AGENTOS_LOCAL_RABBITMQ_UI_PORT:-15672}:15672"
+    volumes:
+      - agentos-rabbitmq:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  minio:
+    image: quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: agentoslocal
+      MINIO_ROOT_PASSWORD: ${AGENTOS_LOCAL_MINIO_PASSWORD:?local password required}
+    ports:
+      - "127.0.0.1:${AGENTOS_LOCAL_MINIO_PORT:-59000}:9000"
+      - "127.0.0.1:${AGENTOS_LOCAL_MINIO_UI_PORT:-59001}:9001"
+    volumes:
+      - agentos-minio:/data
+
+  model-stub:
+    image: python:3.11.16-slim
+    command: ["python", "/stub/model_stub.py"]
+    volumes:
+      - ./model_stub.py:/stub/model_stub.py:ro
+    environment:
+      AGENTOS_STUB_HOST: "0.0.0.0"
+      AGENTOS_STUB_PORT: "8080"
+    ports:
+      - "127.0.0.1:${AGENTOS_LOCAL_MODEL_PORT:-58080}:8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+volumes:
+  agentos-postgres:
+  agentos-rabbitmq:
+  agentos-minio:

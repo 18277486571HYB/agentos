@@ -1,0 +1,149 @@
+"""TaskApplicationService：Task 提交与查询的应用服务。
+
+规则：
+- 只依赖 domain 层实体、domain/ports.py 中的 Port 和 stdlib。
+- 业务状态变更必须通过 UnitOfWork 提交，保证原子性。
+- 路由层统一通过此服务操作，禁止直接访问 Repository。
+"""
+
+from __future__ import annotations
+
+import uuid
+from typing import TYPE_CHECKING
+
+from agentos.domain.errors import ConflictError, NotFoundError
+from agentos.domain.event import AgentEvent, EventType
+from agentos.domain.session import SessionStatus
+from agentos.domain.task import Task, TaskStatus
+
+if TYPE_CHECKING:
+    from agentos.domain.ports import UnitOfWork
+
+
+class TaskApplicationService:
+    """聚合 Task 提交与查询用例的应用服务。"""
+
+    def __init__(self, uow: UnitOfWork) -> None:
+        self._uow = uow
+
+    async def submit_task(
+        self,
+        *,
+        tenant_id: str,
+        session_id: uuid.UUID,
+        input_message: str,
+    ) -> Task:
+        """向 Session 提交一条 Task；Session 须处于 IDLE 状态。
+
+        创建 Task 后同步写入 TASK_CREATED 事件和 SESSION_RUNNING 状态变更，
+        三者在同一事务内提交，保证一致性。
+        """
+        async with self._uow as uow:
+            session = await uow.sessions.get(session_id, tenant_id)
+            if session is None:
+                raise NotFoundError("Session", str(session_id))
+            if not session.can_accept_task:
+                raise ConflictError(
+                    f"Session {session_id} 当前状态为 {session.status}，无法接受新 Task"
+                )
+
+            task = Task.create(
+                tenant_id=tenant_id,
+                session_id=session_id,
+                input_message=input_message,
+            )
+            await uow.tasks.save(task)
+
+            # 将 Session 状态迁移为 RUNNING
+            running_session = session.with_status(SessionStatus.RUNNING)
+            await uow.sessions.save(running_session)
+
+            # 写入 TASK_CREATED 事件（append-only 事实）
+            event = AgentEvent.create(
+                tenant_id=tenant_id,
+                session_id=session_id,
+                event_type=EventType.TASK_CREATED,
+                task_id=task.id,
+                payload={"input_message": input_message},
+            )
+            await uow.events.append(event)
+
+            await uow.commit()
+        return task
+
+    async def get_task(
+        self,
+        *,
+        tenant_id: str,
+        task_id: uuid.UUID,
+    ) -> Task:
+        """查询 Task；不存在或不属于当前租户时抛出 NotFoundError。"""
+        async with self._uow as uow:
+            task = await uow.tasks.get(task_id, tenant_id)
+        if task is None:
+            raise NotFoundError("Task", str(task_id))
+        return task
+
+    async def list_tasks_by_session(
+        self,
+        *,
+        tenant_id: str,
+        session_id: uuid.UUID,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[Task]:
+        """分页列出 Session 下的 Task，按 created_at 降序。"""
+        async with self._uow as uow:
+            session = await uow.sessions.get(session_id, tenant_id)
+            if session is None:
+                raise NotFoundError("Session", str(session_id))
+            return await uow.tasks.list_by_session(
+                session_id, tenant_id, limit=limit, offset=offset
+            )
+
+    async def cancel_task(
+        self,
+        *,
+        tenant_id: str,
+        task_id: uuid.UUID,
+    ) -> Task:
+        """取消 Task；仅可取消 PENDING / RUNNING / WAITING / PAUSED 状态的 Task。"""
+        async with self._uow as uow:
+            task = await uow.tasks.get(task_id, tenant_id)
+            if task is None:
+                raise NotFoundError("Task", str(task_id))
+            if not task.is_cancellable:
+                raise ConflictError(
+                    f"Task {task_id} 当前状态为 {task.status}，不允许取消"
+                )
+            cancelled = task.with_status(TaskStatus.CANCELLED)
+            await uow.tasks.save(cancelled)
+
+            event = AgentEvent.create(
+                tenant_id=tenant_id,
+                session_id=task.session_id,
+                event_type=EventType.TASK_CANCELLED,
+                task_id=task.id,
+            )
+            await uow.events.append(event)
+            await uow.commit()
+        return cancelled
+
+    async def load_session_events(
+        self,
+        *,
+        tenant_id: str,
+        session_id: uuid.UUID,
+        after_sequence: int | None = None,
+    ) -> list[AgentEvent]:
+        """加载 Session 的事件流，SSE 补发和历史查询使用。
+
+        不校验 Session 归属——事件存储已按 tenant_id 隔离，此方法仅透传查询。
+        """
+        async with self._uow as uow:
+            session = await uow.sessions.get(session_id, tenant_id)
+            if session is None:
+                raise NotFoundError("Session", str(session_id))
+            return await uow.events.load_session_events(
+                session_id, tenant_id, after_sequence=after_sequence
+            )

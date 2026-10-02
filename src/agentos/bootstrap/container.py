@@ -1,0 +1,82 @@
+"""API 进程与 Worker 进程的依赖组装。
+
+ApplicationContainer 是本项目唯一的组合根，由 api_factory（bootstrap 层）在进程启动时填充。
+任何需要访问 service 或 repository 的模块都必须通过容器，禁止自行实例化基础设施对象。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from agentos.application.health import HealthService
+from agentos.bootstrap.config import AppConfig
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from agentos.application.run_repository import RunRepository
+    from agentos.application.run_service import RunApplicationService
+    from agentos.application.context_engine import ContextEngine
+    from agentos.infrastructure.postgres.unit_of_work import PostgresUnitOfWork
+    from agentos.application.ports.context_retriever import ContextRetrieverPort
+    from agentos.application.ports.context_compressor import ContextCompressorPort
+    from agentos.domain.ports import EventStore
+    from agentos.security.ports import PermissionChecker, TokenVerifier
+    from agentos.security.resource_authorization import ResourceAuthorizationService
+
+
+@dataclass(frozen=True, slots=True)
+class ApplicationContainer:
+    """轻量且显式的依赖容器。
+
+    启动时注入实现，测试时可替换为伪实现。
+    run_service 是路由层访问 Run 操作的唯一入口，禁止路由直接持有 run_repository。
+    uow_factory 是步骤四新增的 UnitOfWork 工厂，供后续应用服务获取事务边界。
+    permission_checker 供用例层细粒度平台权限查询使用。
+    resource_authorization 是资源级授权决策的统一入口。
+    context_retriever / context_compressor 是上下文检索与压缩的长生命周期实例。
+    context_engine_factory 接受一个 EventStore，返回已注入 retriever/compressor 的 ContextEngine。
+    """
+
+    config: AppConfig
+    health_service: HealthService
+    run_repository: RunRepository | None = None
+    token_verifier: TokenVerifier | None = None
+    permission_checker: PermissionChecker | None = None
+    resource_authorization: ResourceAuthorizationService | None = None
+    run_service: RunApplicationService | None = None
+    # UnitOfWork 工厂：调用后返回新的 PostgresUnitOfWork 实例，供事务操作使用
+    uow_factory: Callable[[], PostgresUnitOfWork] | None = None
+    context_retriever: ContextRetrieverPort | None = None
+    context_compressor: ContextCompressorPort | None = None
+    # context_engine_factory(event_store) -> ContextEngine；由 AgentLoop/Worker 每次调用时传入
+    # 当前 UoW 事务内的 EventStore，使 ContextEngine 与事务共享连接。
+    context_engine_factory: Callable[[EventStore], ContextEngine] | None = None
+
+
+def build_container(config: AppConfig) -> ApplicationContainer:
+    """组装应用服务；各实现在外部异步初始化后注入，启动阶段均为 None。
+
+    完整注入流程：
+    1. api_factory 创建数据库连接池
+    2. 实例化 JwtVerifier / ChatAuthPermissionChecker
+    3. 实例化 ResourceAuthorizationService(permission_checker)
+    4. 用 ApplicationContainer(...) 替换此容器（不可变，需重建）
+    """
+    config.validate()
+    return ApplicationContainer(
+        config=config,
+        health_service=HealthService(
+            service_name=config.service_name, environment=config.environment
+        ),
+        run_repository=None,
+        token_verifier=None,
+        permission_checker=None,
+        resource_authorization=None,
+        run_service=None,
+        uow_factory=None,
+        context_retriever=None,
+        context_compressor=None,
+        context_engine_factory=None,
+    )

@@ -1,0 +1,175 @@
+"""PluginService：插件上传、安装、卸载和内置插件管理。
+
+流程（无审核模式）：
+  1. 上传插件 manifest → 直接创建 Plugin（状态 ACTIVE，跳过 PENDING_REVIEW）
+  2. 点击安装 → Plugin.install() → 状态 INSTALLED，把 manifest.tools 写入 tool_registry
+  3. 卸载 → Plugin.uninstall() → 状态回到 ACTIVE，tool_registry 条目标记 DISABLED
+
+规则：
+- 只依赖 domain 实体和 UnitOfWork Port。
+- 安装时自动把 manifest 里声明的每个工具写入 tool_registry，runtime_endpoint 来自 manifest.entry_endpoint。
+- 内置插件 tenant_id = '__platform__'，基座启动时自动预装，不可卸载。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import uuid
+from collections.abc import Callable
+from typing import TYPE_CHECKING
+
+from agentos.domain.errors import ConflictError, NotFoundError
+from agentos.domain.plugin import Plugin, PluginManifest, PluginStatus, PluginStatusError
+from agentos.domain.tool import RiskLevel, Tool, ToolSchema, ToolStatus
+
+if TYPE_CHECKING:
+    from agentos.domain.ports import UnitOfWork
+
+
+class PluginService:
+    """插件生命周期管理：上传、安装、卸载、列表。"""
+
+    def __init__(self, uow_factory: Callable[[], "UnitOfWork"]) -> None:
+        self._uow_factory = uow_factory
+
+    async def upload_plugin(
+        self,
+        *,
+        tenant_id: str,
+        manifest_name: str,
+        display_name: str,
+        version: str,
+        description: str,
+        tools: list[dict],
+        required_scopes: list[str],
+        entry_endpoint: str,
+        metadata: dict | None = None,
+    ) -> Plugin:
+        """上传插件 manifest，直接进入 ACTIVE 状态（无审核流程）。
+
+        tools 格式：[{"name": "doc.read", "description": "...", "input_schema": {...}}]
+        """
+        # 计算 manifest_hash
+        manifest_data = json.dumps(
+            {
+                "name": manifest_name,
+                "version": version,
+                "tools": tools,
+                "entry_endpoint": entry_endpoint,
+            },
+            sort_keys=True,
+        ).encode()
+        manifest_hash = hashlib.sha256(manifest_data).hexdigest()
+
+        manifest = PluginManifest(
+            name=manifest_name,
+            display_name=display_name,
+            version=version,
+            description=description,
+            tools=[t["name"] for t in tools],
+            required_scopes=required_scopes,
+            entry_endpoint=entry_endpoint,
+            manifest_hash=manifest_hash,
+        )
+
+        # 直接 ACTIVE，跳过审核，使用专用工厂方法
+        plugin = Plugin.create_active(tenant_id=tenant_id, manifest=manifest, metadata=metadata or {})
+
+        async with self._uow_factory() as uow:
+            existing = await uow.plugins.get_by_name_version(
+                manifest_name, version, tenant_id
+            )
+            if existing is not None:
+                raise ConflictError(
+                    f"插件 {manifest_name!r} v{version} 已存在"
+                )
+            await uow.plugins.save(plugin)
+            await uow.commit()
+
+        return plugin
+
+    async def install_plugin(self, *, plugin_id: uuid.UUID, tenant_id: str) -> Plugin:
+        """安装插件：ACTIVE → INSTALLED，将 manifest 里的工具写入 tool_registry。"""
+        async with self._uow_factory() as uow:
+            plugin = await uow.plugins.get(plugin_id, tenant_id)
+            if plugin is None:
+                raise NotFoundError("Plugin", str(plugin_id))
+
+            try:
+                installed = plugin.install()
+            except PluginStatusError as exc:
+                raise ConflictError(str(exc)) from exc
+
+            await uow.plugins.save(installed)
+
+            # 把 manifest 里的每个工具写入 tool_registry
+            for tool_def in _parse_tools_from_manifest(installed):
+                await uow.tools.save(tool_def)
+
+            await uow.commit()
+
+        return installed
+
+    async def uninstall_plugin(self, *, plugin_id: uuid.UUID, tenant_id: str) -> Plugin:
+        """卸载插件：INSTALLED → ACTIVE，工具标记 DISABLED。"""
+        async with self._uow_factory() as uow:
+            plugin = await uow.plugins.get(plugin_id, tenant_id)
+            if plugin is None:
+                raise NotFoundError("Plugin", str(plugin_id))
+            if plugin.tenant_id == "__platform__":
+                raise ConflictError("内置插件不可卸载")
+
+            try:
+                uninstalled = plugin.uninstall()
+            except PluginStatusError as exc:
+                raise ConflictError(str(exc)) from exc
+
+            await uow.plugins.save(uninstalled)
+
+            # 将该插件的工具标记为 DISABLED
+            for tool_name in plugin.manifest.tools:
+                tool = await uow.tools.get_by_name(tool_name, tenant_id)
+                if tool and tool.status == ToolStatus.ACTIVE:
+                    await uow.tools.save(tool.disable())
+
+            await uow.commit()
+
+        return uninstalled
+
+    async def list_plugins(
+        self,
+        *,
+        tenant_id: str,
+        status: PluginStatus | None = None,
+    ) -> list[Plugin]:
+        """列出租户下的插件，包含平台内置插件。"""
+        async with self._uow_factory() as uow:
+            return await uow.plugins.list_by_tenant(tenant_id, status=status)
+
+    async def get_plugin(self, *, plugin_id: uuid.UUID, tenant_id: str) -> Plugin:
+        """查询单个插件。"""
+        async with self._uow_factory() as uow:
+            plugin = await uow.plugins.get(plugin_id, tenant_id)
+        if plugin is None:
+            raise NotFoundError("Plugin", str(plugin_id))
+        return plugin
+
+
+def _parse_tools_from_manifest(plugin: Plugin) -> list[Tool]:
+    """从 Plugin manifest 构建 Tool 实体列表，供写入 tool_registry。"""
+    tools = []
+    for tool_name in plugin.manifest.tools:
+        tool = Tool.create(
+            tenant_id=plugin.tenant_id,
+            name=tool_name,
+            display_name=tool_name,
+            description=f"由插件 {plugin.manifest.name} 提供",
+            version=plugin.manifest.version,
+            risk_level=RiskLevel.LOW,
+            schema=ToolSchema(input_schema={}, output_schema={}),
+            runtime_endpoint=plugin.manifest.entry_endpoint,
+        )
+        # 直接发布为 ACTIVE
+        tools.append(tool.publish())
+    return tools
