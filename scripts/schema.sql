@@ -1,0 +1,316 @@
+-- AgentOS 数据库 Schema
+-- 从原 Alembic 迁移文件提取，按依赖顺序排列
+-- 首次部署：psql -U postgres -d agentos -f scripts/schema.sql
+-- 已有库只需执行 CREATE TABLE IF NOT EXISTS，不会破坏现有数据
+
+-- ── agent_runs ──────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS agent_runs (
+    id          UUID         PRIMARY KEY,
+    tenant_id   VARCHAR(128) NOT NULL,
+    agent_id    VARCHAR(256) NOT NULL,
+    status      VARCHAR(32)  NOT NULL DEFAULT 'pending',
+    metadata    JSONB        NOT NULL DEFAULT '{}',
+    created_at  TIMESTAMPTZ  NOT NULL,
+    updated_at  TIMESTAMPTZ  NOT NULL,
+    finished_at TIMESTAMPTZ  NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_runs_tenant_status
+    ON agent_runs (tenant_id, status);
+
+-- ── agent_steps ─────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS agent_steps (
+    id            UUID         PRIMARY KEY,
+    run_id        UUID         NOT NULL
+        REFERENCES agent_runs (id) ON DELETE CASCADE,
+    tenant_id     VARCHAR(128) NOT NULL,
+    step_index    INTEGER      NOT NULL,
+    status        VARCHAR(32)  NOT NULL DEFAULT 'pending',
+    created_at    TIMESTAMPTZ  NOT NULL,
+    finished_at   TIMESTAMPTZ  NULL,
+    input_data    TEXT         NULL,
+    output_data   TEXT         NULL,
+    error_message TEXT         NULL,
+    UNIQUE (run_id, step_index)
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_steps_tenant_run
+    ON agent_steps (tenant_id, run_id, step_index);
+
+-- ── tenants ──────────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS tenants (
+    id          UUID         PRIMARY KEY,
+    slug        VARCHAR(128) NOT NULL,
+    name        VARCHAR(256) NOT NULL,
+    status      VARCHAR(32)  NOT NULL DEFAULT 'active',
+    created_at  TIMESTAMPTZ  NOT NULL,
+    updated_at  TIMESTAMPTZ  NOT NULL,
+    UNIQUE (slug)
+);
+
+-- ── agents ───────────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS agents (
+    id          UUID         PRIMARY KEY,
+    tenant_id   VARCHAR(128) NOT NULL,
+    name        VARCHAR(256) NOT NULL,
+    slug        VARCHAR(128) NOT NULL,
+    description TEXT         NOT NULL DEFAULT '',
+    status      VARCHAR(32)  NOT NULL DEFAULT 'draft',
+    created_at  TIMESTAMPTZ  NOT NULL,
+    updated_at  TIMESTAMPTZ  NOT NULL,
+    UNIQUE (tenant_id, slug)
+);
+
+CREATE INDEX IF NOT EXISTS idx_agents_tenant_status
+    ON agents (tenant_id, status);
+
+-- ── agent_versions ────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS agent_versions (
+    id             UUID         PRIMARY KEY,
+    agent_id       UUID         NOT NULL REFERENCES agents (id) ON DELETE CASCADE,
+    tenant_id      VARCHAR(128) NOT NULL,
+    version_number INTEGER      NOT NULL,
+    instructions   TEXT         NOT NULL DEFAULT '',
+    model_config   JSONB        NOT NULL DEFAULT '{}',
+    tool_names     TEXT[]       NOT NULL DEFAULT '{}',
+    skill_names    TEXT[]       NOT NULL DEFAULT '{}',
+    published      BOOLEAN      NOT NULL DEFAULT FALSE,
+    created_at     TIMESTAMPTZ  NOT NULL,
+    UNIQUE (agent_id, version_number)
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_versions_tenant_agent
+    ON agent_versions (tenant_id, agent_id);
+
+-- ── sessions ─────────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS sessions (
+    id               UUID         PRIMARY KEY,
+    tenant_id        VARCHAR(128) NOT NULL,
+    agent_id         UUID         NOT NULL,
+    agent_version_id UUID         NOT NULL,
+    user_id          VARCHAR(256) NOT NULL,
+    title            TEXT         NOT NULL DEFAULT '',
+    status           VARCHAR(32)  NOT NULL DEFAULT 'idle',
+    metadata         JSONB        NOT NULL DEFAULT '{}',
+    created_at       TIMESTAMPTZ  NOT NULL,
+    updated_at       TIMESTAMPTZ  NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_tenant_agent
+    ON sessions (tenant_id, agent_id, created_at DESC);
+
+-- ── tasks ────────────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS tasks (
+    id             UUID         PRIMARY KEY,
+    tenant_id      VARCHAR(128) NOT NULL,
+    session_id     UUID         NOT NULL,
+    agent_run_id   UUID         NULL,
+    status         VARCHAR(32)  NOT NULL DEFAULT 'pending',
+    input_message  TEXT         NOT NULL,
+    output_message TEXT         NULL,
+    error_message  TEXT         NULL,
+    lease_id       TEXT         NULL,
+    metadata       JSONB        NOT NULL DEFAULT '{}',
+    created_at     TIMESTAMPTZ  NOT NULL,
+    updated_at     TIMESTAMPTZ  NOT NULL,
+    finished_at    TIMESTAMPTZ  NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_tenant_session
+    ON tasks (tenant_id, session_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_status_pending
+    ON tasks (status, created_at)
+    WHERE status = 'pending';
+
+-- ── agent_events ──────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS agent_events (
+    id              UUID         PRIMARY KEY,
+    tenant_id       VARCHAR(128) NOT NULL,
+    session_id      UUID         NOT NULL,
+    task_id         UUID         NULL,
+    event_type      VARCHAR(64)  NOT NULL,
+    payload         JSONB        NOT NULL DEFAULT '{}',
+    schema_version  INTEGER      NOT NULL DEFAULT 1,
+    sequence        BIGINT       NOT NULL,
+    step_index      INTEGER      NULL,
+    correlation_id  TEXT         NULL,
+    occurred_at     TIMESTAMPTZ  NOT NULL,
+    UNIQUE (session_id, sequence)
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_events_tenant_session
+    ON agent_events (tenant_id, session_id, sequence);
+
+-- ── approvals ────────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS approvals (
+    id              UUID         PRIMARY KEY,
+    tenant_id       VARCHAR(128) NOT NULL,
+    task_id         UUID         NOT NULL,
+    run_id          UUID         NOT NULL,
+    step_id         UUID         NULL,
+    prompt          TEXT         NOT NULL,
+    status          VARCHAR(32)  NOT NULL DEFAULT 'pending',
+    expires_at      TIMESTAMPTZ  NOT NULL,
+    decided_by      VARCHAR(256) NULL,
+    decision_reason TEXT         NULL,
+    metadata        JSONB        NOT NULL DEFAULT '{}',
+    created_at      TIMESTAMPTZ  NOT NULL,
+    updated_at      TIMESTAMPTZ  NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_approvals_tenant_task_status
+    ON approvals (tenant_id, task_id, status);
+
+-- ── artifacts ────────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS artifacts (
+    id            UUID         PRIMARY KEY,
+    tenant_id     VARCHAR(128) NOT NULL,
+    task_id       UUID         NOT NULL,
+    run_id        UUID         NOT NULL,
+    step_id       UUID         NULL,
+    artifact_type VARCHAR(32)  NOT NULL,
+    display_name  TEXT         NOT NULL,
+    storage_uri   TEXT         NOT NULL,
+    mime_type     VARCHAR(128) NOT NULL,
+    size_bytes    BIGINT       NOT NULL DEFAULT 0,
+    status        VARCHAR(32)  NOT NULL DEFAULT 'pending',
+    metadata      JSONB        NOT NULL DEFAULT '{}',
+    created_at    TIMESTAMPTZ  NOT NULL,
+    updated_at    TIMESTAMPTZ  NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_artifacts_tenant_task
+    ON artifacts (tenant_id, task_id);
+
+-- ── usage_records ────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS usage_records (
+    id                   UUID         PRIMARY KEY,
+    tenant_id            VARCHAR(128) NOT NULL,
+    agent_id             VARCHAR(256) NOT NULL,
+    session_id           UUID         NULL,
+    task_id              UUID         NULL,
+    run_id               UUID         NULL,
+    category             VARCHAR(64)  NOT NULL,
+    quantity             BIGINT       NOT NULL,
+    model_id             VARCHAR(128) NULL,
+    unit_cost_micro_usd  BIGINT       NOT NULL DEFAULT 0,
+    correlation_id       TEXT         NULL,
+    metadata             JSONB        NOT NULL DEFAULT '{}',
+    occurred_at          TIMESTAMPTZ  NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_usage_records_tenant_occurred
+    ON usage_records (tenant_id, occurred_at);
+
+-- ── operations ───────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS operations (
+    operation_id    TEXT         NOT NULL,
+    tenant_id       VARCHAR(128) NOT NULL,
+    category        VARCHAR(128) NOT NULL,
+    intent          TEXT         NOT NULL,
+    status          VARCHAR(32)  NOT NULL DEFAULT 'pending',
+    result_summary  TEXT         NULL,
+    metadata        JSONB        NOT NULL DEFAULT '{}',
+    created_at      TIMESTAMPTZ  NOT NULL,
+    resolved_at     TIMESTAMPTZ  NULL,
+    PRIMARY KEY (operation_id, tenant_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_operations_tenant_status
+    ON operations (tenant_id, status)
+    WHERE status = 'unknown';
+
+-- ── outbox ───────────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS outbox (
+    id               UUID         PRIMARY KEY,
+    topic            VARCHAR(256) NOT NULL,
+    payload          BYTEA        NOT NULL,
+    idempotency_key  TEXT         NOT NULL,
+    tenant_id        VARCHAR(128) NOT NULL,
+    created_at       TIMESTAMPTZ  NOT NULL,
+    delivered_at     TIMESTAMPTZ  NULL,
+    UNIQUE (idempotency_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_outbox_undelivered
+    ON outbox (created_at)
+    WHERE delivered_at IS NULL;
+
+-- ── task_leases ──────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS task_leases (
+    task_id        TEXT         PRIMARY KEY,
+    worker_id      TEXT         NOT NULL,
+    fencing_token  BIGINT       NOT NULL DEFAULT 1,
+    acquired_at    TIMESTAMPTZ  NOT NULL,
+    expires_at     TIMESTAMPTZ  NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_leases_expires_at
+    ON task_leases (expires_at);
+
+-- ── tool_registry ────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS tool_registry (
+    id               UUID         PRIMARY KEY,
+    tenant_id        VARCHAR(128) NOT NULL,
+    name             VARCHAR(256) NOT NULL,
+    display_name     VARCHAR(256) NOT NULL,
+    description      TEXT         NOT NULL DEFAULT '',
+    version          VARCHAR(64)  NOT NULL,
+    status           VARCHAR(32)  NOT NULL DEFAULT 'draft',
+    risk_level       VARCHAR(32)  NOT NULL DEFAULT 'low',
+    input_schema     JSONB        NOT NULL DEFAULT '{}',
+    output_schema    JSONB        NOT NULL DEFAULT '{}',
+    schema_version   VARCHAR(64)  NOT NULL DEFAULT '1.0.0',
+    runtime_endpoint TEXT         NOT NULL DEFAULT '',
+    metadata         JSONB        NOT NULL DEFAULT '{}',
+    created_at       TIMESTAMPTZ  NOT NULL,
+    updated_at       TIMESTAMPTZ  NOT NULL,
+    UNIQUE (tenant_id, name, version)
+);
+
+CREATE INDEX IF NOT EXISTS idx_tool_registry_tenant_status
+    ON tool_registry (tenant_id, status);
+
+-- ── plugins ───────────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS plugins (
+    id             UUID         PRIMARY KEY,
+    tenant_id      VARCHAR(128) NOT NULL,
+    manifest_name  VARCHAR(256) NOT NULL,
+    display_name   VARCHAR(256) NOT NULL,
+    version        VARCHAR(64)  NOT NULL,
+    description    TEXT         NOT NULL DEFAULT '',
+    tools          TEXT[]       NOT NULL DEFAULT '{}',
+    required_scopes TEXT[]      NOT NULL DEFAULT '{}',
+    entry_endpoint TEXT         NOT NULL DEFAULT '',
+    manifest_hash  VARCHAR(128) NOT NULL,
+    status         VARCHAR(32)  NOT NULL DEFAULT 'pending_review',
+    signed_by      VARCHAR(256) NULL,
+    metadata       JSONB        NOT NULL DEFAULT '{}',
+    created_at     TIMESTAMPTZ  NOT NULL,
+    updated_at     TIMESTAMPTZ  NOT NULL,
+    UNIQUE (tenant_id, manifest_name, version)
+);
+
+CREATE INDEX IF NOT EXISTS idx_plugins_tenant_status
+    ON plugins (tenant_id, status);
+
+-- ── skills ────────────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS skills (
+    id           UUID         PRIMARY KEY,
+    tenant_id    VARCHAR(128) NOT NULL,
+    name         VARCHAR(256) NOT NULL,
+    display_name VARCHAR(256) NOT NULL,
+    description  TEXT         NOT NULL DEFAULT '',
+    instructions TEXT         NOT NULL DEFAULT '',
+    tool_names   TEXT[]       NOT NULL DEFAULT '{}',
+    version      VARCHAR(64)  NOT NULL DEFAULT '1.0.0',
+    status       VARCHAR(32)  NOT NULL DEFAULT 'draft',
+    metadata     JSONB        NOT NULL DEFAULT '{}',
+    created_at   TIMESTAMPTZ  NOT NULL,
+    updated_at   TIMESTAMPTZ  NOT NULL,
+    UNIQUE (tenant_id, name, version)
+);
+
+CREATE INDEX IF NOT EXISTS idx_skills_tenant_status
+    ON skills (tenant_id, status);

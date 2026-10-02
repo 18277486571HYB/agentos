@@ -51,7 +51,6 @@ uv run pytest
 uv run ruff format --check .
 uv run ruff check .
 uv run mypy src
-uv run pytest tests/contract
 .\scripts\check.ps1 -Task all
 ```
 
@@ -70,6 +69,22 @@ $env:AGENTOS_ENVIRONMENT = "local"
 uv run python -m agentos.api_main --health-check
 uv run python -m agentos.worker_main --health-check
 ```
+
+## 数据库初始化
+
+表结构统一维护在 `scripts/schema.sql`，使用 `CREATE TABLE IF NOT EXISTS`，可重复执行。
+
+首次或新环境初始化：
+
+```powershell
+# 1. 确保数据库存在
+uv run python _create_db.py
+
+# 2. 建表（需本地安装 psql，或用 Docker exec 执行）
+psql -U postgres -h 127.0.0.1 -d agentos -f scripts/schema.sql
+```
+
+如果本地没有 psql 命令行，也可以直接在 pgAdmin 或 DBeaver 里打开 `scripts/schema.sql` 执行。
 
 当前基线进程入口只负责校验配置和依赖组装。它们尚未实现业务执行、HTTP 路由、Agent Loop、数据库访问或 Tool 执行。
 
