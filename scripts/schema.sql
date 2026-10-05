@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS agents (
     slug        VARCHAR(128) NOT NULL,
     description TEXT         NOT NULL DEFAULT '',
     status      VARCHAR(32)  NOT NULL DEFAULT 'draft',
+    default_for VARCHAR(64)  NULL,
     created_at  TIMESTAMPTZ  NOT NULL,
     updated_at  TIMESTAMPTZ  NOT NULL,
     UNIQUE (tenant_id, slug)
@@ -75,12 +76,32 @@ CREATE TABLE IF NOT EXISTS agent_versions (
     tool_names     TEXT[]       NOT NULL DEFAULT '{}',
     skill_names    TEXT[]       NOT NULL DEFAULT '{}',
     published      BOOLEAN      NOT NULL DEFAULT FALSE,
+    permission_policy JSONB     NOT NULL DEFAULT '{}',
+    memory_config     JSONB     NOT NULL DEFAULT '{}',
+    runtime_policy    JSONB     NOT NULL DEFAULT '{}',
+    input_schema      JSONB     NOT NULL DEFAULT '{}',
+    output_schema     JSONB     NOT NULL DEFAULT '{}',
+    metadata          JSONB     NOT NULL DEFAULT '{}',
+    status            VARCHAR(32) NOT NULL DEFAULT 'draft',
+    published_at      TIMESTAMPTZ NULL,
     created_at     TIMESTAMPTZ  NOT NULL,
     UNIQUE (agent_id, version_number)
 );
 
 CREATE INDEX IF NOT EXISTS idx_agent_versions_tenant_agent
     ON agent_versions (tenant_id, agent_id);
+
+-- Existing installations: extend the original tables without dropping data.
+ALTER TABLE agents ADD COLUMN IF NOT EXISTS default_for VARCHAR(64);
+ALTER TABLE agent_versions ADD COLUMN IF NOT EXISTS permission_policy JSONB NOT NULL DEFAULT '{}';
+ALTER TABLE agent_versions ADD COLUMN IF NOT EXISTS memory_config JSONB NOT NULL DEFAULT '{}';
+ALTER TABLE agent_versions ADD COLUMN IF NOT EXISTS runtime_policy JSONB NOT NULL DEFAULT '{}';
+ALTER TABLE agent_versions ADD COLUMN IF NOT EXISTS input_schema JSONB NOT NULL DEFAULT '{}';
+ALTER TABLE agent_versions ADD COLUMN IF NOT EXISTS output_schema JSONB NOT NULL DEFAULT '{}';
+ALTER TABLE agent_versions ADD COLUMN IF NOT EXISTS metadata JSONB NOT NULL DEFAULT '{}';
+ALTER TABLE agent_versions ADD COLUMN IF NOT EXISTS status VARCHAR(32) NOT NULL DEFAULT 'draft';
+ALTER TABLE agent_versions ADD COLUMN IF NOT EXISTS published_at TIMESTAMPTZ NULL;
+UPDATE agent_versions SET status = 'published' WHERE published = TRUE AND status = 'draft';
 
 -- ── sessions ─────────────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS sessions (

@@ -15,6 +15,7 @@ from agentos.domain.errors import ConflictError, NotFoundError
 from agentos.domain.event import AgentEvent, EventType
 from agentos.domain.session import SessionStatus
 from agentos.domain.task import Task, TaskStatus
+from agentos.worker.message import TaskMessage
 
 if TYPE_CHECKING:
     from agentos.domain.ports import UnitOfWork
@@ -67,6 +68,19 @@ class TaskApplicationService:
                 payload={"input_message": input_message},
             )
             await uow.events.append(event)
+
+            task_message = TaskMessage.for_execute(
+                tenant_id=tenant_id,
+                task_id=str(task.id),
+                session_id=str(session_id),
+                agent_version_id=str(session.agent_version_id),
+            )
+            await uow.outbox.publish(
+                topic="agentos.tasks",
+                payload=task_message.to_bytes(),
+                idempotency_key=task_message.idempotency_key,
+                tenant_id=tenant_id,
+            )
 
             await uow.commit()
         return task

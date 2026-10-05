@@ -21,7 +21,9 @@ from agentos.interface.dto import (
     AgentVersionResponse,
     CreateAgentRequest,
     CreateAgentVersionRequest,
+    EffectiveAgentConfigResponse,
     UpdateAgentStatusRequest,
+    VersionValidationResponse,
 )
 from agentos.security.ports import Principal
 
@@ -87,6 +89,7 @@ async def create_agent(
             name=body.name,
             slug=body.slug,
             description=body.description,
+            default_for=body.default_for,
         )
     except ConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -103,9 +106,12 @@ async def list_agents(
     principal: PrincipalDep,
     request: Request,
     status: AgentStatus | None = Query(None, description="状态过滤：draft / active / archived"),
+    default_for: str | None = Query(None, description="默认用途过滤，例如 playground"),
 ) -> list[AgentResponse]:
     svc = _get_agent_service(request)
-    agents = await svc.list_agents(tenant_id=principal.tenant_id, status=status)
+    agents = await svc.list_agents(
+        tenant_id=principal.tenant_id, status=status, default_for=default_for
+    )
     return [AgentResponse.from_domain(a) for a in agents]
 
 
@@ -186,6 +192,12 @@ async def create_version(
             model_config=body.model_config_data,
             tool_names=body.tool_names,
             skill_names=body.skill_names,
+            permission_policy=body.permission_policy,
+            memory_config=body.memory_config,
+            runtime_policy=body.runtime_policy,
+            input_schema=body.input_schema,
+            output_schema=body.output_schema,
+            metadata=body.metadata,
         )
     except NotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -231,6 +243,7 @@ async def publish_version(
     try:
         version = await svc.publish_version(
             tenant_id=principal.tenant_id,
+            agent_id=agent_id,
             version_id=version_id,
         )
     except NotFoundError as exc:
@@ -238,3 +251,50 @@ async def publish_version(
     except ConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return AgentVersionResponse.from_domain(version)
+
+
+@router.post(
+    "/agents/{agent_id}/versions/{version_id}/validate",
+    summary="校验 AgentVersion",
+    response_model=VersionValidationResponse,
+)
+async def validate_version(
+    agent_id: uuid.UUID,
+    version_id: uuid.UUID,
+    principal: PrincipalDep,
+    request: Request,
+) -> VersionValidationResponse:
+    svc = _get_agent_service(request)
+    try:
+        version = await svc.get_version(tenant_id=principal.tenant_id, version_id=version_id)
+        if version.agent_id != agent_id:
+            raise NotFoundError("AgentVersion", str(version_id))
+        version, errors = await svc.validate_version(
+            tenant_id=principal.tenant_id, version_id=version_id
+        )
+    except NotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return VersionValidationResponse(
+        valid=not errors, errors=errors, version=AgentVersionResponse.from_domain(version)
+    )
+
+
+@router.get(
+    "/agents/{agent_id}/versions/{version_id}/effective-config",
+    summary="获取 AgentVersion 最终生效配置",
+    response_model=EffectiveAgentConfigResponse,
+)
+async def get_effective_config(
+    agent_id: uuid.UUID,
+    version_id: uuid.UUID,
+    principal: PrincipalDep,
+    request: Request,
+) -> EffectiveAgentConfigResponse:
+    svc = _get_agent_service(request)
+    try:
+        config = await svc.effective_config(
+            tenant_id=principal.tenant_id, agent_id=agent_id, version_id=version_id
+        )
+    except NotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return EffectiveAgentConfigResponse.model_validate(config)

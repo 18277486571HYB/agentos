@@ -273,13 +273,14 @@ class TaskLoopRunner:
             version = await u.agents.get_version(session.agent_version_id, tenant_id)
             if version is None:
                 raise ValueError(f"AgentVersion {session.agent_version_id} 不存在")
+        runtime = version.runtime_policy or version.model_config
         loop_config = LoopConfig(
-            max_steps=int(version.model_config.get("max_steps", 20)),
+            max_steps=int(runtime.get("max_steps", 20)),
             max_tokens_per_step=int(
-                version.model_config.get("max_tokens_per_step", _MAX_TOKENS_PER_STEP)
+                runtime.get("max_tokens_per_step", _MAX_TOKENS_PER_STEP)
             ),
             tool_timeout_seconds=float(
-                version.model_config.get("tool_timeout_seconds", 30.0)
+                runtime.get("tool_timeout_seconds", 30.0)
             ),
         )
         return version, loop_config

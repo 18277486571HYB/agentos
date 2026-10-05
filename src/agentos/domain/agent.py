@@ -24,6 +24,12 @@ class AgentStatus(StrEnum):
     ARCHIVED = "archived"    # 归档终态，不可再使用
 
 
+class AgentVersionStatus(StrEnum):
+    DRAFT = "draft"
+    VALIDATED = "validated"
+    PUBLISHED = "published"
+
+
 _TERMINAL_AGENT_STATUSES: frozenset[AgentStatus] = frozenset({AgentStatus.ARCHIVED})
 
 
@@ -41,6 +47,7 @@ class Agent:
     slug: str               # 租户内唯一短标识，URL 安全
     description: str
     status: AgentStatus
+    default_for: str | None
     created_at: datetime
     updated_at: datetime
 
@@ -52,6 +59,7 @@ class Agent:
         name: str,
         slug: str,
         description: str = "",
+        default_for: str | None = None,
     ) -> Agent:
         """工厂方法：创建 DRAFT 状态的新 Agent。"""
         now = datetime.now(UTC)
@@ -62,6 +70,7 @@ class Agent:
             slug=slug,
             description=description,
             status=AgentStatus.DRAFT,
+            default_for=default_for,
             created_at=now,
             updated_at=now,
         )
@@ -82,6 +91,7 @@ class Agent:
             slug=self.slug,
             description=self.description,
             status=status,
+            default_for=self.default_for,
             created_at=self.created_at,
             updated_at=datetime.now(UTC),
         )
@@ -108,8 +118,16 @@ class AgentVersion:
     model_config: dict[str, Any]   # 模型配置，如 {"provider": "openai", "model": "gpt-4o"}
     tool_names: tuple[str, ...]    # 授权工具名称列表，如 ("script.read", "video.generate")
     skill_names: tuple[str, ...]   # 授权 Skill 名称列表
+    permission_policy: dict[str, Any]
+    memory_config: dict[str, Any]
+    runtime_policy: dict[str, Any]
+    input_schema: dict[str, Any]
+    output_schema: dict[str, Any]
+    metadata: dict[str, Any]
     published: bool           # True 表示已发布，配置不可修改
     created_at: datetime
+    status: AgentVersionStatus = AgentVersionStatus.DRAFT
+    published_at: datetime | None = None
 
     @classmethod
     def create(
@@ -122,6 +140,12 @@ class AgentVersion:
         model_config: dict[str, Any] | None = None,
         tool_names: list[str] | None = None,
         skill_names: list[str] | None = None,
+        permission_policy: dict[str, Any] | None = None,
+        memory_config: dict[str, Any] | None = None,
+        runtime_policy: dict[str, Any] | None = None,
+        input_schema: dict[str, Any] | None = None,
+        output_schema: dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> AgentVersion:
         """工厂方法：创建未发布的新版本。"""
         return cls(
@@ -133,8 +157,47 @@ class AgentVersion:
             model_config=model_config or {},
             tool_names=tuple(tool_names or []),
             skill_names=tuple(skill_names or []),
+            permission_policy=permission_policy or {},
+            memory_config=memory_config or {},
+            runtime_policy=runtime_policy or {},
+            input_schema=input_schema or {},
+            output_schema=output_schema or {},
+            metadata=metadata or {},
             published=False,
             created_at=datetime.now(UTC),
+        )
+
+    def validation_errors(self, available_tools: set[str] | None = None) -> list[str]:
+        errors: list[str] = []
+        if not self.instructions.strip():
+            errors.append("instructions 不能为空")
+        if not self.model_config.get("provider"):
+            errors.append("model_config.provider 不能为空")
+        if not self.model_config.get("model"):
+            errors.append("model_config.model 不能为空")
+        if available_tools is not None:
+            errors.extend(
+                f"工具不存在: {name}"
+                for name in self.tool_names
+                if name not in available_tools
+            )
+        max_steps = self.runtime_policy.get("max_steps", 20)
+        if not isinstance(max_steps, int) or max_steps <= 0:
+            errors.append("runtime_policy.max_steps 必须大于 0")
+        return errors
+
+    def mark_validated(self) -> AgentVersion:
+        if self.published:
+            return self
+        return AgentVersion(
+            id=self.id, agent_id=self.agent_id, tenant_id=self.tenant_id,
+            version_number=self.version_number, instructions=self.instructions,
+            model_config=self.model_config, tool_names=self.tool_names,
+            skill_names=self.skill_names, permission_policy=self.permission_policy,
+            memory_config=self.memory_config, runtime_policy=self.runtime_policy,
+            input_schema=self.input_schema, output_schema=self.output_schema,
+            metadata=self.metadata, published=False, created_at=self.created_at,
+            status=AgentVersionStatus.VALIDATED,
         )
 
     def publish(self) -> AgentVersion:
@@ -155,8 +218,28 @@ class AgentVersion:
             model_config=self.model_config,
             tool_names=self.tool_names,
             skill_names=self.skill_names,
+            permission_policy=self.permission_policy,
+            memory_config=self.memory_config,
+            runtime_policy=self.runtime_policy,
+            input_schema=self.input_schema,
+            output_schema=self.output_schema,
+            metadata=self.metadata,
             published=True,
             created_at=self.created_at,
+            status=AgentVersionStatus.PUBLISHED,
+            published_at=datetime.now(UTC),
+        )
+
+    def unpublish(self) -> AgentVersion:
+        return AgentVersion(
+            id=self.id, agent_id=self.agent_id, tenant_id=self.tenant_id,
+            version_number=self.version_number, instructions=self.instructions,
+            model_config=self.model_config, tool_names=self.tool_names,
+            skill_names=self.skill_names, permission_policy=self.permission_policy,
+            memory_config=self.memory_config, runtime_policy=self.runtime_policy,
+            input_schema=self.input_schema, output_schema=self.output_schema,
+            metadata=self.metadata, published=False, created_at=self.created_at,
+            status=AgentVersionStatus.VALIDATED,
         )
 
 

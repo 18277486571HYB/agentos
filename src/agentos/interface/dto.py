@@ -12,7 +12,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from agentos.domain.agent import Agent, AgentStatus, AgentVersion
+from agentos.domain.agent import Agent, AgentStatus, AgentVersion, AgentVersionStatus
 from agentos.domain.run import AgentRun, AgentStep, RunStatus, StepStatus
 from agentos.domain.session import Session, SessionStatus
 from agentos.domain.task import Task, TaskStatus
@@ -166,6 +166,7 @@ class CreateAgentRequest(_BaseDTO):
     name: str = Field(..., min_length=1, max_length=256, description="显示名称")
     slug: str = Field(..., min_length=1, max_length=128, description="URL 安全短标识，租户内唯一")
     description: str = Field(default="", description="描述，可为空")
+    default_for: str | None = Field(default=None, description="平台默认用途标识，例如 playground")
 
 
 class UpdateAgentStatusRequest(_BaseDTO):
@@ -185,6 +186,7 @@ class AgentResponse(_BaseDTO):
     status: AgentStatus = Field(description="当前状态：draft / active / archived")
     created_at: datetime = Field(description="创建时间（UTC）")
     updated_at: datetime = Field(description="最后更新时间（UTC）")
+    default_for: str | None = Field(default=None, description="平台默认用途标识")
 
     @classmethod
     def from_domain(cls, agent: Agent) -> AgentResponse:
@@ -197,6 +199,7 @@ class AgentResponse(_BaseDTO):
             status=agent.status,
             created_at=agent.created_at,
             updated_at=agent.updated_at,
+            default_for=agent.default_for,
         )
 
 
@@ -216,6 +219,12 @@ class CreateAgentVersionRequest(_BaseDTO):
     )
     tool_names: list[str] = Field(default_factory=list, description="授权工具名称列表")
     skill_names: list[str] = Field(default_factory=list, description="授权 Skill 名称列表")
+    permission_policy: dict[str, Any] = Field(default_factory=dict, description="权限策略")
+    memory_config: dict[str, Any] = Field(default_factory=dict, description="记忆配置")
+    runtime_policy: dict[str, Any] = Field(default_factory=dict, description="运行策略")
+    input_schema: dict[str, Any] = Field(default_factory=dict, description="输入协议")
+    output_schema: dict[str, Any] = Field(default_factory=dict, description="输出协议")
+    metadata: dict[str, Any] = Field(default_factory=dict, description="调用方元数据")
 
 
 class AgentVersionResponse(_BaseDTO):
@@ -232,8 +241,16 @@ class AgentVersionResponse(_BaseDTO):
     )
     tool_names: list[str] = Field(description="授权工具名称列表")
     skill_names: list[str] = Field(description="授权 Skill 名称列表")
+    permission_policy: dict[str, Any] = Field(description="权限策略")
+    memory_config: dict[str, Any] = Field(description="记忆配置")
+    runtime_policy: dict[str, Any] = Field(description="运行策略")
+    input_schema: dict[str, Any] = Field(description="输入协议")
+    output_schema: dict[str, Any] = Field(description="输出协议")
+    metadata: dict[str, Any] = Field(description="调用方元数据")
     published: bool = Field(description="是否已发布（发布后配置锁定）")
+    status: AgentVersionStatus = Field(description="版本状态")
     created_at: datetime = Field(description="创建时间（UTC）")
+    published_at: datetime | None = Field(None, description="发布时间（UTC）")
 
     @classmethod
     def from_domain(cls, version: AgentVersion) -> AgentVersionResponse:
@@ -246,9 +263,35 @@ class AgentVersionResponse(_BaseDTO):
             model_config=version.model_config,
             tool_names=list(version.tool_names),
             skill_names=list(version.skill_names),
+            permission_policy=version.permission_policy,
+            memory_config=version.memory_config,
+            runtime_policy=version.runtime_policy,
+            input_schema=version.input_schema,
+            output_schema=version.output_schema,
+            metadata=version.metadata,
             published=version.published,
+            status=version.status,
             created_at=version.created_at,
+            published_at=version.published_at,
         )
+
+
+class VersionValidationResponse(_BaseDTO):
+    valid: bool = Field(description="是否通过校验")
+    errors: list[str] = Field(description="校验错误列表")
+    version: AgentVersionResponse = Field(description="当前版本")
+
+
+class EffectiveAgentConfigResponse(_BaseDTO):
+    agent: dict[str, Any] = Field(description="Agent 身份")
+    version: dict[str, Any] = Field(description="版本身份")
+    model: dict[str, Any] = Field(description="模型配置")
+    instructions: str = Field(description="系统提示词")
+    tools: list[str] = Field(description="工具列表")
+    skills: list[str] = Field(description="技能列表")
+    permissions: dict[str, Any] = Field(description="权限策略")
+    memory: dict[str, Any] = Field(description="记忆配置")
+    runtime: dict[str, Any] = Field(description="运行策略")
 
 
 # ---------------------------------------------------------------------------

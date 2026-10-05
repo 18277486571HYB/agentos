@@ -42,6 +42,8 @@ class SessionApplicationService:
             version = await uow.agents.get_version(agent_version_id, tenant_id)
             if version is None:
                 raise NotFoundError("AgentVersion", str(agent_version_id))
+            if version.agent_id != agent_id:
+                raise NotFoundError("AgentVersion", str(agent_version_id))
             if not version.published:
                 raise ConflictError(
                     f"AgentVersion {agent_version_id} 尚未发布，无法创建 Session"

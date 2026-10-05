@@ -28,7 +28,9 @@ import asyncpg  # type: ignore[import-untyped]
 from agentos.bootstrap.config import AppConfig
 from agentos.infrastructure.postgres.unit_of_work import PostgresUnitOfWork
 from agentos.worker.lease import LeaseRepository
-from agentos.worker.outbox_relay import OutboxRelay, QueueProducer
+from agentos.worker.handlers import TaskHandler
+from agentos.worker.message import TaskMessage
+from agentos.worker.outbox_relay import LocalQueueProducer, OutboxRelay, QueueProducer
 from agentos.worker.recovery import RecoveryScanner
 
 LOGGER = logging.getLogger(__name__)
@@ -58,15 +60,61 @@ async def run_worker(config: AppConfig) -> None:
     queue_producer = _build_queue_producer(config)
     model_gateway = _build_model_gateway(config)
     context_engine_factory, event_indexer = _build_context_adapters(config)
+    tool_executor = _build_tool_executor(config)
+
+    loop_runner = _build_task_loop_runner(
+        uow_factory=_uow_factory,
+        model_gateway=model_gateway,
+        tool_executor=tool_executor,
+        worker_id=worker_id,
+        context_engine_factory=context_engine_factory,
+        event_indexer=event_indexer,
+    )
 
     lease_repo = LeaseRepository(pool)
     outbox_relay = OutboxRelay(pool, queue_producer, poll_interval_seconds=1.0)
     recovery_scanner = RecoveryScanner(pool, _uow_factory, scan_interval_seconds=30.0)
+    handler = TaskHandler(
+        worker_id=worker_id,
+        lease_repo=lease_repo,
+        uow_factory=_uow_factory,
+        loop_runner_factory=lambda: loop_runner,
+    )
 
     background_tasks = [
         asyncio.create_task(outbox_relay.run_forever(), name="outbox-relay"),
         asyncio.create_task(recovery_scanner.run_forever(), name="recovery-scanner"),
     ]
+    consumer_stop = asyncio.Event()
+    if config.rabbitmq_url:
+        from agentos.infrastructure.queue.rabbitmq_consumer import RabbitMQConsumer
+
+        consumer = RabbitMQConsumer(
+            url=config.rabbitmq_url,
+            handler=handler,
+            exchange_name=config.rabbitmq_exchange,
+            queue_name=f"agentos.tasks.{worker_id}",
+            routing_key="agentos.tasks",
+        )
+        background_tasks.append(asyncio.create_task(consumer.run_forever(), name="task-consumer"))
+    else:
+        local_queue = queue_producer
+
+        async def consume_local() -> None:
+            assert isinstance(local_queue, LocalQueueProducer)
+            while not consumer_stop.is_set():
+                try:
+                    payload = await asyncio.wait_for(local_queue.receive(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    continue
+                try:
+                    await handler.handle(TaskMessage.from_bytes(payload))
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    LOGGER.exception("本地 Task 消费失败")
+
+        background_tasks.append(asyncio.create_task(consume_local(), name="local-task-consumer"))
 
     stop_event = asyncio.Event()
 
@@ -84,6 +132,9 @@ async def run_worker(config: AppConfig) -> None:
         LOGGER.info("正在停止 Worker 组件")
         outbox_relay.stop()
         recovery_scanner.stop()
+        consumer_stop.set()
+        if config.rabbitmq_url:
+            consumer.stop()  # type: ignore[union-attr]
 
         try:
             await asyncio.wait_for(
@@ -119,7 +170,42 @@ def _build_queue_producer(config: AppConfig) -> QueueProducer:
     LOGGER.warning(
         "AGENTOS_RABBITMQ_URL 未配置，使用 QueueProducer stub。仅限 local/test 环境。"
     )
-    return QueueProducer()
+    return LocalQueueProducer()
+
+
+def _build_task_loop_runner(
+    *,
+    uow_factory: object,
+    model_gateway: object,
+    tool_executor: object,
+    worker_id: str,
+    context_engine_factory: object,
+    event_indexer: object,
+) -> object:
+    from agentos.runtime.task_loop_runner import TaskLoopRunner
+
+    runner = TaskLoopRunner(
+        uow_factory=uow_factory,  # type: ignore[arg-type]
+        model_gateway=model_gateway,  # type: ignore[arg-type]
+        tool_executor=tool_executor,  # type: ignore[arg-type]
+        worker_id=worker_id,
+    )
+    runner.set_context_adapters(
+        context_engine_factory,  # type: ignore[arg-type]
+        event_indexer,  # type: ignore[arg-type]
+    )
+    return runner
+
+
+def _build_tool_executor(config: AppConfig) -> object:
+    if config.environment not in {"local", "test"}:
+        raise RuntimeError(
+            "生产 Worker 需要注入 GrpcToolWorkerExecutor；请配置工具注册与 capability 依赖"
+        )
+    from agentos.infrastructure.stubs.tool_executor import LocalEchoToolExecutor
+
+    LOGGER.warning("使用 LocalEchoToolExecutor，仅限 local/test 环境")
+    return LocalEchoToolExecutor(environment=config.environment)
 
 
 def _build_context_adapters(config: AppConfig) -> tuple[object, object]:

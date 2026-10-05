@@ -8,6 +8,7 @@ from agentos.domain.agent import (
     AgentAlreadyArchivedError,
     AgentStatus,
     AgentVersion,
+    AgentVersionStatus,
     AgentVersionAlreadyPublishedError,
 )
 from agentos.domain.approval import Approval, ApprovalAlreadyTerminalError, ApprovalStatus
@@ -64,7 +65,7 @@ from agentos.domain.state_machines import (
 __all__ = [
     # Agent
     "Agent", "AgentStatus", "AgentAlreadyArchivedError",
-    "AgentVersion", "AgentVersionAlreadyPublishedError",
+    "AgentVersion", "AgentVersionStatus", "AgentVersionAlreadyPublishedError",
     # Approval
     "Approval", "ApprovalStatus", "ApprovalAlreadyTerminalError",
     # Artifact

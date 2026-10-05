@@ -128,3 +128,28 @@ class QueueProducer:
             "QueueProducer.publish [stub]",
             extra={"topic": topic, "idempotency_key": idempotency_key},
         )
+
+
+class LocalQueueProducer(QueueProducer):
+    """In-process queue used by local/test workers.
+
+    Unlike the historical logging-only stub, this adapter delivers messages to a
+    local consumer so a development worker exercises the same TaskHandler path as
+    the RabbitMQ deployment.
+    """
+
+    def __init__(self) -> None:
+        self._messages: asyncio.Queue[bytes] = asyncio.Queue()
+
+    async def publish(self, *, topic: str, payload: bytes, idempotency_key: str) -> None:
+        await self._messages.put(payload)
+        LOGGER.debug(
+            "Local queue message published",
+            extra={"topic": topic, "idempotency_key": idempotency_key},
+        )
+
+    async def receive(self) -> bytes:
+        return await self._messages.get()
+
+    async def shutdown(self) -> None:
+        """Keep the method compatible with RabbitMQProducer shutdown handling."""

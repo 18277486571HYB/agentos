@@ -16,7 +16,7 @@ from typing import Any
 
 import asyncpg  # type: ignore[import-untyped]
 
-from agentos.domain.agent import Agent, AgentStatus, AgentVersion
+from agentos.domain.agent import Agent, AgentStatus, AgentVersion, AgentVersionStatus
 
 _SQL_DIR = Path(__file__).parent / "sql"
 
@@ -47,6 +47,7 @@ def _row_to_agent(row: asyncpg.Record) -> Agent:
         slug=str(row["slug"]),
         description=str(row["description"]),
         status=AgentStatus(row["status"]),
+        default_for=row.get("default_for") if hasattr(row, "get") else None,
         created_at=_utc(row["created_at"]) or datetime.now(UTC),
         updated_at=_utc(row["updated_at"]) or datetime.now(UTC),
     )
@@ -55,6 +56,9 @@ def _row_to_agent(row: asyncpg.Record) -> Agent:
 def _row_to_version(row: asyncpg.Record) -> AgentVersion:
     raw_mc: Any = row["model_config"]
     mc: dict[str, Any] = json.loads(raw_mc) if isinstance(raw_mc, str) else (raw_mc or {})
+    published = bool(row["published"])
+    status_value = row.get("status") if hasattr(row, "get") else None
+    status = AgentVersionStatus(status_value or ("published" if published else "draft"))
     return AgentVersion(
         id=uuid.UUID(str(row["id"])),
         agent_id=uuid.UUID(str(row["agent_id"])),
@@ -64,9 +68,26 @@ def _row_to_version(row: asyncpg.Record) -> AgentVersion:
         model_config=mc,
         tool_names=tuple(row["tool_names"] or []),
         skill_names=tuple(row["skill_names"] or []),
-        published=bool(row["published"]),
+        permission_policy=_json_object(row, "permission_policy"),
+        memory_config=_json_object(row, "memory_config"),
+        runtime_policy=_json_object(row, "runtime_policy"),
+        input_schema=_json_object(row, "input_schema"),
+        output_schema=_json_object(row, "output_schema"),
+        metadata=_json_object(row, "metadata"),
+        published=published,
         created_at=_utc(row["created_at"]) or datetime.now(UTC),
+        status=status,
+        published_at=_utc(row.get("published_at")) if hasattr(row, "get") else None,
     )
+
+
+def _json_object(row: asyncpg.Record, key: str) -> dict[str, Any]:
+    if not hasattr(row, "get"):
+        return {}
+    raw = row.get(key)
+    if isinstance(raw, str):
+        return json.loads(raw)
+    return dict(raw or {})
 
 
 class PostgresAgentRepository:
@@ -91,6 +112,7 @@ class PostgresAgentRepository:
             agent.status.value,
             agent.created_at,
             agent.updated_at,
+            agent.default_for,
         )
 
     async def list_agents(
@@ -122,7 +144,15 @@ class PostgresAgentRepository:
             json.dumps(version.model_config, ensure_ascii=False),
             list(version.tool_names),
             list(version.skill_names),
+            json.dumps(version.permission_policy, ensure_ascii=False),
+            json.dumps(version.memory_config, ensure_ascii=False),
+            json.dumps(version.runtime_policy, ensure_ascii=False),
+            json.dumps(version.input_schema, ensure_ascii=False),
+            json.dumps(version.output_schema, ensure_ascii=False),
+            json.dumps(version.metadata, ensure_ascii=False),
             version.published,
+            version.status.value,
+            version.published_at,
             version.created_at,
         )
 

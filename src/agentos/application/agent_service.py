@@ -38,6 +38,7 @@ class AgentApplicationService:
         name: str,
         slug: str,
         description: str = "",
+        default_for: str | None = None,
     ) -> Agent:
         """创建 DRAFT 状态的新 Agent；同租户 slug 冲突时抛出 ConflictError。"""
         agent = Agent.create(
@@ -45,6 +46,7 @@ class AgentApplicationService:
             name=name,
             slug=slug,
             description=description,
+            default_for=default_for,
         )
         async with self._uow as uow:
             try:
@@ -72,10 +74,14 @@ class AgentApplicationService:
         *,
         tenant_id: str,
         status: AgentStatus | None = None,
+        default_for: str | None = None,
     ) -> list[Agent]:
-        """列出租户下所有 Agent，可按状态过滤。"""
+        """列出租户下所有 Agent，可按状态和默认用途过滤。"""
         async with self._uow as uow:
-            return await uow.agents.list_agents(tenant_id=tenant_id, status=status)
+            agents = await uow.agents.list_agents(tenant_id=tenant_id, status=status)
+        if default_for is not None:
+            agents = [agent for agent in agents if agent.default_for == default_for]
+        return agents
 
     async def update_agent_status(
         self,
@@ -108,6 +114,12 @@ class AgentApplicationService:
         model_config: dict[str, Any] | None = None,
         tool_names: list[str] | None = None,
         skill_names: list[str] | None = None,
+        permission_policy: dict[str, Any] | None = None,
+        memory_config: dict[str, Any] | None = None,
+        runtime_policy: dict[str, Any] | None = None,
+        input_schema: dict[str, Any] | None = None,
+        output_schema: dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> AgentVersion:
         """在指定 Agent 下创建未发布版本；Agent 须属于当前租户且未归档。"""
         async with self._uow as uow:
@@ -129,6 +141,12 @@ class AgentApplicationService:
                 model_config=model_config,
                 tool_names=tool_names,
                 skill_names=skill_names,
+                permission_policy=permission_policy,
+                memory_config=memory_config,
+                runtime_policy=runtime_policy,
+                input_schema=input_schema,
+                output_schema=output_schema,
+                metadata=metadata,
             )
             await uow.agents.save_version(version)
             await uow.commit()
@@ -164,6 +182,7 @@ class AgentApplicationService:
         self,
         *,
         tenant_id: str,
+        agent_id: uuid.UUID | None = None,
         version_id: uuid.UUID,
     ) -> AgentVersion:
         """发布 AgentVersion，配置锁定不可修改；已发布时抛出 ConflictError。"""
@@ -171,11 +190,64 @@ class AgentApplicationService:
             version = await uow.agents.get_version(version_id, tenant_id)
             if version is None:
                 raise NotFoundError("AgentVersion", str(version_id))
+            if agent_id is not None and version.agent_id != agent_id:
+                raise NotFoundError("AgentVersion", str(version_id))
             if version.published:
                 raise ConflictError(
                     f"AgentVersion {version_id}（v{version.version_number}）已发布，不可重复发布"
                 )
+            available: set[str] | None = None
+            if version.tool_names:
+                tools = await uow.tools.list_by_names(list(version.tool_names), tenant_id)
+                available = {tool.name for tool in tools}
+            errors = version.validation_errors(available)
+            if errors:
+                raise ConflictError("版本校验失败: " + "; ".join(errors))
             published = version.publish()
             await uow.agents.save_version(published)
             await uow.commit()
         return published
+
+    async def validate_version(
+        self, *, tenant_id: str, version_id: uuid.UUID
+    ) -> tuple[AgentVersion, list[str]]:
+        async with self._uow as uow:
+            version = await uow.agents.get_version(version_id, tenant_id)
+            if version is None:
+                raise NotFoundError("AgentVersion", str(version_id))
+            available: set[str] | None = None
+            if version.tool_names:
+                tools = await uow.tools.list_by_names(list(version.tool_names), tenant_id)
+                available = {tool.name for tool in tools}
+            errors = version.validation_errors(available)
+            if errors:
+                return version, errors
+            validated = version.mark_validated()
+            await uow.agents.save_version(validated)
+            await uow.commit()
+            return validated, []
+
+    async def effective_config(
+        self, *, tenant_id: str, agent_id: uuid.UUID, version_id: uuid.UUID
+    ) -> dict[str, Any]:
+        async with self._uow as uow:
+            agent = await uow.agents.get_agent(agent_id, tenant_id)
+            version = await uow.agents.get_version(version_id, tenant_id)
+        if agent is None:
+            raise NotFoundError("Agent", str(agent_id))
+        if version is None or version.agent_id != agent_id:
+            raise NotFoundError("AgentVersion", str(version_id))
+        return {
+            "agent": {"id": str(agent.id), "name": agent.name, "slug": agent.slug},
+            "version": {
+                "id": str(version.id), "versionNumber": version.version_number,
+                "published": version.published, "status": version.status,
+            },
+            "model": version.model_config,
+            "instructions": version.instructions,
+            "tools": list(version.tool_names),
+            "skills": list(version.skill_names),
+            "permissions": version.permission_policy,
+            "memory": version.memory_config,
+            "runtime": version.runtime_policy,
+        }
