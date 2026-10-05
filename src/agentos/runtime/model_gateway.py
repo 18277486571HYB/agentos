@@ -40,6 +40,7 @@ class ModelGateway:
         self,
         *,
         messages: list[ModelMessage],
+        tools: list[Any],
         model_config: dict[str, Any],
         loop_config: LoopConfig,
         timeout_seconds: float = 60.0,
@@ -50,7 +51,11 @@ class ModelGateway:
         for attempt in range(self._MAX_RETRIES):
             try:
                 response = await asyncio.wait_for(
-                    self._adapter.complete(messages=messages, model_config=model_config),
+                    self._adapter.complete(
+                        messages=messages,
+                        tools=tools,
+                        model_config=model_config,
+                    ),
                     timeout=timeout_seconds,
                 )
                 return response
@@ -105,15 +110,13 @@ class ModelGateway:
 
 
 class ProviderAdapter:
-    """Provider SDK 适配器的接口定义（Stub 实现，生产环境替换为真实 SDK）。
-
-    步骤七只提供接口契约；Anthropic / OpenAI 等具体适配器在集成阶段引入。
-    """
+    """Provider SDK 适配器接口；具体实现由基础设施层注入。"""
 
     async def complete(
         self,
         *,
         messages: list[ModelMessage],
+        tools: list[Any],
         model_config: dict[str, Any],
     ) -> ModelResponse:
         """非流式推理接口。"""

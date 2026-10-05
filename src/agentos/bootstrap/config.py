@@ -36,7 +36,7 @@ class AppConfig:
     database_pool_max: int = _DEFAULT_DATABASE_POOL_MAX
     # ── chat-auth / JWT 认证 ──────────────────────────────────────────────
     chat_auth_url: str = ""
-    """chat-auth HTTP 服务地址，如 http://chat-auth:8081；local/test 环境可留空使用 Stub。"""
+    """chat-auth HTTP 服务地址，如 http://chat-auth:8081。"""
     jwks_url: str = ""
     """JWKS 端点；留空时从 chat_auth_url 推导为 {chat_auth_url}/.well-known/jwks.json。"""
     jwt_issuer: str = ""
@@ -56,7 +56,7 @@ class AppConfig:
     """AI 中台 gRPC 是否启用 TLS/mTLS；local/test 环境可设为 False。"""
     # ── RabbitMQ 消息队列 ────────────────────────────────────────────────
     rabbitmq_url: str = ""
-    """RabbitMQ AMQP 连接 URL，如 amqp://user:pass@rabbitmq:5672/。local/test 可留空使用 Stub。"""
+    """RabbitMQ AMQP 连接 URL，如 amqp://user:pass@rabbitmq:5672/。"""
     rabbitmq_exchange: str = "agentos.tasks"
     """AgentOS 使用的 RabbitMQ 交换机名称。"""
     # ── Elasticsearch 历史检索 ───────────────────────────────────────────

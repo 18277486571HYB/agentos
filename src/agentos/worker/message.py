@@ -58,7 +58,6 @@ class TaskMessage:
         tenant_id: str,
         task_id: str,
         session_id: str,
-        agent_version_id: str,
     ) -> TaskMessage:
         """构造执行 Task 的消息；idempotency_key 绑定到 task_id。"""
         return cls(
@@ -68,7 +67,6 @@ class TaskMessage:
             action=TaskAction.EXECUTE_TASK,
             payload={
                 "session_id": session_id,
-                "agent_version_id": agent_version_id,
             },
             idempotency_key=f"execute:{task_id}",
         )

@@ -3,14 +3,6 @@
 对外暴露所有核心类型，基础设施层和应用层通过此包导入，不直接访问子模块。
 """
 
-from agentos.domain.agent import (
-    Agent,
-    AgentAlreadyArchivedError,
-    AgentStatus,
-    AgentVersion,
-    AgentVersionStatus,
-    AgentVersionAlreadyPublishedError,
-)
 from agentos.domain.approval import Approval, ApprovalAlreadyTerminalError, ApprovalStatus
 from agentos.domain.artifact import Artifact, ArtifactAlreadyTerminalError, ArtifactStatus, ArtifactType
 from agentos.domain.errors import (
@@ -33,7 +25,6 @@ from agentos.domain.errors import (
 from agentos.domain.event import AgentEvent, EventType
 from agentos.domain.loop import LoopConfig, MessageRole, ModelMessage, ModelResponse, ToolCall, ToolResult
 from agentos.domain.ports import (
-    AgentRepository,
     ApprovalRepository,
     ArtifactRepository,
     CapabilityIssuer,
@@ -63,9 +54,6 @@ from agentos.domain.state_machines import (
 )
 
 __all__ = [
-    # Agent
-    "Agent", "AgentStatus", "AgentAlreadyArchivedError",
-    "AgentVersion", "AgentVersionStatus", "AgentVersionAlreadyPublishedError",
     # Approval
     "Approval", "ApprovalStatus", "ApprovalAlreadyTerminalError",
     # Artifact
@@ -80,7 +68,7 @@ __all__ = [
     # Loop
     "LoopConfig", "MessageRole", "ModelMessage", "ModelResponse", "ToolCall", "ToolResult",
     # Ports
-    "Clock", "IdGenerator", "TenantRepository", "AgentRepository", "SessionRepository",
+    "Clock", "IdGenerator", "TenantRepository", "SessionRepository",
     "TaskRepository", "RunRepository", "EventStore", "ApprovalRepository",
     "ArtifactRepository", "UsageRepository", "UnitOfWork", "OutboxPort",
     "ModelGateway", "ToolExecutor", "CapabilityIssuer",

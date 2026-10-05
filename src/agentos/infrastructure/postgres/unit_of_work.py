@@ -14,7 +14,6 @@ from types import TracebackType
 import asyncpg  # type: ignore[import-untyped]
 
 from agentos.infrastructure.postgres.plugin_repository import PostgresPluginRepository
-from agentos.infrastructure.postgres.agent_repository import PostgresAgentRepository
 from agentos.infrastructure.postgres.approval_repository import PostgresApprovalRepository
 from agentos.infrastructure.postgres.artifact_repository import PostgresArtifactRepository
 from agentos.infrastructure.postgres.event_store import PostgresEventStore
@@ -41,7 +40,6 @@ class PostgresUnitOfWork:
         # 以下属性在 __aenter__ 后可用
         self._conn: asyncpg.Connection  # type: ignore[type-arg]
         self.tenants: PostgresTenantRepository
-        self.agents: PostgresAgentRepository
         self.sessions: PostgresSessionRepository
         self.tasks: PostgresTaskRepository
         self.runs: PostgresRunRepository
@@ -58,7 +56,6 @@ class PostgresUnitOfWork:
         await self._conn.execute("BEGIN")
         # 所有 Repository 共享同一 Connection，保证事务原子性
         self.tenants = PostgresTenantRepository(self._conn)
-        self.agents = PostgresAgentRepository(self._conn)
         self.sessions = PostgresSessionRepository(self._conn)
         self.tasks = PostgresTaskRepository(self._conn)
         self.runs = PostgresRunRepository(conn=self._conn)

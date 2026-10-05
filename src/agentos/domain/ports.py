@@ -12,7 +12,6 @@ import uuid
 from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
 
-from agentos.domain.agent import Agent, AgentVersion
 from agentos.domain.approval import Approval
 from agentos.domain.artifact import Artifact
 from agentos.domain.event import AgentEvent
@@ -77,35 +76,6 @@ class TenantRepository(Protocol):
 
 
 @runtime_checkable
-class AgentRepository(Protocol):
-    """Agent 与 AgentVersion 持久化端口。"""
-
-    async def get_agent(self, agent_id: uuid.UUID, tenant_id: str) -> Agent | None:
-        """按 ID 查询 Agent；不存在或不属于该租户时返回 None。"""
-        ...
-
-    async def save_agent(self, agent: Agent) -> None:
-        """新增或更新 Agent（幂等）。"""
-        ...
-
-    async def get_version(
-        self, version_id: uuid.UUID, tenant_id: str
-    ) -> AgentVersion | None:
-        """按 ID 查询 AgentVersion；不存在或不属于该租户时返回 None。"""
-        ...
-
-    async def save_version(self, version: AgentVersion) -> None:
-        """新增或更新 AgentVersion（幂等）。"""
-        ...
-
-    async def list_versions(
-        self, agent_id: uuid.UUID, tenant_id: str
-    ) -> list[AgentVersion]:
-        """列出 Agent 的所有版本，按 version_number 升序。"""
-        ...
-
-
-@runtime_checkable
 class SessionRepository(Protocol):
     """Session 持久化端口。"""
 
@@ -117,15 +87,14 @@ class SessionRepository(Protocol):
         """新增或更新 Session（幂等）。"""
         ...
 
-    async def list_by_agent(
+    async def list_by_tenant(
         self,
-        agent_id: uuid.UUID,
         tenant_id: str,
         *,
         limit: int = 50,
         offset: int = 0,
     ) -> list[Session]:
-        """分页列出 Agent 下的 Session，按 created_at 降序。"""
+        """分页列出租户下的 Session，按 created_at 降序。"""
         ...
 
 
@@ -346,7 +315,6 @@ class UnitOfWork(Protocol):
     """
 
     tenants: TenantRepository
-    agents: AgentRepository
     sessions: SessionRepository
     tasks: TaskRepository
     runs: RunRepository
@@ -454,4 +422,3 @@ class CapabilityIssuer(Protocol):
     ) -> str:
         """颁发能力凭证，返回不透明的凭证字符串；失败时抛出 ExternalDependencyError。"""
         ...
-

@@ -28,18 +28,6 @@ class SessionRepository(Protocol):
         """按租户和 ID 查询 Session；不存在时返回 None。"""
         ...
 
-    async def list_by_agent(
-        self,
-        *,
-        tenant_id: str,
-        agent_id: uuid.UUID,
-        status: SessionStatus | None = None,
-        limit: int = 50,
-        offset: int = 0,
-    ) -> list[Session]:
-        """列出指定 Agent 下的 Session，可按状态过滤；按 created_at 降序。"""
-        ...
-
     async def update_status(
         self,
         *,

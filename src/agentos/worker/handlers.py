@@ -257,7 +257,6 @@ class TaskHandler:
                 tenant_id=tenant_id,
                 task_id=str(task_id),
                 session_id=str(task.session_id),
-                agent_version_id="",  # Worker 执行时从 Session 读取
             )
             await u.outbox.publish(
                 topic="agentos.tasks",

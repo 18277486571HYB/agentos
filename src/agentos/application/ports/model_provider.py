@@ -27,9 +27,7 @@ class ModelContextLengthError(ModelProviderError):
 class ModelProviderPort(Protocol):
     """从消息历史生成模型响应的 Port 接口。
 
-    实现者：
-    - 生产环境：OpenAIModelProvider、AnthropicModelProvider 等（Infrastructure 层）。
-    - 本地开发/测试：LocalEchoModelProvider stub。
+    实现者：由 Infrastructure 层注入真实模型 Provider。
     """
 
     async def complete(

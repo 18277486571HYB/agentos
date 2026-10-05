@@ -2,7 +2,7 @@
 
 覆盖：
 - 错误签名、过期 Token、错误 audience、错误 issuer、格式非法
-- JWKS 轮换（通过 LocalDevTokenVerifier Stub 替代）
+- 认证依赖注入和 fail-closed 行为
 - 机器凭证令牌（is_machine=True）
 - TenantContext 跨租户拒绝
 - AuthContextDep fail closed 场景
@@ -30,8 +30,22 @@ from agentos.security.ports import (
     ResourceAuthorization,
     TenantContext,
 )
-from agentos.security.stub import LocalDevTokenVerifier
 from agentos.security.chat_auth import TenantContextFactory, _parse_permissions
+
+
+class _TestTokenVerifier:
+    """测试专用令牌解析器；产品运行时不提供本地认证替身。"""
+
+    def __init__(self, environment: str = "test") -> None:
+        self.environment = environment
+
+    async def verify(self, token: str) -> Principal:
+        if self.environment not in {"local", "test"}:
+            raise AuthenticationError("test verifier disabled")
+        parts = token.split(":", 1)
+        if len(parts) != 2 or not all(parts):
+            raise AuthenticationError("invalid test token")
+        return Principal(tenant_id=parts[0], user_id=parts[1])
 
 
 # ──────────────────────────────────────────────
@@ -91,13 +105,13 @@ def test_app_identity_inactive() -> None:
 
 
 # ──────────────────────────────────────────────
-# LocalDevTokenVerifier Stub
+# TestTokenVerifier
 # ──────────────────────────────────────────────
 
 
 @pytest.mark.asyncio
 async def test_local_dev_verifier_valid_token() -> None:
-    verifier = LocalDevTokenVerifier(environment="local")
+    verifier = _TestTokenVerifier(environment="local")
     principal = await verifier.verify("tenant-demo:user-001")
     assert principal.tenant_id == "tenant-demo"
     assert principal.user_id == "user-001"
@@ -105,21 +119,21 @@ async def test_local_dev_verifier_valid_token() -> None:
 
 @pytest.mark.asyncio
 async def test_local_dev_verifier_invalid_format_raises() -> None:
-    verifier = LocalDevTokenVerifier(environment="local")
+    verifier = _TestTokenVerifier(environment="local")
     with pytest.raises(AuthenticationError):
         await verifier.verify("badtoken")
 
 
 @pytest.mark.asyncio
 async def test_local_dev_verifier_rejects_non_local_env() -> None:
-    verifier = LocalDevTokenVerifier(environment="production")
+    verifier = _TestTokenVerifier(environment="production")
     with pytest.raises(AuthenticationError):
         await verifier.verify("tenant-demo:user-001")
 
 
 @pytest.mark.asyncio
 async def test_local_dev_verifier_empty_token_raises() -> None:
-    verifier = LocalDevTokenVerifier(environment="local")
+    verifier = _TestTokenVerifier(environment="local")
     with pytest.raises(AuthenticationError):
         await verifier.verify("")
 
@@ -161,7 +175,7 @@ def test_extract_bearer_token_empty_credential_raises() -> None:
 
 @pytest.mark.asyncio
 async def test_build_auth_context_populates_fields() -> None:
-    verifier = LocalDevTokenVerifier(environment="local")
+    verifier = _TestTokenVerifier(environment="local")
     ctx = await build_auth_context("tenant-demo:user-001", verifier=verifier)
     assert ctx.principal.tenant_id == "tenant-demo"
     assert ctx.tenant_context.tenant_id == "tenant-demo"
@@ -170,7 +184,7 @@ async def test_build_auth_context_populates_fields() -> None:
 
 @pytest.mark.asyncio
 async def test_build_auth_context_propagates_error() -> None:
-    verifier = LocalDevTokenVerifier(environment="local")
+    verifier = _TestTokenVerifier(environment="local")
     with pytest.raises(AuthenticationError):
         await build_auth_context("badtoken", verifier=verifier)
 
@@ -182,7 +196,7 @@ async def test_build_auth_context_propagates_error() -> None:
 
 @pytest.mark.asyncio
 async def test_auth_context_dep_require_valid() -> None:
-    verifier = LocalDevTokenVerifier(environment="local")
+    verifier = _TestTokenVerifier(environment="local")
     ctx = await build_auth_context("tenant-demo:user-001", verifier=verifier)
     result = AuthContextDep.require(ctx)
     assert result is ctx

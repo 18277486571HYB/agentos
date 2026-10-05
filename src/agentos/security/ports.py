@@ -117,9 +117,7 @@ class AuthorizationError(Exception):
 class TokenVerifier(Protocol):
     """从原始 Bearer Token 解析并验证 Principal 的端口接口。
 
-    实现者：
-    - 生产环境由 ChatAuthTokenVerifier 实现（JWKS 验证 + chat-auth HTTP 权限查询）。
-    - 本地开发使用 LocalDevTokenVerifier stub（见 security/stub.py）。
+    实现者：生产环境由 JwtVerifier 实现；测试通过依赖注入提供测试替身。
     """
 
     async def verify(self, token: str) -> Principal:

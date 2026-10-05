@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import uuid
+from typing import Any
 from typing import TYPE_CHECKING
 
 from agentos.domain.errors import ConflictError, NotFoundError
@@ -27,37 +28,31 @@ class SessionApplicationService:
         self,
         *,
         tenant_id: str,
-        agent_id: uuid.UUID,
-        agent_version_id: uuid.UUID,
+        config: dict[str, Any],
         user_id: str,
         title: str = "",
     ) -> Session:
-        """创建 IDLE 状态的新 Session；Agent 和版本须属于当前租户且已发布。"""
+        """创建 IDLE 状态的新通用 Agent Session。"""
+        self._validate_config(config)
         async with self._uow as uow:
-            # 校验 Agent 归属
-            agent = await uow.agents.get_agent(agent_id, tenant_id)
-            if agent is None:
-                raise NotFoundError("Agent", str(agent_id))
-            # 校验 AgentVersion 归属与发布状态
-            version = await uow.agents.get_version(agent_version_id, tenant_id)
-            if version is None:
-                raise NotFoundError("AgentVersion", str(agent_version_id))
-            if version.agent_id != agent_id:
-                raise NotFoundError("AgentVersion", str(agent_version_id))
-            if not version.published:
-                raise ConflictError(
-                    f"AgentVersion {agent_version_id} 尚未发布，无法创建 Session"
-                )
             session = Session.create(
                 tenant_id=tenant_id,
-                agent_id=agent_id,
-                agent_version_id=agent_version_id,
+                config=config,
                 user_id=user_id,
                 title=title,
             )
             await uow.sessions.save(session)
             await uow.commit()
         return session
+
+    @staticmethod
+    def _validate_config(config: dict[str, Any]) -> None:
+        model = config.get("model_config") or {}
+        if not isinstance(model, dict) or not model.get("provider") or not model.get("model"):
+            raise ConflictError("config.model_config 必须包含 provider 和 model")
+        tools = config.get("tool_names", [])
+        if not isinstance(tools, list) or any(not isinstance(name, str) or not name for name in tools):
+            raise ConflictError("config.tool_names 必须是非空字符串列表")
 
     async def get_session(
         self,
@@ -76,15 +71,12 @@ class SessionApplicationService:
         self,
         *,
         tenant_id: str,
-        agent_id: uuid.UUID,
         limit: int = 50,
         offset: int = 0,
     ) -> list[Session]:
-        """分页列出 Agent 下的 Session，按 created_at 降序。"""
+        """分页列出当前租户的 Session，按 created_at 降序。"""
         async with self._uow as uow:
-            return await uow.sessions.list_by_agent(
-                agent_id, tenant_id, limit=limit, offset=offset
-            )
+            return await uow.sessions.list_by_tenant(tenant_id, limit=limit, offset=offset)
 
     async def update_session_status(
         self,

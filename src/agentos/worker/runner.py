@@ -1,16 +1,14 @@
 """Worker 进程主入口：组装并启动所有 Worker 组件。
 
 组件：
-- OutboxRelay：轮询 outbox 表并投递消息到 Queue（RabbitMQ 或 Stub）
+- OutboxRelay：轮询 outbox 表并投递消息到 RabbitMQ
 - RecoveryScanner：扫描超时租约和 UNKNOWN Operation
 
-Queue 适配器选择：
-- AGENTOS_RABBITMQ_URL 已配置时使用真实 RabbitMQProducer
-- 未配置时（local/test）使用 QueueProducer stub（只打日志，不真正发消息）
+Queue 适配器：
+- 必须配置 AGENTOS_RABBITMQ_URL，使用真实 RabbitMQProducer
 
-Model Gateway 适配器选择：
-- AGENTOS_AI_PLATFORM_GRPC_ENDPOINT 已配置时使用 AIPlatformProviderAdapter（gRPC 调用 AI 中台）
-- 未配置时（local/test）使用 LocalEchoModelProvider stub
+Model Gateway 适配器：
+- 必须配置 AGENTOS_AI_PLATFORM_GRPC_ENDPOINT，使用 AIPlatformProviderAdapter
 
 优雅停止：捕获 SIGTERM/SIGINT，停止所有组件，等待活跃 Task 完成或超时后退出。
 """
@@ -30,7 +28,7 @@ from agentos.infrastructure.postgres.unit_of_work import PostgresUnitOfWork
 from agentos.worker.lease import LeaseRepository
 from agentos.worker.handlers import TaskHandler
 from agentos.worker.message import TaskMessage
-from agentos.worker.outbox_relay import LocalQueueProducer, OutboxRelay, QueueProducer
+from agentos.worker.outbox_relay import OutboxRelay, QueueProducer
 from agentos.worker.recovery import RecoveryScanner
 
 LOGGER = logging.getLogger(__name__)
@@ -85,36 +83,16 @@ async def run_worker(config: AppConfig) -> None:
         asyncio.create_task(outbox_relay.run_forever(), name="outbox-relay"),
         asyncio.create_task(recovery_scanner.run_forever(), name="recovery-scanner"),
     ]
-    consumer_stop = asyncio.Event()
-    if config.rabbitmq_url:
-        from agentos.infrastructure.queue.rabbitmq_consumer import RabbitMQConsumer
+    from agentos.infrastructure.queue.rabbitmq_consumer import RabbitMQConsumer
 
-        consumer = RabbitMQConsumer(
-            url=config.rabbitmq_url,
-            handler=handler,
-            exchange_name=config.rabbitmq_exchange,
-            queue_name=f"agentos.tasks.{worker_id}",
-            routing_key="agentos.tasks",
-        )
-        background_tasks.append(asyncio.create_task(consumer.run_forever(), name="task-consumer"))
-    else:
-        local_queue = queue_producer
-
-        async def consume_local() -> None:
-            assert isinstance(local_queue, LocalQueueProducer)
-            while not consumer_stop.is_set():
-                try:
-                    payload = await asyncio.wait_for(local_queue.receive(), timeout=1.0)
-                except asyncio.TimeoutError:
-                    continue
-                try:
-                    await handler.handle(TaskMessage.from_bytes(payload))
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    LOGGER.exception("本地 Task 消费失败")
-
-        background_tasks.append(asyncio.create_task(consume_local(), name="local-task-consumer"))
+    consumer = RabbitMQConsumer(
+        url=config.rabbitmq_url,
+        handler=handler,
+        exchange_name=config.rabbitmq_exchange,
+        queue_name=f"agentos.tasks.{worker_id}",
+        routing_key="agentos.tasks",
+    )
+    background_tasks.append(asyncio.create_task(consumer.run_forever(), name="task-consumer"))
 
     stop_event = asyncio.Event()
 
@@ -132,9 +110,7 @@ async def run_worker(config: AppConfig) -> None:
         LOGGER.info("正在停止 Worker 组件")
         outbox_relay.stop()
         recovery_scanner.stop()
-        consumer_stop.set()
-        if config.rabbitmq_url:
-            consumer.stop()  # type: ignore[union-attr]
+        consumer.stop()
 
         try:
             await asyncio.wait_for(
@@ -157,20 +133,16 @@ async def run_worker(config: AppConfig) -> None:
 
 
 def _build_queue_producer(config: AppConfig) -> QueueProducer:
-    """根据配置选择 Queue 适配器：真实 RabbitMQ 或 Stub。"""
-    if config.rabbitmq_url:
-        LOGGER.info("使用 RabbitMQProducer，exchange=%s", config.rabbitmq_exchange)
-        from agentos.infrastructure.queue.rabbitmq_producer import RabbitMQProducer
+    """构建真实 RabbitMQ 发布器；未配置时直接拒绝启动。"""
+    if not config.rabbitmq_url:
+        raise RuntimeError("Worker 需要配置 AGENTOS_RABBITMQ_URL")
+    LOGGER.info("使用 RabbitMQProducer，exchange=%s", config.rabbitmq_exchange)
+    from agentos.infrastructure.queue.rabbitmq_producer import RabbitMQProducer
 
-        return RabbitMQProducer(  # type: ignore[return-value]
-            url=config.rabbitmq_url,
-            exchange_name=config.rabbitmq_exchange,
-        )
-
-    LOGGER.warning(
-        "AGENTOS_RABBITMQ_URL 未配置，使用 QueueProducer stub。仅限 local/test 环境。"
-    )
-    return LocalQueueProducer()
+    return RabbitMQProducer(
+        url=config.rabbitmq_url,
+        exchange_name=config.rabbitmq_exchange,
+    )  # type: ignore[return-value]
 
 
 def _build_task_loop_runner(
@@ -198,46 +170,38 @@ def _build_task_loop_runner(
 
 
 def _build_tool_executor(config: AppConfig) -> object:
-    if config.environment not in {"local", "test"}:
-        raise RuntimeError(
-            "生产 Worker 需要注入 GrpcToolWorkerExecutor；请配置工具注册与 capability 依赖"
-        )
-    from agentos.infrastructure.stubs.tool_executor import LocalEchoToolExecutor
+    from agentos.bootstrap.builtin_plugins import register_all_builtin_tools
+    from agentos.infrastructure.tools.inprocess_executor import InProcessToolExecutor
 
-    LOGGER.warning("使用 LocalEchoToolExecutor，仅限 local/test 环境")
-    return LocalEchoToolExecutor(environment=config.environment)
+    register_all_builtin_tools()
+    return InProcessToolExecutor()
 
 
 def _build_context_adapters(config: AppConfig) -> tuple[object, object]:
     """根据配置构建 MemoryContextEngine 工厂和 EventIndexer。
 
-    返回 (context_engine_factory, event_indexer)：
-    - AGENTOS_ES_URL 已配置时使用 ProductionESRetriever + ESEventIndexer
-    - 未配置时降级为 MemoryContextEngine（纯滑动窗口）+ NoopEventIndexer
+    返回 (context_engine_factory, event_indexer)。ES 未配置时直接拒绝启动，
+    未配置生产依赖时直接失败，避免以不完整的运行时继续处理任务。
     """
-    from agentos.runtime.event_indexer import ESEventIndexer, NoopEventIndexer
-    from agentos.runtime.memory_context_engine import ESRetriever, MemoryContextEngine
+    from agentos.runtime.event_indexer import ESEventIndexer
+    from agentos.runtime.memory_context_engine import MemoryContextEngine
 
-    if config.es_url:
-        LOGGER.info("使用 ES 混合检索，index=%s", config.es_index_name)
-        from agentos.infrastructure.search.es_retriever import ProductionESRetriever
+    if not config.es_url:
+        raise RuntimeError("Worker 需要配置 AGENTOS_ES_URL")
 
-        retriever = ProductionESRetriever(
-            es_url=config.es_url,
-            index_name=config.es_index_name,
-            api_key=config.es_api_key,
-        )
-        indexer = ESEventIndexer(
-            es_url=config.es_url,
-            index_name=config.es_index_name,
-            api_key=config.es_api_key,
-        )
-    else:
-        LOGGER.warning(
-            "AGENTOS_ES_URL 未配置，使用纯滑动窗口上下文，无历史语义检索。仅限 local/test 环境。"
-        )
-        retriever = ESRetriever()  # Stub，返回空列表
-        indexer = NoopEventIndexer()
+    LOGGER.info("使用 ES 混合检索，index=%s", config.es_index_name)
+    from agentos.infrastructure.search.es_retriever import ProductionESRetriever
+
+    retriever = ProductionESRetriever(
+        es_url=config.es_url,
+        index_name=config.es_index_name,
+        api_key=config.es_api_key,
+    )
+    indexer = ESEventIndexer(
+        es_url=config.es_url,
+        index_name=config.es_index_name,
+        api_key=config.es_api_key,
+    )
 
     def context_engine_factory(event_store: object) -> MemoryContextEngine:
         return MemoryContextEngine(
@@ -250,7 +214,7 @@ def _build_context_adapters(config: AppConfig) -> tuple[object, object]:
 
 
 def _build_model_gateway(config: AppConfig) -> object:
-    """根据配置选择 Model Gateway 适配器：AI 中台 gRPC 或本地 Stub。"""
+    """构建 AI 中台 gRPC 模型网关；未配置时直接拒绝启动。"""
     from agentos.runtime.model_gateway import ModelGateway
 
     if config.ai_platform_grpc_endpoint:
@@ -286,26 +250,4 @@ def _build_model_gateway(config: AppConfig) -> object:
         )
         return ModelGateway(adapter=adapter)
 
-    LOGGER.warning(
-        "AGENTOS_AI_PLATFORM_GRPC_ENDPOINT 未配置，使用 LocalEchoModelProvider stub。仅限 local/test 环境。"
-    )
-    from agentos.infrastructure.stubs.model_provider import LocalEchoModelProvider
-    from agentos.runtime.model_gateway import ProviderAdapter
-
-    class _EchoAdapter(ProviderAdapter):
-        def __init__(self, provider: LocalEchoModelProvider) -> None:
-            self._provider = provider
-
-        async def complete(self, *, messages: object, model_config: object) -> object:
-            from agentos.domain.loop import LoopConfig
-            return await self._provider.complete(messages, LoopConfig())  # type: ignore[arg-type]
-
-        async def stream_complete(  # type: ignore[override]
-            self, *, messages: object, model_config: object
-        ):
-            response = await self.complete(messages=messages, model_config=model_config)
-            if response.content:  # type: ignore[union-attr]
-                yield response.content  # type: ignore[union-attr]
-
-    echo_provider = LocalEchoModelProvider(environment=config.environment)
-    return ModelGateway(adapter=_EchoAdapter(echo_provider))
+    raise RuntimeError("Worker 需要配置 AGENTOS_AI_PLATFORM_GRPC_ENDPOINT")

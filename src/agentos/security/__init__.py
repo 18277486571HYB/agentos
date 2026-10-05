@@ -19,7 +19,6 @@ from agentos.security.ports import (
     TokenVerifier,
 )
 from agentos.security.resource_authorization import ResourceAuthorizationService
-from agentos.security.stub import LocalDevTokenVerifier
 
 __all__ = [
     # 端口类型
@@ -43,6 +42,4 @@ __all__ = [
     "ChatAuthPermissionChecker",
     "TenantContextFactory",
     "ResourceAuthorizationService",
-    # 开发 Stub
-    "LocalDevTokenVerifier",
 ]

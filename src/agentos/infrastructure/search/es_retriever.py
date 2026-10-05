@@ -41,7 +41,7 @@ class ProductionESRetriever(ESRetriever):
     """Elasticsearch 8.x 混合检索实现。
 
     BM25 + kNN hybrid search，结果通过 RRF 融合后返回 top_k 条。
-    向量化调用 AI 中台 Embedding 接口（gRPC）或本地 Stub。
+    向量化调用 AI 中台 Embedding 接口（gRPC）。
 
     使用方式：
         retriever = ProductionESRetriever(

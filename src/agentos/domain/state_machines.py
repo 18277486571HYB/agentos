@@ -1,4 +1,4 @@
-"""集中式状态机转换表：覆盖 Run、Step、Approval、Operation、Task、Session、Agent 全部聚合根。
+"""集中式状态机转换表：覆盖 Runtime 的 Run、Step、Approval、Operation、Task、Session 聚合根。
 
 规则：
 - 本文件只依赖 stdlib 和同包内的纯领域枚举，禁止引入框架或基础设施依赖。
@@ -15,7 +15,6 @@ from __future__ import annotations
 
 from typing import TypeVar
 
-from agentos.domain.agent import AgentStatus
 from agentos.domain.approval import ApprovalStatus
 from agentos.domain.artifact import ArtifactStatus
 from agentos.domain.operation import OperationStatus
@@ -116,15 +115,6 @@ _OPERATION_TRANSITIONS: dict[OperationStatus, frozenset[OperationStatus]] = {
     OperationStatus.UNKNOWN: frozenset(),
 }
 
-# ── Agent ──
-# DRAFT  → ACTIVE / ARCHIVED
-# ACTIVE → ARCHIVED
-_AGENT_TRANSITIONS: dict[AgentStatus, frozenset[AgentStatus]] = {
-    AgentStatus.DRAFT:    frozenset({AgentStatus.ACTIVE, AgentStatus.ARCHIVED}),
-    AgentStatus.ACTIVE:   frozenset({AgentStatus.ARCHIVED}),
-    AgentStatus.ARCHIVED: frozenset(),
-}
-
 # ── Artifact ──
 # PENDING → READY / FAILED
 # READY   → DELETED
@@ -152,7 +142,7 @@ _REGISTRY: dict[type, tuple[str, dict]] = {
     SessionStatus:  ("Session",   _SESSION_TRANSITIONS),
     ApprovalStatus: ("Approval",  _APPROVAL_TRANSITIONS),
     OperationStatus:("Operation", _OPERATION_TRANSITIONS),
-    AgentStatus:    ("Agent",     _AGENT_TRANSITIONS),
+
     ArtifactStatus: ("Artifact",  _ARTIFACT_TRANSITIONS),
     TenantStatus:   ("Tenant",    _TENANT_TRANSITIONS),
 }

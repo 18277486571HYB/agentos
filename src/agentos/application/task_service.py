@@ -73,7 +73,6 @@ class TaskApplicationService:
                 tenant_id=tenant_id,
                 task_id=str(task.id),
                 session_id=str(session_id),
-                agent_version_id=str(session.agent_version_id),
             )
             await uow.outbox.publish(
                 topic="agentos.tasks",

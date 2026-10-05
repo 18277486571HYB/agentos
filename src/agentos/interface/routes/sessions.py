@@ -83,8 +83,8 @@ def _get_task_svc(request: Request):  # type: ignore[return]
     status_code=201,
     summary="创建 Session",
     description=(
-        "为当前租户创建新的 Session，初始状态为 `idle`。\n\n"
-        "- `agent_version_id` 必须指向已发布（`published=true`）的版本，否则返回 409。\n"
+        "为当前租户创建新的通用 Agent Session，初始状态为 `idle`。\n\n"
+        "- 请求体直接携带指令、模型和工具配置。\n"
         "- `tenant_id` 由认证令牌自动提取。"
     ),
     response_model=SessionResponse,
@@ -98,8 +98,12 @@ async def create_session(
     try:
         session = await svc.create_session(
             tenant_id=principal.tenant_id,
-            agent_id=body.agent_id,
-            agent_version_id=body.agent_version_id,
+            config={
+                "instructions": body.instructions,
+                "model_config": body.model_config_data,
+                "tool_names": body.tool_names,
+                "runtime_policy": body.runtime_policy,
+            },
             user_id=principal.user_id,
             title=body.title,
         )

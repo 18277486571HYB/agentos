@@ -6,7 +6,7 @@
 - create_app() 是唯一组装 FastAPI 实例的入口。
 - asyncpg 连接池在 lifespan 中创建和关闭，禁止在路由或应用层直接持有连接。
 - RunApplicationService 在连接池就绪后注入容器，路由层通过容器访问服务，禁止直接持有 Repository。
-- TokenVerifier 由外部注入（本地用 Stub，生产用 chat-auth gRPC 实现）。
+- TokenVerifier 由外部注入测试实现或根据配置创建生产级 JWT 验证器。
 """
 
 from __future__ import annotations
@@ -37,7 +37,6 @@ from agentos.interface.errors import (
     handle_unhandled_exception,
 )
 from agentos.interface.middleware import RequestIdMiddleware
-from agentos.interface.routes import agents as agents_router
 from agentos.interface.routes import health as health_router
 from agentos.interface.routes import plugins as plugins_router
 from agentos.interface.routes import runs as runs_router
@@ -49,9 +48,6 @@ from agentos.security.ports import (
 )
 
 LOGGER = logging.getLogger(__name__)
-
-_LOCAL_ENVS = {"local", "test"}
-
 
 class _PoolEventReader:
     """Pool-level read-only wrapper for PostgresEventStore.
@@ -209,19 +205,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         def _uow_factory() -> PostgresUnitOfWork:
             return PostgresUnitOfWork(pool)
 
-        if config.environment in _LOCAL_ENVS:
-            from agentos.infrastructure.stubs.context_retriever import NoopContextRetriever
-            from agentos.infrastructure.stubs.context_compressor import NoopContextCompressor
-            context_retriever = NoopContextRetriever()
-            context_compressor = NoopContextCompressor(config.environment)
-            LOGGER.warning(
-                "使用 Noop 上下文检索/压缩器（仅 local/test 环境）",
-                extra={"environment": config.environment},
-            )
-        else:
-            context_retriever, context_compressor, _grpc_manager, _httpx_client, _es_client = (
-                await _build_production_context_adapters(config, pool)
-            )
+        context_retriever, context_compressor, _grpc_manager, _httpx_client, _es_client = (
+            await _build_production_context_adapters(config, pool)
+        )
 
         def _context_engine_factory(event_store: object) -> ContextEngine:
             return ContextEngine(
@@ -272,9 +258,8 @@ def create_app(
     """创建并配置 FastAPI 应用实例。
 
     config: 不传则从环境变量自动加载。
-    token_verifier: 不传则根据 environment 自动选择：
-        - local/test 使用 LocalDevTokenVerifier（Stub）
-        - 其他环境要求外部注入，否则启动时报错。
+    token_verifier: 可注入测试或部署环境的真实 TokenVerifier；未注入时根据
+        JWKS 配置创建生产级 JwtVerifier。
     """
     cfg = config or AppConfig.from_env()
     verifier = token_verifier or _build_default_verifier(cfg)
@@ -285,8 +270,8 @@ def create_app(
     app = FastAPI(
         title="AgentOS API",
         description=(
-            "商业化 Agent 运行平台 HTTP 接口，"
-            "提供 Agent 管理、Session、Task、AgentRun 和 AgentStep 的完整生命周期管理，"
+            "通用 Agent Runtime HTTP 接口，"
+            "提供 Session、Task、AgentRun 和 AgentStep 的完整生命周期管理，"
             "以及 SSE 事件流订阅能力。"
         ),
         version="0.3.0",
@@ -302,7 +287,6 @@ def create_app(
 
     app.include_router(health_router.router)
     app.include_router(runs_router.router)
-    app.include_router(agents_router.router)
     app.include_router(sessions_router.router)
     app.include_router(plugins_router.router)
 
@@ -317,20 +301,19 @@ def create_app(
 
 
 def _build_default_verifier(config: AppConfig) -> TokenVerifier:
-    """根据运行环境选择默认 TokenVerifier。
-
-    生产环境（非 local/test）必须显式注入 verifier，此处防御性报错。
-    """
-    from agentos.security.stub import LocalDevTokenVerifier
-
-    if config.environment in {"local", "test"}:
-        LOGGER.warning(
-            "使用 LocalDevTokenVerifier（仅开发/测试用），请勿部署到生产环境",
-            extra={"environment": config.environment},
+    """根据 JWKS 配置创建生产级 TokenVerifier；缺少配置时拒绝启动。"""
+    if not config.effective_jwks_url or not config.jwt_issuer:
+        raise RuntimeError(
+            "AgentOS 需要配置 AGENTOS_JWKS_URL（或 AGENTOS_CHAT_AUTH_URL）和 "
+            "AGENTOS_JWT_ISSUER，不能使用本地认证替身"
         )
-        return LocalDevTokenVerifier(config.environment)
 
-    raise RuntimeError(
-        f"环境 {config.environment!r} 不允许使用 Stub 认证器，"
-        "请通过 create_app(token_verifier=...) 注入生产级 TokenVerifier"
+    from agentos.security.jwt_verifier import JwtVerifier
+
+    return JwtVerifier(
+        jwks_url=config.effective_jwks_url,
+        issuer=config.jwt_issuer,
+        audience=config.jwt_audience,
+        cache_ttl_seconds=config.jwks_cache_ttl_seconds,
+        http_timeout_seconds=config.auth_http_timeout_seconds,
     )

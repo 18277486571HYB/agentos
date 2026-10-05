@@ -34,13 +34,6 @@ class EventIndexerPort(Protocol):
         ...
 
 
-class NoopEventIndexer:
-    """空操作事件索引器（本地开发 stub）。"""
-
-    async def index(self, event: AgentEvent) -> None:
-        pass
-
-
 class ESEventIndexer:
     """Elasticsearch 事件索引器，写入对话历史供 ES 混合检索使用。
 

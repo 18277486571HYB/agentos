@@ -120,15 +120,15 @@ class TaskLoopRunner:
             extra={"task_id": str(task_id), "tenant_id": tenant_id},
         )
 
-        # 1. 加载 Session 和 AgentVersion，获取 instructions 和 loop_config
-        agent_version, loop_config = await self._load_agent_config(
+        # 1. 加载 Session 中保存的通用 Agent 配置
+        agent_config, loop_config = await self._load_agent_config(
             session_id=session_id, tenant_id=tenant_id
         )
 
         # 2. 创建 AgentRun
         run = await self._create_run(
             tenant_id=tenant_id,
-            agent_id=str(agent_version.agent_id),
+            agent_id="generic-agent",
             task_id=task_id,
         )
 
@@ -149,15 +149,15 @@ class TaskLoopRunner:
                     run_id=run.id,
                     session_id=session_id,
                     tenant_id=tenant_id,
-                    instructions=agent_version.instructions,
+                    instructions=str(agent_config.get("instructions", "")),
                     loop_config=loop_config,
                     input_message=input_message if steps_executed == 0 else None,
                 )
 
-                # 加载本次 AgentVersion 绑定的工具 schema，注入给模型
+                # 加载本次通用 Agent 配置允许的工具 schema，注入给模型
                 tools = await self._load_tool_definitions(
                     tenant_id=tenant_id,
-                    tool_names=list(agent_version.tool_names),
+                    tool_names=list(agent_config.get("tool_names", [])),
                 )
 
                 # 推理
@@ -165,7 +165,7 @@ class TaskLoopRunner:
                     response = await self._model_gateway.complete(
                         messages=ctx.message_list,
                         tools=tools,
-                        model_config=agent_version.model_config,
+                        model_config=dict(agent_config["model_config"]),
                         loop_config=loop_config,
                         timeout_seconds=120.0,
                     )
@@ -189,7 +189,7 @@ class TaskLoopRunner:
                     task_id=task_id,
                     step_index=steps_executed - 1,
                     response=response,
-                    model_config=agent_version.model_config,
+                    model_config=dict(agent_config["model_config"]),
                 )
 
                 if response.content:
@@ -263,17 +263,20 @@ class TaskLoopRunner:
         *,
         session_id: uuid.UUID,
         tenant_id: str,
-    ) -> tuple[Any, LoopConfig]:
-        """加载 Session 绑定的 AgentVersion 和 LoopConfig。"""
+    ) -> tuple[dict[str, Any], LoopConfig]:
+        """加载 Session 保存的通用 Agent 配置和运行限制。"""
         uow = self._uow_factory()
         async with uow as u:
             session = await u.sessions.get(session_id, tenant_id)
             if session is None:
                 raise ValueError(f"Session {session_id} 不存在")
-            version = await u.agents.get_version(session.agent_version_id, tenant_id)
-            if version is None:
-                raise ValueError(f"AgentVersion {session.agent_version_id} 不存在")
-        runtime = version.runtime_policy or version.model_config
+            config = dict(session.config)
+        model_config = config.get("model_config")
+        if not isinstance(model_config, dict) or not model_config.get("provider") or not model_config.get("model"):
+            raise ValueError("Session config.model_config 必须包含 provider 和 model")
+        runtime = config.get("runtime_policy") or {}
+        if not isinstance(runtime, dict):
+            raise ValueError("Session config.runtime_policy 必须是对象")
         loop_config = LoopConfig(
             max_steps=int(runtime.get("max_steps", 20)),
             max_tokens_per_step=int(
@@ -283,7 +286,7 @@ class TaskLoopRunner:
                 runtime.get("tool_timeout_seconds", 30.0)
             ),
         )
-        return version, loop_config
+        return config, loop_config
 
     async def _create_run(
         self,
@@ -541,7 +544,7 @@ class TaskLoopRunner:
         tenant_id: str,
         tool_names: list[str],
     ) -> list[Any]:
-        """从工具注册表加载 AgentVersion 绑定的工具 schema，返回 ToolDefinition 列表。
+        """从工具注册表加载通用 Agent 配置允许的工具 schema，返回 ToolDefinition 列表。
 
         工具不存在或非 ACTIVE 状态时跳过（不抛错），避免单个工具问题中断整个推理。
         """

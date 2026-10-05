@@ -1,4 +1,4 @@
-"""RabbitMQProducer：基于 aio-pika 实现 QueueProducer，替换 OutboxRelay 中的 stub。
+"""RabbitMQProducer：基于 aio-pika 实现 QueueProducer。
 
 规则：
 - 使用 aio-pika 的持久化消息（delivery_mode=PERSISTENT）保证 Broker 重启后消息不丢失。
@@ -24,7 +24,7 @@ _DELIVERY_MODE_PERSISTENT = 2
 class RabbitMQProducer:
     """基于 aio-pika 的 Queue 消息发布实现。
 
-    替换 OutboxRelay 中的 QueueProducer stub。
+    作为 OutboxRelay 的真实消息代理实现。
     连接在首次 publish() 时惰性初始化，由调用方负责调用 shutdown() 关闭。
 
     使用方式：

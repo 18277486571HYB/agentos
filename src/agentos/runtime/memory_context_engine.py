@@ -19,7 +19,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from agentos.domain.event import AgentEvent, EventType
 from agentos.domain.loop import MessageRole, ModelMessage
@@ -57,12 +57,8 @@ class RetrievedChunk:
     score: float    # 相关性分数，越高越相关
 
 
-class ESRetriever:
-    """ES 混合检索接口（BM25 + dense vector + 重排）。
-
-    生产实现通过 Elasticsearch 8.x knn + BM25 hybrid search 完成；
-    本地开发使用 Stub（返回空列表，退化为纯滑动窗口）。
-    """
+class ESRetriever(Protocol):
+    """ES 混合检索接口（BM25 + dense vector + 重排）。"""
 
     async def retrieve(
         self,
@@ -73,7 +69,7 @@ class ESRetriever:
         top_k: int = _DEFAULT_TOP_K,
     ) -> list[RetrievedChunk]:
         """检索与 query 最相关的历史对话片段。"""
-        return []
+        ...
 
 
 class MemoryContextEngine:
@@ -84,13 +80,13 @@ class MemoryContextEngine:
 
     def __init__(
         self,
-        retriever: ESRetriever | None = None,
+        retriever: ESRetriever,
         *,
         recent_turns: int = _DEFAULT_RECENT_TURNS,
         max_context_tokens: int = _DEFAULT_MAX_CONTEXT_TOKENS,
         enable_summarization: bool = False,
     ) -> None:
-        self._retriever = retriever or ESRetriever()  # None 时使用 Stub
+        self._retriever = retriever
         self._recent_turns = recent_turns
         self._max_context_tokens = max_context_tokens
         self._enable_summarization = enable_summarization

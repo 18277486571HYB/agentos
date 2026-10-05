@@ -31,9 +31,7 @@ class ToolTimeoutError(ToolExecutorError):
 class ToolExecutorPort(Protocol):
     """执行单次 ToolCall 并返回 ToolResult 的 Port 接口。
 
-    实现者：
-    - 生产环境：GrpcToolWorkerExecutor（高频/隔离工具走 gRPC Tool Worker）。
-    - 本地开发/测试：LocalEchoToolExecutor stub。
+    实现者：生产环境使用 gRPC Tool Worker 或 InProcessToolExecutor。
 
     安全约束：
     - 不得将原始 JWT 或用户凭据传递给 Tool Worker；

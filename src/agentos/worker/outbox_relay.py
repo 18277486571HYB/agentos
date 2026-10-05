@@ -9,7 +9,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import uuid
 from datetime import UTC, datetime
@@ -117,39 +116,10 @@ class OutboxRelay:
 
 
 class QueueProducer:
-    """Queue 消息发布端口的内存 Stub（生产环境由 RabbitMQ/Kafka 适配器替换）。
+    """Queue 发布端口。
 
-    步骤六仅提供接口契约和本地 stub；真实 Queue 适配器在步骤六集成阶段引入。
+    运行时必须注入真实消息代理实现；此类不提供本地降级行为。
     """
 
     async def publish(self, *, topic: str, payload: bytes, idempotency_key: str) -> None:
-        """发布消息到指定 topic；幂等键由上层保证。"""
-        LOGGER.debug(
-            "QueueProducer.publish [stub]",
-            extra={"topic": topic, "idempotency_key": idempotency_key},
-        )
-
-
-class LocalQueueProducer(QueueProducer):
-    """In-process queue used by local/test workers.
-
-    Unlike the historical logging-only stub, this adapter delivers messages to a
-    local consumer so a development worker exercises the same TaskHandler path as
-    the RabbitMQ deployment.
-    """
-
-    def __init__(self) -> None:
-        self._messages: asyncio.Queue[bytes] = asyncio.Queue()
-
-    async def publish(self, *, topic: str, payload: bytes, idempotency_key: str) -> None:
-        await self._messages.put(payload)
-        LOGGER.debug(
-            "Local queue message published",
-            extra={"topic": topic, "idempotency_key": idempotency_key},
-        )
-
-    async def receive(self) -> bytes:
-        return await self._messages.get()
-
-    async def shutdown(self) -> None:
-        """Keep the method compatible with RabbitMQProducer shutdown handling."""
+        raise NotImplementedError("QueueProducer 必须由真实消息代理实现")

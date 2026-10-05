@@ -1,5 +1,5 @@
 -- 按名称列表批量查询 ACTIVE 工具（每个名称取最新版本）
--- 用于推理前加载 AgentVersion 绑定的工具 schema
+-- 用于推理前加载通用 Agent 配置允许的工具 schema
 -- 参数：$1=name[], $2=tenant_id
 SELECT DISTINCT ON (name) id, tenant_id, name, display_name, description, version,
        status, risk_level, input_schema, output_schema, schema_version,

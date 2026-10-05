@@ -42,8 +42,7 @@ def _row_to_session(row: asyncpg.Record) -> Session:
     return Session(
         id=uuid.UUID(str(row["id"])),
         tenant_id=str(row["tenant_id"]),
-        agent_id=uuid.UUID(str(row["agent_id"])),
-        agent_version_id=uuid.UUID(str(row["agent_version_id"])),
+        config=json.loads(row["config"]) if isinstance(row["config"], str) else (row["config"] or {}),
         user_id=str(row["user_id"]),
         title=str(row["title"]),
         status=SessionStatus(row["status"]),
@@ -69,23 +68,21 @@ class PostgresSessionRepository:
             _SQL_INSERT,
             session.id,
             session.tenant_id,
-            session.agent_id,
-            session.agent_version_id,
             session.user_id,
             session.title,
             session.status.value,
             json.dumps(session.metadata, ensure_ascii=False),
+            json.dumps(session.config, ensure_ascii=False),
             session.created_at,
             session.updated_at,
         )
 
-    async def list_by_agent(
+    async def list_by_tenant(
         self,
-        agent_id: uuid.UUID,
         tenant_id: str,
         *,
         limit: int = 50,
         offset: int = 0,
     ) -> list[Session]:
-        rows = await self._conn.fetch(_SQL_LIST, agent_id, tenant_id, limit, offset)
+        rows = await self._conn.fetch(_SQL_LIST, tenant_id, limit, offset)
         return [_row_to_session(r) for r in rows]

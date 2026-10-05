@@ -2,7 +2,7 @@
 
 规则：只依赖 stdlib 和纯类型，禁止引入任何框架或基础设施依赖。
 不变量：
-  - id、tenant_id、agent_id、agent_version_id 在整个生命周期内不变。
+  - id、tenant_id、config、user_id 在整个生命周期内不变。
   - 进入 ARCHIVED 终态后不再迁移。
 """
 
@@ -45,14 +45,13 @@ class Session:
     """Agent 的长期持久工作空间。
 
     即使客户端断开连接，Session 仍然存在并可恢复。
-    Session 与 Agent 版本绑定，保证旧 Session 行为稳定。
+    Session 保存一次通用 Agent 执行所需的完整配置，保证会话行为稳定。
     一个 Session 可以包含多个 Task（顺序或并发执行）。
     """
 
     id: uuid.UUID
     tenant_id: str
-    agent_id: uuid.UUID
-    agent_version_id: uuid.UUID  # 创建时绑定，终身不变
+    config: dict[str, Any]
     user_id: str                 # 创建此 Session 的用户标识
     title: str                   # 会话标题，可由用户或 Agent 设置
     status: SessionStatus
@@ -65,8 +64,7 @@ class Session:
         cls,
         *,
         tenant_id: str,
-        agent_id: uuid.UUID,
-        agent_version_id: uuid.UUID,
+        config: dict[str, Any],
         user_id: str,
         title: str = "",
         metadata: dict[str, Any] | None = None,
@@ -76,8 +74,7 @@ class Session:
         return cls(
             id=uuid.uuid4(),
             tenant_id=tenant_id,
-            agent_id=agent_id,
-            agent_version_id=agent_version_id,
+            config=config,
             user_id=user_id,
             title=title,
             status=SessionStatus.IDLE,
@@ -98,8 +95,7 @@ class Session:
         return Session(
             id=self.id,
             tenant_id=self.tenant_id,
-            agent_id=self.agent_id,
-            agent_version_id=self.agent_version_id,
+            config=self.config,
             user_id=self.user_id,
             title=self.title,
             status=status,
@@ -113,8 +109,7 @@ class Session:
         return Session(
             id=self.id,
             tenant_id=self.tenant_id,
-            agent_id=self.agent_id,
-            agent_version_id=self.agent_version_id,
+            config=self.config,
             user_id=self.user_id,
             title=title,
             status=self.status,

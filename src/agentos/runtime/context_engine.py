@@ -2,7 +2,7 @@
 
 规则：
 - 只依赖 Domain 类型和 EventStore Port；不直接访问数据库。
-- 系统规则（AgentVersion instructions）优先级最高，不可被工具结果或检索内容覆盖。
+- 系统规则（Session config 中的 instructions）优先级最高，不可被工具结果或检索内容覆盖。
 - 不可信来源（工具输出、检索内容）做长度截断和来源标记，防止 Prompt Injection。
 - 从 EventStore 重建 Context 时按 sequence 升序回放，保证顺序一致性。
 """
@@ -28,10 +28,10 @@ _RETRIEVAL_MAX_CHARS = 2048
 
 
 class ContextEngine:
-    """从 AgentVersion instructions 和 Session 事件流组装 AgentContext。
+    """从通用 Agent instructions 和 Session 事件流组装 AgentContext。
 
     核心职责：
-    1. 用 AgentVersion.instructions 作为不可变系统提示词（最高优先级）。
+    1. 用 Session config 中的 instructions 作为不可变系统提示词（最高优先级）。
     2. 从 EventStore 回放 SESSION_RESUMED 之后的所有事件，重建对话历史。
     3. 对工具输出和检索内容做长度截断与来源标记（防止 Prompt Injection）。
     4. 返回可直接传入 ModelGateway 的 AgentContext 快照。

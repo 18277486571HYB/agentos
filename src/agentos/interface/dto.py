@@ -12,7 +12,6 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from agentos.domain.agent import Agent, AgentStatus, AgentVersion, AgentVersionStatus
 from agentos.domain.run import AgentRun, AgentStep, RunStatus, StepStatus
 from agentos.domain.session import Session, SessionStatus
 from agentos.domain.task import Task, TaskStatus
@@ -156,145 +155,6 @@ class ErrorResponse(_BaseDTO):
 
 
 # ---------------------------------------------------------------------------
-# Agent 请求 / 响应
-# ---------------------------------------------------------------------------
-
-
-class CreateAgentRequest(_BaseDTO):
-    """创建 Agent 的请求体。"""
-
-    name: str = Field(..., min_length=1, max_length=256, description="显示名称")
-    slug: str = Field(..., min_length=1, max_length=128, description="URL 安全短标识，租户内唯一")
-    description: str = Field(default="", description="描述，可为空")
-    default_for: str | None = Field(default=None, description="平台默认用途标识，例如 playground")
-
-
-class UpdateAgentStatusRequest(_BaseDTO):
-    """更新 Agent 状态的请求体。"""
-
-    status: AgentStatus = Field(..., description="目标状态：active / archived")
-
-
-class AgentResponse(_BaseDTO):
-    """单条 Agent 的响应体。"""
-
-    id: uuid.UUID = Field(description="Agent 唯一标识")
-    tenant_id: str = Field(description="所属租户标识")
-    name: str = Field(description="显示名称")
-    slug: str = Field(description="URL 安全短标识")
-    description: str = Field(description="描述")
-    status: AgentStatus = Field(description="当前状态：draft / active / archived")
-    created_at: datetime = Field(description="创建时间（UTC）")
-    updated_at: datetime = Field(description="最后更新时间（UTC）")
-    default_for: str | None = Field(default=None, description="平台默认用途标识")
-
-    @classmethod
-    def from_domain(cls, agent: Agent) -> AgentResponse:
-        return cls(
-            id=agent.id,
-            tenant_id=agent.tenant_id,
-            name=agent.name,
-            slug=agent.slug,
-            description=agent.description,
-            status=agent.status,
-            created_at=agent.created_at,
-            updated_at=agent.updated_at,
-            default_for=agent.default_for,
-        )
-
-
-# ---------------------------------------------------------------------------
-# AgentVersion 请求 / 响应
-# ---------------------------------------------------------------------------
-
-
-class CreateAgentVersionRequest(_BaseDTO):
-    """创建 AgentVersion 的请求体。"""
-
-    instructions: str = Field(..., description="系统提示词 / Agent 行为指令")
-    model_config_data: dict[str, Any] = Field(
-        default_factory=dict,
-        alias="model_config",
-        description='模型配置，如 {"provider": "anthropic", "model": "claude-opus-5-5"}',
-    )
-    tool_names: list[str] = Field(default_factory=list, description="授权工具名称列表")
-    skill_names: list[str] = Field(default_factory=list, description="授权 Skill 名称列表")
-    permission_policy: dict[str, Any] = Field(default_factory=dict, description="权限策略")
-    memory_config: dict[str, Any] = Field(default_factory=dict, description="记忆配置")
-    runtime_policy: dict[str, Any] = Field(default_factory=dict, description="运行策略")
-    input_schema: dict[str, Any] = Field(default_factory=dict, description="输入协议")
-    output_schema: dict[str, Any] = Field(default_factory=dict, description="输出协议")
-    metadata: dict[str, Any] = Field(default_factory=dict, description="调用方元数据")
-
-
-class AgentVersionResponse(_BaseDTO):
-    """单条 AgentVersion 的响应体。"""
-
-    id: uuid.UUID = Field(description="版本唯一标识")
-    agent_id: uuid.UUID = Field(description="所属 Agent 标识")
-    tenant_id: str = Field(description="所属租户标识")
-    version_number: int = Field(description="版本号，从 1 开始单调递增")
-    instructions: str = Field(description="系统提示词")
-    model_config_data: dict[str, Any] = Field(
-        alias="model_config",
-        description="模型配置",
-    )
-    tool_names: list[str] = Field(description="授权工具名称列表")
-    skill_names: list[str] = Field(description="授权 Skill 名称列表")
-    permission_policy: dict[str, Any] = Field(description="权限策略")
-    memory_config: dict[str, Any] = Field(description="记忆配置")
-    runtime_policy: dict[str, Any] = Field(description="运行策略")
-    input_schema: dict[str, Any] = Field(description="输入协议")
-    output_schema: dict[str, Any] = Field(description="输出协议")
-    metadata: dict[str, Any] = Field(description="调用方元数据")
-    published: bool = Field(description="是否已发布（发布后配置锁定）")
-    status: AgentVersionStatus = Field(description="版本状态")
-    created_at: datetime = Field(description="创建时间（UTC）")
-    published_at: datetime | None = Field(None, description="发布时间（UTC）")
-
-    @classmethod
-    def from_domain(cls, version: AgentVersion) -> AgentVersionResponse:
-        return cls(
-            id=version.id,
-            agent_id=version.agent_id,
-            tenant_id=version.tenant_id,
-            version_number=version.version_number,
-            instructions=version.instructions,
-            model_config=version.model_config,
-            tool_names=list(version.tool_names),
-            skill_names=list(version.skill_names),
-            permission_policy=version.permission_policy,
-            memory_config=version.memory_config,
-            runtime_policy=version.runtime_policy,
-            input_schema=version.input_schema,
-            output_schema=version.output_schema,
-            metadata=version.metadata,
-            published=version.published,
-            status=version.status,
-            created_at=version.created_at,
-            published_at=version.published_at,
-        )
-
-
-class VersionValidationResponse(_BaseDTO):
-    valid: bool = Field(description="是否通过校验")
-    errors: list[str] = Field(description="校验错误列表")
-    version: AgentVersionResponse = Field(description="当前版本")
-
-
-class EffectiveAgentConfigResponse(_BaseDTO):
-    agent: dict[str, Any] = Field(description="Agent 身份")
-    version: dict[str, Any] = Field(description="版本身份")
-    model: dict[str, Any] = Field(description="模型配置")
-    instructions: str = Field(description="系统提示词")
-    tools: list[str] = Field(description="工具列表")
-    skills: list[str] = Field(description="技能列表")
-    permissions: dict[str, Any] = Field(description="权限策略")
-    memory: dict[str, Any] = Field(description="记忆配置")
-    runtime: dict[str, Any] = Field(description="运行策略")
-
-
-# ---------------------------------------------------------------------------
 # Session 请求 / 响应
 # ---------------------------------------------------------------------------
 
@@ -302,8 +162,10 @@ class EffectiveAgentConfigResponse(_BaseDTO):
 class CreateSessionRequest(_BaseDTO):
     """创建 Session 的请求体。"""
 
-    agent_id: uuid.UUID = Field(..., description="归属 Agent 的 UUID")
-    agent_version_id: uuid.UUID = Field(..., description="绑定的已发布 AgentVersion UUID")
+    instructions: str = Field(default="", description="通用 Agent 系统指令")
+    model_config_data: dict[str, Any] = Field(default_factory=dict, alias="model_config", description="模型配置，必须包含 provider 和 model")
+    tool_names: list[str] = Field(default_factory=list, description="本次会话允许使用的工具名称")
+    runtime_policy: dict[str, Any] = Field(default_factory=dict, description="运行限制，例如 max_steps")
     title: str = Field(default="", description="会话标题，可为空")
 
 
@@ -312,8 +174,7 @@ class SessionResponse(_BaseDTO):
 
     id: uuid.UUID = Field(description="Session 唯一标识")
     tenant_id: str = Field(description="所属租户标识")
-    agent_id: uuid.UUID = Field(description="归属 Agent 标识")
-    agent_version_id: uuid.UUID = Field(description="绑定的 AgentVersion 标识")
+    config: dict[str, Any] = Field(description="会话使用的通用 Agent 配置")
     user_id: str = Field(description="创建此 Session 的用户标识")
     title: str = Field(description="会话标题")
     status: SessionStatus = Field(description="当前状态")
@@ -325,8 +186,7 @@ class SessionResponse(_BaseDTO):
         return cls(
             id=session.id,
             tenant_id=session.tenant_id,
-            agent_id=session.agent_id,
-            agent_version_id=session.agent_version_id,
+            config=session.config,
             user_id=session.user_id,
             title=session.title,
             status=session.status,
