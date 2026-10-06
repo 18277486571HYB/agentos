@@ -16,6 +16,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from agentos.domain.event import AgentEvent, EventType
+from agentos.domain.session import SessionStatus
 from agentos.domain.task import TaskStatus
 from agentos.runtime.task_loop_runner import LoopResult, TaskLoopRunner
 from agentos.worker.lease import LeaseConflictError, LeaseExpiredError, LeaseRepository
@@ -51,7 +52,7 @@ class TaskHandler:
         self,
         worker_id: str,
         lease_repo: LeaseRepository,
-        uow_factory: Callable[[], "UnitOfWork"],
+        uow_factory: Callable[[], UnitOfWork],
         loop_runner_factory: Callable[[], TaskLoopRunner],
     ) -> None:
         self._worker_id = worker_id
@@ -175,6 +176,11 @@ class TaskHandler:
                     payload={"output_message": result.final_output},
                 )
                 await u2.events.append(done_event)
+                await self._restore_session_idle(
+                    uow=u2,
+                    session_id=task.session_id,
+                    tenant_id=tenant_id,
+                )
                 await u2.commit()
 
         except LeaseExpiredError:
@@ -234,6 +240,11 @@ class TaskHandler:
                 task_id=task_id,
             )
             await u.events.append(event)
+            await self._restore_session_idle(
+                uow=u,
+                session_id=task.session_id,
+                tenant_id=tenant_id,
+            )
             await u.commit()
 
     async def _handle_recover(self, message: TaskMessage) -> None:
@@ -336,9 +347,37 @@ class TaskHandler:
                     payload={"error": error},
                 )
                 await u.events.append(event)
+                await self._restore_session_idle(
+                    uow=u,
+                    session_id=task.session_id,
+                    tenant_id=tenant_id,
+                )
                 await u.commit()
         except Exception:
             LOGGER.exception(
                 "标记 FAILED 时发生异常",
                 extra={"task_id": str(task_id)},
             )
+
+    async def _restore_session_idle(
+        self,
+        *,
+        uow: UnitOfWork,
+        session_id: uuid.UUID,
+        tenant_id: str,
+    ) -> None:
+        """在 Task 进入终态后释放 Session；保留 WAITING/PAUSED 等人工状态。
+
+        Task 与 Session 在同一个 UnitOfWork 中更新，避免 Task 已完成但 Session
+        仍停留在 RUNNING，导致同一会话后续提交持续返回 409。
+        """
+        session = await uow.sessions.get(session_id, tenant_id)
+        if session is None:
+            LOGGER.warning(
+                "Task 收尾时找不到 Session，跳过状态恢复",
+                extra={"session_id": str(session_id), "tenant_id": tenant_id},
+            )
+            return
+        if session.status != SessionStatus.RUNNING:
+            return
+        await uow.sessions.save(session.with_status(SessionStatus.IDLE))
