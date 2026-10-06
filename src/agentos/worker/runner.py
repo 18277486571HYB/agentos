@@ -102,7 +102,10 @@ async def run_worker(config: AppConfig) -> None:
 
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, _handle_signal)
+        try:
+            loop.add_signal_handler(sig, _handle_signal)
+        except NotImplementedError:
+            LOGGER.debug("asyncio signal handlers are not supported on this platform; skipping %s", sig)
 
     try:
         await stop_event.wait()
