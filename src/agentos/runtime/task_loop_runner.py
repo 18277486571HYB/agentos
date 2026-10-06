@@ -356,7 +356,15 @@ class TaskLoopRunner:
                 tenant_id=tenant_id,
             )
 
-        if input_message:
+        # New Tasks persist USER_MESSAGE before they are published to the
+        # worker.  Keep this fallback for tasks created before that event was
+        # introduced (and for direct runner tests), but avoid duplicating the
+        # current turn when it is already present in the rebuilt context.
+        if input_message and (
+            not ctx.message_list
+            or ctx.message_list[-1].role != MessageRole.USER
+            or ctx.message_list[-1].content != input_message
+        ):
             ctx = ctx.with_user_message(input_message)
 
         return ctx

@@ -69,6 +69,19 @@ class TaskApplicationService:
             )
             await uow.events.append(event)
 
+            # Persist the conversational turn in the session event stream.  The
+            # context engine rebuilds model history from these events; keeping
+            # the user message separate from TASK_CREATED also lets later Tasks
+            # see the complete user/assistant conversation.
+            user_event = AgentEvent.create(
+                tenant_id=tenant_id,
+                session_id=session_id,
+                event_type=EventType.USER_MESSAGE,
+                task_id=task.id,
+                payload={"content": input_message},
+            )
+            await uow.events.append(user_event)
+
             task_message = TaskMessage.for_execute(
                 tenant_id=tenant_id,
                 task_id=str(task.id),
