@@ -8,7 +8,8 @@ Queue 适配器：
 - 必须配置 AGENTOS_RABBITMQ_URL，使用真实 RabbitMQProducer
 
 Model Gateway 适配器：
-- 必须配置 AGENTOS_AI_PLATFORM_GRPC_ENDPOINT，使用 AIPlatformProviderAdapter
+- 配置为 host:port 时使用 gRPC AIPlatformProviderAdapter；
+- 配置为 http(s)://... 时使用 AIPlatformHttpProviderAdapter。
 
 优雅停止：捕获 SIGTERM/SIGINT，停止所有组件，等待活跃 Task 完成或超时后退出。
 """
@@ -25,9 +26,8 @@ import asyncpg  # type: ignore[import-untyped]
 
 from agentos.bootstrap.config import AppConfig
 from agentos.infrastructure.postgres.unit_of_work import PostgresUnitOfWork
-from agentos.worker.lease import LeaseRepository
 from agentos.worker.handlers import TaskHandler
-from agentos.worker.message import TaskMessage
+from agentos.worker.lease import LeaseRepository
 from agentos.worker.outbox_relay import OutboxRelay, QueueProducer
 from agentos.worker.recovery import RecoveryScanner
 
@@ -105,7 +105,10 @@ async def run_worker(config: AppConfig) -> None:
         try:
             loop.add_signal_handler(sig, _handle_signal)
         except NotImplementedError:
-            LOGGER.debug("asyncio signal handlers are not supported on this platform; skipping %s", sig)
+            LOGGER.debug(
+                "asyncio signal handlers are not supported on this platform; skipping %s",
+                sig,
+            )
 
     try:
         await stop_event.wait()
@@ -120,7 +123,7 @@ async def run_worker(config: AppConfig) -> None:
                 asyncio.gather(*background_tasks, return_exceptions=True),
                 timeout=_SHUTDOWN_TIMEOUT_SECONDS,
             )
-        except asyncio.TimeoutError:
+        except TimeoutError:
             LOGGER.warning(
                 "Worker 组件未在 %ds 内停止，强制取消",
                 _SHUTDOWN_TIMEOUT_SECONDS,
@@ -217,25 +220,12 @@ def _build_context_adapters(config: AppConfig) -> tuple[object, object]:
 
 
 def _build_model_gateway(config: AppConfig) -> object:
-    """构建 AI 中台 gRPC 模型网关；未配置时直接拒绝启动。"""
+    """构建 AI 中台模型网关；根据 endpoint 形式选择 gRPC 或 HTTP。"""
     from agentos.runtime.model_gateway import ModelGateway
 
     if config.ai_platform_grpc_endpoint:
-        LOGGER.info(
-            "使用 AIPlatformProviderAdapter，endpoint=%s",
-            config.ai_platform_grpc_endpoint,
-        )
         from agentos.domain.secret import CredentialBroker, SecretProvider, SecretRef
-        from agentos.infrastructure.grpc.ai_platform_adapter import AIPlatformProviderAdapter
-        from agentos.infrastructure.grpc.channel_manager import ChannelConfig, GrpcChannelManager
 
-        channel_manager = GrpcChannelManager()
-        channel_manager.register(
-            ChannelConfig(
-                endpoint=config.ai_platform_grpc_endpoint,
-                use_tls=config.ai_platform_use_tls,
-            )
-        )
         broker = CredentialBroker()
         secret_ref = SecretRef(
             ref_id="ai_platform_token",
@@ -246,6 +236,37 @@ def _build_model_gateway(config: AppConfig) -> object:
             scope="ai_platform:call",
         )
         platform_token = broker.resolve(secret_ref)
+
+        if config.ai_platform_grpc_endpoint.startswith(("http://", "https://")):
+            LOGGER.info(
+                "使用 AIPlatformHttpProviderAdapter，base_url=%s",
+                config.ai_platform_grpc_endpoint,
+            )
+            from agentos.infrastructure.http.ai_platform_adapter import (
+                AIPlatformHttpProviderAdapter,
+            )
+
+            return ModelGateway(
+                adapter=AIPlatformHttpProviderAdapter(
+                    base_url=config.ai_platform_grpc_endpoint,
+                    platform_token=platform_token,
+                )
+            )
+
+        LOGGER.info(
+            "使用 AIPlatformProviderAdapter，endpoint=%s",
+            config.ai_platform_grpc_endpoint,
+        )
+        from agentos.infrastructure.grpc.ai_platform_adapter import AIPlatformProviderAdapter
+        from agentos.infrastructure.grpc.channel_manager import ChannelConfig, GrpcChannelManager
+
+        channel_manager = GrpcChannelManager()
+        channel_manager.register(
+            ChannelConfig(
+                endpoint=config.ai_platform_grpc_endpoint,
+                use_tls=config.ai_platform_use_tls,
+            )
+        )
         adapter = AIPlatformProviderAdapter(
             channel_manager=channel_manager,
             endpoint=config.ai_platform_grpc_endpoint,
