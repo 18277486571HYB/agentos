@@ -30,9 +30,11 @@ def _load_sql(name: str) -> str:
 
 # 启动时加载，之后不再 I/O
 _SQL_RUN_INSERT = _load_sql("run_insert.sql")
+_SQL_RUN_SAVE = _load_sql("run_save.sql")
 _SQL_RUN_SELECT = _load_sql("run_select.sql")
 _SQL_RUN_UPDATE_STATUS = _load_sql("run_update_status.sql")
 _SQL_STEP_INSERT = _load_sql("step_insert.sql")
+_SQL_STEP_SAVE = _load_sql("step_save.sql")
 _SQL_STEP_LIST = _load_sql("step_list.sql")
 
 
@@ -135,6 +137,22 @@ class PostgresRunRepository:
         )
         return _row_to_run(row)
 
+    async def save_run(self, run: AgentRun) -> None:
+        """新增或更新 AgentRun，供 Worker 运行时幂等保存。"""
+        row = await self._fetchrow(
+            _SQL_RUN_SAVE,
+            run.id,
+            run.tenant_id,
+            run.agent_id,
+            run.status.value,
+            json.dumps(run.metadata, ensure_ascii=False),
+            run.created_at,
+            run.updated_at,
+            run.finished_at,
+        )
+        if row is None:
+            raise RunNotFoundError(run.tenant_id, run.id)
+
     async def get_run(self, *, tenant_id: str, run_id: uuid.UUID) -> AgentRun | None:
         """按租户和 ID 查询；不存在时返回 None。"""
         row = await self._fetchrow(_SQL_RUN_SELECT, tenant_id, run_id)
@@ -178,6 +196,24 @@ class PostgresRunRepository:
             step.input_data,
         )
         return _row_to_step(row)
+
+    async def save_step(self, step: AgentStep) -> None:
+        """新增或更新 AgentStep，供 Worker 运行时幂等保存。"""
+        row = await self._fetchrow(
+            _SQL_STEP_SAVE,
+            step.id,
+            step.run_id,
+            step.tenant_id,
+            step.step_index,
+            step.status.value,
+            step.created_at,
+            step.finished_at,
+            step.input_data,
+            step.output_data,
+            step.error_message,
+        )
+        if row is None:
+            raise ValueError(f"AgentStep tenant mismatch: tenant={step.tenant_id} step={step.id}")
 
     async def list_steps(
         self,

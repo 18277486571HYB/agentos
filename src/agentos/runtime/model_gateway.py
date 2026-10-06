@@ -11,12 +11,22 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import dataclass, field
 from typing import Any, AsyncIterator
 
 from agentos.domain.errors import DeadlineExceededError, ExternalDependencyError
 from agentos.domain.loop import LoopConfig, ModelMessage, ModelResponse, ToolCall
 
 LOGGER = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class ToolDefinition:
+    """Model-facing description of a tool available to the generic Agent."""
+
+    name: str
+    description: str = ""
+    input_schema: dict[str, Any] = field(default_factory=dict)
 
 
 class ModelGateway:

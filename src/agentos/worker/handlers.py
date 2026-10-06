@@ -148,6 +148,16 @@ class TaskHandler:
                 cancel_event=cancel_event,
             )
 
+            # Agent Loop can return a structured dependency failure without raising.
+            # Preserve that outcome instead of exposing it as a successful empty task.
+            if result.finish_reason != "stop" or result.error_message:
+                await self._mark_failed(
+                    task_id=task_id,
+                    tenant_id=tenant_id,
+                    error=result.error_message or f"Agent Loop 结束原因：{result.finish_reason}",
+                )
+                return
+
             # 5. 记录完成状态
             uow2 = self._uow_factory()
             async with uow2 as u2:
