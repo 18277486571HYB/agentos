@@ -11,7 +11,10 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from agentos.application.ports.tool_executor import ToolExecutorError, ToolTimeoutError
+from agentos.application.ports.tool_executor import (
+    ToolNotFoundError,
+    ToolTimeoutError,
+)
 from agentos.domain.loop import ToolCall, ToolResult
 
 LOGGER = logging.getLogger(__name__)
@@ -47,23 +50,23 @@ class InProcessToolExecutor:
     ) -> ToolResult:
         fn = _REGISTRY.get(call.tool_name)
         if fn is None:
-            raise ToolExecutorError(
+            raise ToolNotFoundError(
                 f"内置工具 {call.tool_name!r} 未注册，请确认 builtin_plugins 已初始化"
             )
         try:
             output = await asyncio.wait_for(fn(call.args), timeout=timeout_seconds)
             return ToolResult(tool_call_id=call.id, output=str(output), error=None)
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             raise ToolTimeoutError(
                 f"内置工具 {call.tool_name!r} 执行超时（{timeout_seconds}s）"
             ) from exc
-        except Exception as exc:
+        except Exception:
             LOGGER.warning(
                 "内置工具执行异常",
                 extra={"tool_name": call.tool_name},
                 exc_info=True,
             )
-            return ToolResult(tool_call_id=call.id, output="", error=str(exc))
+            return ToolResult(tool_call_id=call.id, output="", error="tool_execution_error")
 
 
 def is_inprocess(runtime_endpoint: str) -> bool:

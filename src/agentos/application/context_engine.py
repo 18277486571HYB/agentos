@@ -1,24 +1,19 @@
-"""ContextEngine: 为每次模型调用组装 session 上下文消息列表。
+"""正式的上下文组装应用服务。
 
-规则：只依赖 domain 层类型和 application/ports 中的抽象接口，禁止引入任何基础设施依赖。
-
-核心流程：
-  1. 从 PG EventStore 加载 session 全量事件。
-  2. 找到最后一个 CONTEXT_COMPACTED 检查点，其之前的事件已被摘要覆盖。
-  3. 将检查点之后的事件分为：最近尾窗（recent tail）和中间检索窗（middle window）。
-  4. 用 ES 混合检索（向量 + BM25 + 重排）从中间窗召回与 query 最相关的事件。
-  5. 拼装最终消息列表：[压缩摘要 SYSTEM] + [检索召回事件] + [最近尾窗事件]。
-  6. 若拼装后总字符数超过压缩阈值，触发 LLM 压缩，写入 CONTEXT_COMPACTED 事件。
+PostgreSQL EventStore 是事实源；最近窗口直接来自事件流，较早历史通过
+ContextRetrieverPort 从 Elasticsearch 召回。该模块不依赖任何基础设施 SDK。
 """
 
 from __future__ import annotations
 
 import logging
 import uuid
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from agentos.domain.event import AgentEvent, EventType
-from agentos.domain.loop import ModelMessage, MessageRole, LoopConfig
+from agentos.domain.loop import LoopConfig, MessageRole, ModelMessage
+from agentos.runtime.context import AgentContext
 
 if TYPE_CHECKING:
     from agentos.application.ports.context_compressor import ContextCompressorPort
@@ -27,66 +22,77 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(__name__)
 
-# 这些事件类型会被转换为 ModelMessage，其余均跳过
-_CONVERSATIONAL_TYPES = frozenset([
-    EventType.USER_MESSAGE,
-    EventType.MODEL_RESPONSE,
-    EventType.TOOL_RESULT,
-    EventType.TOOL_ERROR,
-    EventType.CONTEXT_COMPACTED,
-])
+_CONVERSATIONAL_TYPES = frozenset(
+    {
+        EventType.USER_MESSAGE,
+        EventType.MODEL_RESPONSE,
+        EventType.TOOL_RESULT,
+        EventType.TOOL_ERROR,
+        EventType.CONTEXT_COMPACTED,
+    }
+)
+_INDEXABLE_TYPES = frozenset(
+    {
+        EventType.USER_MESSAGE,
+        EventType.MODEL_RESPONSE,
+        EventType.TOOL_RESULT,
+        EventType.TOOL_ERROR,
+    }
+)
 
 
-def _event_to_message(event: AgentEvent) -> ModelMessage | None:
-    """将单条 AgentEvent 转换为 ModelMessage；不可转换时返回 None。"""
-    p = event.payload
-    etype = event.event_type
+def _event_content(event: AgentEvent) -> str:
+    """从事件 payload 提取用于上下文和预算计算的文本。"""
+    payload = event.payload
+    if event.event_type in {EventType.USER_MESSAGE, EventType.MODEL_RESPONSE}:
+        return str(payload.get("content", ""))
+    if event.event_type == EventType.TOOL_RESULT:
+        return str(payload.get("output", ""))
+    if event.event_type == EventType.TOOL_ERROR:
+        return str(payload.get("error", ""))
+    if event.event_type == EventType.TASK_CREATED:
+        return str(payload.get("input_message", ""))
+    if event.event_type == EventType.CONTEXT_COMPACTED:
+        return str(payload.get("summary", ""))
+    return ""
 
-    if etype == EventType.USER_MESSAGE:
-        return ModelMessage(role=MessageRole.USER, content=str(p.get("content", "")))
 
-    if etype == EventType.MODEL_RESPONSE:
-        return ModelMessage(role=MessageRole.ASSISTANT, content=str(p.get("content", "")))
-
-    if etype == EventType.TOOL_RESULT:
-        output = str(p.get("output", ""))
-        tool_call_id = event.correlation_id or p.get("tool_call_id", "")
+def _event_to_message(event: AgentEvent, *, legacy_user: bool = False) -> ModelMessage | None:
+    """将单条事件转换为模型消息。"""
+    payload = event.payload
+    if event.event_type == EventType.USER_MESSAGE:
+        return ModelMessage(role=MessageRole.USER, content=str(payload.get("content", "")))
+    if event.event_type == EventType.MODEL_RESPONSE:
+        return ModelMessage(role=MessageRole.ASSISTANT, content=str(payload.get("content", "")))
+    if event.event_type == EventType.TOOL_RESULT:
+        tool_call_id = event.correlation_id or payload.get("tool_call_id", "")
         return ModelMessage(
             role=MessageRole.TOOL,
-            content=output,
+            content=str(payload.get("output", "")),
             tool_call_id=str(tool_call_id) if tool_call_id else None,
         )
-
-    if etype == EventType.TOOL_ERROR:
-        error = str(p.get("error", ""))
-        tool_call_id = event.correlation_id or p.get("tool_call_id", "")
+    if event.event_type == EventType.TOOL_ERROR:
+        tool_call_id = event.correlation_id or payload.get("tool_call_id", "")
         return ModelMessage(
             role=MessageRole.TOOL,
-            content=f"[error] {error}",
+            content=f"[error] {payload.get('error', '')}",
             tool_call_id=str(tool_call_id) if tool_call_id else None,
         )
-
-    if etype == EventType.CONTEXT_COMPACTED:
-        summary = str(p.get("summary", ""))
-        if not summary:
-            return None
-        return ModelMessage(role=MessageRole.SYSTEM, content=summary)
-
+    if event.event_type == EventType.CONTEXT_COMPACTED:
+        summary = str(payload.get("summary", ""))
+        return ModelMessage(role=MessageRole.SYSTEM, content=summary) if summary else None
+    if legacy_user and event.event_type == EventType.TASK_CREATED:
+        content = str(payload.get("input_message", ""))
+        return ModelMessage(role=MessageRole.USER, content=content) if content else None
     return None
 
 
 def _total_chars(messages: list[ModelMessage]) -> int:
-    return sum(len(m.content) for m in messages)
+    return sum(len(message.content) for message in messages)
 
 
 class ContextEngine:
-    """每次 AgentLoop 调用模型前，调用 build_context() 获取消息列表。
-
-    依赖注入：
-    - event_store: EventStore (domain port)，从 PG 加载/写入事件。
-    - retriever: ContextRetrieverPort，ES 混合检索中间窗事件。
-    - compressor: ContextCompressorPort，LLM 压缩旧对话历史；可为 None（降级跳过压缩）。
-    """
+    """为每次模型调用从 PG 和 ES 构造有界的 AgentContext。"""
 
     def __init__(
         self,
@@ -98,9 +104,35 @@ class ContextEngine:
         self._retriever = retriever
         self._compressor = compressor
 
-    # ------------------------------------------------------------------
-    # Public API
-    # ------------------------------------------------------------------
+    async def build(
+        self,
+        *,
+        instructions: str,
+        model_config: dict[str, Any],
+        loop_config: LoopConfig,
+        run_id: uuid.UUID,
+        tenant_id: str,
+        session_id: uuid.UUID,
+        query: str,
+        current_input: str | None = None,
+        events: list[AgentEvent] | None = None,
+    ) -> AgentContext:
+        """构造正式运行时上下文；事件缺省时从当前 UoW 的 PG 读取。"""
+        messages = await self.build_context(
+            session_id=session_id,
+            tenant_id=tenant_id,
+            query=query,
+            loop_config=loop_config,
+            events=events,
+            current_input=current_input,
+        )
+        context = AgentContext.create(
+            run_id=run_id,
+            tenant_id=tenant_id,
+            config=loop_config,
+            system_prompt=instructions,
+        )
+        return replace(context, messages=tuple(messages))
 
     async def build_context(
         self,
@@ -109,60 +141,60 @@ class ContextEngine:
         tenant_id: str,
         query: str,
         loop_config: LoopConfig,
+        events: list[AgentEvent] | None = None,
+        current_input: str | None = None,
     ) -> list[ModelMessage]:
-        """返回供本次模型调用使用的消息列表。
-
-        列表结构（按时间顺序）：
-          [CONTEXT_COMPACTED 摘要（若有）] + [ES 召回的中间窗事件] + [最近尾窗事件]
-
-        不修改任何持久化状态，只读。
-        压缩触发请单独调用 maybe_compress()。
-        """
-        all_events = await self._store.load_session_events(session_id, tenant_id)
+        """返回 `[摘要] + [历史召回] + [最近窗口]` 的消息列表。"""
+        all_events = (
+            list(events)
+            if events is not None
+            else await self._store.load_session_events(session_id, tenant_id)
+        )
+        all_events.sort(key=lambda event: event.sequence or 0)
         if not all_events:
-            return []
+            return self._fallback_current_input(current_input)
 
-        # 1. 找到最后一个压缩检查点
         compaction_event, post_compaction = self._split_at_last_compaction(all_events)
-
-        # 2. 切分尾窗和中间窗
+        legacy_task_ids = self._legacy_task_ids(post_compaction)
         recent_tail, middle_window = self._split_recent_tail(
-            post_compaction, loop_config.context_recent_window
+            post_compaction,
+            loop_config.context_recent_window,
+            legacy_task_ids,
         )
 
-        # 3. 从中间窗做 ES 检索（若中间窗非空）
         retrieved: list[AgentEvent] = []
         if middle_window and query:
-            max_seq = middle_window[-1].sequence or 0
+            max_sequence = max((event.sequence or 0) for event in middle_window)
             try:
                 retrieved = await self._retriever.retrieve(
                     query=query,
                     session_id=session_id,
                     tenant_id=tenant_id,
-                    max_sequence=max_seq,
+                    max_sequence=max_sequence,
                     top_k=loop_config.context_retrieval_top_k,
                 )
             except Exception as exc:
-                # 检索失败降级：直接截取中间窗末尾 top_k 条
-                LOGGER.warning("context retrieval failed, falling back to recency: %s", exc)
-                retrieved = middle_window[-loop_config.context_retrieval_top_k:]
+                LOGGER.warning("历史上下文检索失败，降级为中间窗口尾部：%s", exc)
+                retrieved = middle_window[-loop_config.context_retrieval_top_k :]
 
-        # 4. 合并并去重（以 sequence 为主键），保持升序
         merged = self._merge_events(retrieved, recent_tail)
-
-        # 5. 转换为消息列表；若有压缩摘要，最前面插入 SYSTEM 消息
         messages: list[ModelMessage] = []
         if compaction_event is not None:
-            msg = _event_to_message(compaction_event)
-            if msg is not None:
-                messages.append(msg)
-
+            summary = _event_to_message(compaction_event)
+            if summary is not None:
+                messages.append(summary)
         for event in merged:
-            msg = _event_to_message(event)
-            if msg is not None:
-                messages.append(msg)
+            message = _event_to_message(
+                event,
+                legacy_user=event.event_type == EventType.TASK_CREATED
+                and event.task_id in legacy_task_ids,
+            )
+            if message is not None:
+                messages.append(message)
 
-        return messages
+        if current_input and not self._contains_current_user(messages, current_input):
+            messages.append(ModelMessage(role=MessageRole.USER, content=current_input))
+        return self._budget_trim(messages, loop_config)
 
     async def maybe_compress(
         self,
@@ -172,107 +204,128 @@ class ContextEngine:
         query: str,
         loop_config: LoopConfig,
     ) -> bool:
-        """若当前 context 超过压缩阈值，触发 LLM 压缩并写入 CONTEXT_COMPACTED 事件。
-
-        返回 True 表示压缩已执行；False 表示未达到阈值或压缩器不可用。
-        压缩失败时记录 warning 并返回 False，不向上抛出异常，保证 AgentLoop 可继续运行。
-        """
+        """超出预算时压缩中间历史，并将摘要作为新事件写回 PG。"""
         if self._compressor is None:
             return False
-
         messages = await self.build_context(
             session_id=session_id,
             tenant_id=tenant_id,
             query=query,
             loop_config=loop_config,
         )
-        if not messages:
-            return False
-
         threshold_chars = int(loop_config.max_context_chars * loop_config.compression_threshold)
-        if _total_chars(messages) <= threshold_chars:
+        if not messages or _total_chars(messages) <= threshold_chars:
             return False
 
-        # 只压缩尾窗之外的部分，尾窗保持原样
         all_events = await self._store.load_session_events(session_id, tenant_id)
         _, post_compaction = self._split_at_last_compaction(all_events)
-        recent_tail, to_compress_events = self._split_recent_tail(
-            post_compaction, loop_config.context_recent_window
+        legacy_task_ids = self._legacy_task_ids(post_compaction)
+        _, to_compress = self._split_recent_tail(
+            post_compaction, loop_config.context_recent_window, legacy_task_ids
         )
-
-        if not to_compress_events:
-            return False
-
-        to_compress_msgs = [
-            m for e in to_compress_events
-            if (m := _event_to_message(e)) is not None
+        compress_messages = [
+            message
+            for event in to_compress
+            if (
+                message := _event_to_message(
+                    event,
+                    legacy_user=event.event_type == EventType.TASK_CREATED
+                    and event.task_id in legacy_task_ids,
+                )
+            )
+            is not None
         ]
-        if not to_compress_msgs:
+        if not compress_messages:
             return False
 
         try:
-            summary = await self._compressor.compress(to_compress_msgs, tenant_id=tenant_id)
+            summary = await self._compressor.compress(compress_messages, tenant_id=tenant_id)
         except Exception as exc:
-            LOGGER.warning("context compression failed, skipping: %s", exc)
+            LOGGER.warning("上下文压缩失败，继续使用未压缩上下文：%s", exc)
+            return False
+        if not summary.strip():
             return False
 
-        # 写入 CONTEXT_COMPACTED 事件；sequence 由 EventStore 赋值
         compaction_event = AgentEvent.create(
             tenant_id=tenant_id,
             session_id=session_id,
             event_type=EventType.CONTEXT_COMPACTED,
             payload={
                 "summary": summary,
-                # 记录压缩覆盖的 sequence 范围，供 audit 使用
-                "compressed_from_sequence": to_compress_events[0].sequence,
-                "compressed_to_sequence": to_compress_events[-1].sequence,
+                "compressed_from_sequence": to_compress[0].sequence,
+                "compressed_to_sequence": to_compress[-1].sequence,
             },
         )
         await self._store.append(compaction_event)
-        LOGGER.info(
-            "context compacted",
-            extra={
-                "session_id": str(session_id),
-                "compressed_events": len(to_compress_events),
-            },
-        )
+        LOGGER.info("上下文历史已压缩", extra={"session_id": str(session_id)})
         return True
 
-    # ------------------------------------------------------------------
-    # Internal helpers
-    # ------------------------------------------------------------------
+    @staticmethod
+    def _fallback_current_input(current_input: str | None) -> list[ModelMessage]:
+        if not current_input:
+            return []
+        return [ModelMessage(role=MessageRole.USER, content=current_input)]
+
+    @staticmethod
+    def _contains_current_user(messages: list[ModelMessage], content: str) -> bool:
+        return any(
+            message.role == MessageRole.USER and message.content == content for message in messages
+        )
+
+    @staticmethod
+    def _legacy_task_ids(events: list[AgentEvent]) -> set[uuid.UUID]:
+        user_task_ids = {
+            event.task_id
+            for event in events
+            if event.event_type == EventType.USER_MESSAGE and event.task_id is not None
+        }
+        return {
+            event.task_id
+            for event in events
+            if event.event_type == EventType.TASK_CREATED
+            and event.task_id is not None
+            and event.task_id not in user_task_ids
+            and str(event.payload.get("input_message", ""))
+        }
 
     @staticmethod
     def _split_at_last_compaction(
         events: list[AgentEvent],
     ) -> tuple[AgentEvent | None, list[AgentEvent]]:
-        """找到最后一个 CONTEXT_COMPACTED 事件，返回 (该事件, 其后的所有事件)。
-
-        未找到时返回 (None, events)，即全部事件都进入后续处理。
-        """
-        last_idx = -1
-        for i, e in enumerate(events):
-            if e.event_type == EventType.CONTEXT_COMPACTED:
-                last_idx = i
-
-        if last_idx == -1:
+        last_index = max(
+            (
+                index
+                for index, event in enumerate(events)
+                if event.event_type == EventType.CONTEXT_COMPACTED
+            ),
+            default=-1,
+        )
+        if last_index < 0:
             return None, events
-
-        return events[last_idx], events[last_idx + 1:]
+        return events[last_index], events[last_index + 1 :]
 
     @staticmethod
     def _split_recent_tail(
         events: list[AgentEvent],
         window: int,
+        legacy_task_ids: set[uuid.UUID],
     ) -> tuple[list[AgentEvent], list[AgentEvent]]:
-        """将事件列表切为 (recent_tail, middle_window)。
-
-        recent_tail 是末尾 window 条事件（始终注入上下文）；
-        middle_window 是更早的部分（通过 ES 检索过滤）。
-        """
-        if len(events) <= window:
-            return events, []
-        cut = len(events) - window
+        if not events:
+            return [], []
+        turns = 0
+        cut = len(events)
+        for index in range(len(events) - 1, -1, -1):
+            event = events[index]
+            is_user_turn = event.event_type == EventType.USER_MESSAGE or (
+                event.event_type == EventType.TASK_CREATED and event.task_id in legacy_task_ids
+            )
+            if is_user_turn:
+                turns += 1
+                if turns >= window:
+                    cut = index
+                    break
+        if turns < window:
+            cut = 0
         return events[cut:], events[:cut]
 
     @staticmethod
@@ -280,13 +333,21 @@ class ContextEngine:
         retrieved: list[AgentEvent],
         tail: list[AgentEvent],
     ) -> list[AgentEvent]:
-        """合并检索结果与尾窗，按 sequence 去重后升序排列。"""
-        seen: set[int | None] = set()
-        merged: list[AgentEvent] = []
-        for e in retrieved + tail:
-            key = e.sequence
-            if key not in seen:
-                seen.add(key)
-                merged.append(e)
-        merged.sort(key=lambda e: e.sequence or 0)
-        return merged
+        by_sequence: dict[int, AgentEvent] = {}
+        for event in retrieved + tail:
+            if event.sequence is not None:
+                by_sequence[event.sequence] = event
+        return [by_sequence[sequence] for sequence in sorted(by_sequence)]
+
+    @staticmethod
+    def _budget_trim(messages: list[ModelMessage], loop_config: LoopConfig) -> list[ModelMessage]:
+        budget = loop_config.max_context_chars
+        if _total_chars(messages) <= budget:
+            return messages
+        system = [message for message in messages if message.role == MessageRole.SYSTEM]
+        non_system = [message for message in messages if message.role != MessageRole.SYSTEM]
+        total = _total_chars(system) + _total_chars(non_system)
+        while non_system and total > budget:
+            removed = non_system.pop(0)
+            total -= len(removed.content)
+        return system + non_system

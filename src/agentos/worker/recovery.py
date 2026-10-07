@@ -11,8 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import UTC, datetime
-from pathlib import Path
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import asyncpg  # type: ignore[import-untyped]
@@ -24,15 +24,6 @@ from agentos.worker.message import TaskMessage
 
 LOGGER = logging.getLogger(__name__)
 
-_SQL_DIR = Path(__file__).parent.parent / "infrastructure" / "postgres" / "sql"
-
-
-def _load_sql(name: str) -> str:
-    return (_SQL_DIR / name).read_text(encoding="utf-8")
-
-
-_SQL_STALE_TASKS = _load_sql("recovery_stale_tasks.sql")
-
 
 class RecoveryScanner:
     """扫描并恢复超时 Task 和 UNKNOWN Operation 的后台 Worker。
@@ -43,13 +34,17 @@ class RecoveryScanner:
     def __init__(
         self,
         pool: asyncpg.Pool,
-        uow_factory: "UoWFactory",
+        uow_factory: Callable[[], UnitOfWork],
         *,
         scan_interval_seconds: float = 30.0,
+        recovery_claim_seconds: int = 300,
+        batch_size: int = 50,
     ) -> None:
         self._pool = pool
         self._uow_factory = uow_factory
         self._scan_interval = scan_interval_seconds
+        self._recovery_claim_seconds = recovery_claim_seconds
+        self._batch_size = batch_size
         self._running = False
 
     async def run_forever(self) -> None:
@@ -75,32 +70,35 @@ class RecoveryScanner:
         await self._log_unknown_operations()
 
     async def _recover_stale_tasks(self) -> None:
-        """扫描租约已过期但 Task 仍在非终态的记录，写入 RECOVER_TASK 消息到 Outbox。"""
-        async with self._pool.acquire() as conn:
-            rows = await conn.fetch(_SQL_STALE_TASKS, datetime.now(UTC))
-
-        if not rows:
-            return
-
-        LOGGER.info("RecoveryScanner 发现 %d 条超时 Task，写入恢复消息", len(rows))
-
+        """原子领取过期 Task，并在同一事务中写入恢复消息。"""
+        now = datetime.now(UTC)
+        claim_until = now + timedelta(seconds=self._recovery_claim_seconds)
         uow = self._uow_factory()
         async with uow as u:
-            for row in rows:
-                task_id = str(row["task_id"])
-                tenant_id = str(row["tenant_id"])
+            claims = await u.tasks.claim_stale_for_recovery(
+                now=now,
+                claim_until=claim_until,
+                limit=self._batch_size,
+            )
+            if not claims:
+                return
+
+            for claim in claims:
                 msg = TaskMessage.for_recover(
-                    tenant_id=tenant_id,
-                    task_id=task_id,
+                    tenant_id=claim.tenant_id,
+                    task_id=str(claim.task_id),
                     reason="租约超时，Worker 可能已崩溃",
+                    generation=claim.generation,
                 )
                 await u.outbox.publish(
                     topic="agentos.tasks",
                     payload=msg.to_bytes(),
                     idempotency_key=msg.idempotency_key,
-                    tenant_id=tenant_id,
+                    tenant_id=claim.tenant_id,
                 )
             await u.commit()
+
+        LOGGER.info("RecoveryScanner 已领取 %d 条超时 Task", len(claims))
 
     async def _log_unknown_operations(self) -> None:
         """扫描 UNKNOWN 状态的 Operation，记录日志供人工核查。"""
@@ -124,11 +122,3 @@ class RecoveryScanner:
 
     def stop(self) -> None:
         self._running = False
-
-
-# 类型别名，避免循环引用
-class UoWFactory:
-    """UnitOfWork 工厂接口存根，生产环境由 PostgresUnitOfWork 工厂替换。"""
-
-    def __call__(self) -> "UnitOfWork":  # type: ignore[return]
-        ...

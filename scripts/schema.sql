@@ -68,6 +68,39 @@ CREATE INDEX IF NOT EXISTS idx_sessions_tenant_created
 -- sessions use only the immutable config JSON document.
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS config JSONB NOT NULL DEFAULT '{}';
 
+-- Historical 0002 installations made these retired columns mandatory.  The
+-- current Session repository no longer supplies them, so make them nullable
+-- without dropping their data or indexes.  The conditional block is safe for
+-- fresh installations where the retired columns do not exist.
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1
+        FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'sessions'
+          AND column_name = 'agent_id'
+    ) THEN
+        EXECUTE format(
+            'ALTER TABLE %I.sessions ALTER COLUMN agent_id DROP NOT NULL',
+            current_schema()
+        );
+    END IF;
+    IF EXISTS (
+        SELECT 1
+        FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'sessions'
+          AND column_name = 'agent_version_id'
+    ) THEN
+        EXECUTE format(
+            'ALTER TABLE %I.sessions ALTER COLUMN agent_version_id DROP NOT NULL',
+            current_schema()
+        );
+    END IF;
+END
+$$;
+
 -- ── tasks ────────────────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS tasks (
     id             UUID         PRIMARY KEY,
@@ -84,6 +117,13 @@ CREATE TABLE IF NOT EXISTS tasks (
     updated_at     TIMESTAMPTZ  NOT NULL,
     finished_at    TIMESTAMPTZ  NULL
 );
+
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS recovery_generation BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS recovery_claimed_until TIMESTAMPTZ NULL;
+
+CREATE INDEX IF NOT EXISTS idx_tasks_recovery_claim
+    ON tasks (recovery_claimed_until, updated_at)
+    WHERE status IN ('running', 'waiting', 'paused');
 
 CREATE INDEX IF NOT EXISTS idx_tasks_tenant_session
     ON tasks (tenant_id, session_id, created_at DESC);
@@ -199,12 +239,33 @@ CREATE TABLE IF NOT EXISTS outbox (
     tenant_id        VARCHAR(128) NOT NULL,
     created_at       TIMESTAMPTZ  NOT NULL,
     delivered_at     TIMESTAMPTZ  NULL,
+    attempt_count    INTEGER      NOT NULL DEFAULT 0,
+    next_attempt_at  TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    lease_owner      TEXT         NULL,
+    lease_token      UUID         NULL,
+    lease_expires_at TIMESTAMPTZ  NULL,
+    last_error       TEXT         NULL,
+    failed_at        TIMESTAMPTZ  NULL,
+    failure_reason   TEXT         NULL,
     UNIQUE (idempotency_key)
 );
 
-CREATE INDEX IF NOT EXISTS idx_outbox_undelivered
-    ON outbox (created_at)
-    WHERE delivered_at IS NULL;
+ALTER TABLE outbox ADD COLUMN IF NOT EXISTS attempt_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE outbox ADD COLUMN IF NOT EXISTS next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP;
+ALTER TABLE outbox ADD COLUMN IF NOT EXISTS lease_owner TEXT NULL;
+ALTER TABLE outbox ADD COLUMN IF NOT EXISTS lease_token UUID NULL;
+ALTER TABLE outbox ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ NULL;
+ALTER TABLE outbox ADD COLUMN IF NOT EXISTS last_error TEXT NULL;
+ALTER TABLE outbox ADD COLUMN IF NOT EXISTS failed_at TIMESTAMPTZ NULL;
+ALTER TABLE outbox ADD COLUMN IF NOT EXISTS failure_reason TEXT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_outbox_claimable
+    ON outbox (next_attempt_at, created_at)
+    WHERE delivered_at IS NULL AND failed_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_outbox_lease_expiry
+    ON outbox (lease_expires_at)
+    WHERE delivered_at IS NULL AND failed_at IS NULL AND lease_expires_at IS NOT NULL;
 
 -- ── task_leases ──────────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS task_leases (

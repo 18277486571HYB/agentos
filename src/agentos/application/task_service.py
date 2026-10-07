@@ -11,6 +11,7 @@ from __future__ import annotations
 import uuid
 from typing import TYPE_CHECKING
 
+from agentos.application.ports.event_index_message import EventIndexMessage
 from agentos.domain.errors import ConflictError, NotFoundError
 from agentos.domain.event import AgentEvent, EventType
 from agentos.domain.session import SessionStatus
@@ -40,7 +41,7 @@ class TaskApplicationService:
         三者在同一事务内提交，保证一致性。
         """
         async with self._uow as uow:
-            session = await uow.sessions.get(session_id, tenant_id)
+            session = await uow.sessions.get_for_update(session_id, tenant_id)
             if session is None:
                 raise NotFoundError("Session", str(session_id))
             if not session.can_accept_task:
@@ -59,7 +60,6 @@ class TaskApplicationService:
             running_session = session.with_status(SessionStatus.RUNNING)
             await uow.sessions.save(running_session)
 
-            # 写入 TASK_CREATED 事件（append-only 事实）
             event = AgentEvent.create(
                 tenant_id=tenant_id,
                 session_id=session_id,
@@ -80,7 +80,15 @@ class TaskApplicationService:
                 task_id=task.id,
                 payload={"content": input_message},
             )
-            await uow.events.append(user_event)
+            persisted_user_event = await uow.events.append(user_event)
+            if persisted_user_event is not None:
+                index_message = EventIndexMessage.from_event(persisted_user_event)
+                await uow.outbox.publish(
+                    topic="agentos.events.index",
+                    payload=index_message.to_bytes(),
+                    idempotency_key=index_message.idempotency_key,
+                    tenant_id=tenant_id,
+                )
 
             task_message = TaskMessage.for_execute(
                 tenant_id=tenant_id,
@@ -138,10 +146,16 @@ class TaskApplicationService:
             task = await uow.tasks.get(task_id, tenant_id)
             if task is None:
                 raise NotFoundError("Task", str(task_id))
+            session = await uow.sessions.get_for_update(task.session_id, tenant_id)
+            if session is None:
+                raise NotFoundError("Session", str(task.session_id))
+            # Refresh the task after taking the Session lock so cancellation and
+            # submission observe a consistent per-session ordering.
+            task = await uow.tasks.get(task_id, tenant_id)
+            if task is None:
+                raise NotFoundError("Task", str(task_id))
             if not task.is_cancellable:
-                raise ConflictError(
-                    f"Task {task_id} 当前状态为 {task.status}，不允许取消"
-                )
+                raise ConflictError(f"Task {task_id} 当前状态为 {task.status}，不允许取消")
             cancelled = task.with_status(TaskStatus.CANCELLED)
             await uow.tasks.save(cancelled)
 
@@ -152,6 +166,19 @@ class TaskApplicationService:
                 task_id=task.id,
             )
             await uow.events.append(event)
+            if session.status == SessionStatus.RUNNING:
+                await uow.sessions.save(session.with_status(SessionStatus.IDLE))
+
+            cancel_message = TaskMessage.for_cancel(
+                tenant_id=tenant_id,
+                task_id=str(task.id),
+            )
+            await uow.outbox.publish(
+                topic="agentos.tasks",
+                payload=cancel_message.to_bytes(),
+                idempotency_key=cancel_message.idempotency_key,
+                tenant_id=tenant_id,
+            )
             await uow.commit()
         return cancelled
 

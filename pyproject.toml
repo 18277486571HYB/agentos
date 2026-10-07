@@ -39,7 +39,7 @@ document = [
   "python-docx>=1.1,<2",  # DOCX 文本提取，用于 document.read_text 内置工具
 ]
 search = [
-  "elasticsearch>=8.0,<9",  # ES 混合检索，用于 MemoryContextEngine 生产模式
+  "elasticsearch>=8.0,<9",  # Application ContextEngine 的生产检索适配器
 ]
 queue = [
   "aio-pika>=9.0,<10",  # RabbitMQ 异步客户端，用于 OutboxRelay 生产模式
@@ -58,6 +58,7 @@ where = ["src"]
 target-version = "py311"
 line-length = 100
 src = ["src", "tests"]
+extend-exclude = [".claude", "_check_db.py", "_create_db.py", "runner_orig.py"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "ASYNC"]

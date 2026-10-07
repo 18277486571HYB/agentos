@@ -1,18 +1,14 @@
-"""RabbitMQConsumer: consumes TaskMessage from a RabbitMQ queue and dispatches to TaskHandler.
+"""RabbitMQ 任务消费者。
 
-Rules:
-- Uses aio-pika RobustConnection; auto-reconnects on broker restarts without extra retry logic.
-- prefetch_count=1: at-most-one in-flight message per worker process, prevents head-of-line blocking.
-- Messages are ack'd after successful handle(); nack'd with requeue=False for parse errors and
-  non-retryable actions so they go to the dead-letter queue rather than loop forever.
-- Graceful shutdown: sets stop_event, then nacks the current message back for requeue so another
-  worker can pick it up.
+消费者使用 caller 提供的固定队列名，并为该队列声明独立的 DLX/DLQ。处理失败时只
+按消息头中的计数执行有限次显式重发；重发得到肯定确认后才确认原消息。
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -22,14 +18,13 @@ LOGGER = logging.getLogger(__name__)
 
 _PREFETCH_COUNT = 1
 _RECONNECT_DELAY_SECONDS = 5
+_DEFAULT_MAX_RETRIES = 3
+_DEFAULT_PUBLISH_TIMEOUT_SECONDS = 10.0
+_RETRY_HEADER = "x-agentos-retry-count"
 
 
 class RabbitMQConsumer:
-    """Consume TaskMessages from a durable RabbitMQ queue and hand them to TaskHandler.
-
-    One consumer per worker process.  The queue is declared durable and bound to the
-    topic exchange so messages survive broker restarts.
-    """
+    """消费 TaskMessage，并将不可处理消息路由到 DLQ。"""
 
     def __init__(
         self,
@@ -38,36 +33,54 @@ class RabbitMQConsumer:
         exchange_name: str,
         queue_name: str,
         routing_key: str,
+        max_retries: int = _DEFAULT_MAX_RETRIES,
+        publish_timeout_seconds: float = _DEFAULT_PUBLISH_TIMEOUT_SECONDS,
     ) -> None:
         if not url:
-            raise ValueError("RabbitMQ URL cannot be empty")
+            raise ValueError("RabbitMQ URL 不能为空")
+        if not exchange_name:
+            raise ValueError("RabbitMQ 交换机名称不能为空")
+        if not queue_name:
+            raise ValueError("RabbitMQ 队列名称不能为空，必须由 caller 显式提供")
+        if not routing_key:
+            raise ValueError("RabbitMQ routing key 不能为空")
+        if max_retries < 0:
+            raise ValueError("RabbitMQ 最大重试次数不能为负数")
+        if not math.isfinite(publish_timeout_seconds) or publish_timeout_seconds <= 0:
+            raise ValueError("RabbitMQ 发布超时必须是有限的正数")
+
         self._url = url
         self._handler = handler
         self._exchange_name = exchange_name
         self._queue_name = queue_name
         self._routing_key = routing_key
-        self._stop_event: asyncio.Event = asyncio.Event()
+        self._max_retries = max_retries
+        self._publish_timeout_seconds = publish_timeout_seconds
+        self._dlx_name = f"{queue_name}.dlx"
+        self._dlq_name = f"{queue_name}.dlq"
+        self._dlq_routing_key = self._dlq_name
+        self._stop_event = asyncio.Event()
         self._connection: Any = None
 
     async def run_forever(self) -> None:
-        """Start consuming; reconnects on transient failures until stop() is called."""
+        """持续消费并在连接异常后重连，直到收到停止信号。"""
         try:
-            import aio_pika  # type: ignore[import-untyped]
+            import aio_pika
         except ImportError as exc:
-            raise ImportError(
-                "aio-pika is required for RabbitMQConsumer: "
-                "uv add 'aio-pika>=9.0,<10'"
-            ) from exc
+            raise ImportError("aio-pika 未安装，RabbitMQ 消费者需要队列可选依赖") from exc
 
         LOGGER.info(
-            "RabbitMQ consumer starting",
+            "RabbitMQ 消费者启动",
             extra={"exchange": self._exchange_name, "queue": self._queue_name},
         )
 
         while not self._stop_event.is_set():
             try:
                 self._connection = await aio_pika.connect_robust(self._url)
-                channel = await self._connection.channel()
+                channel = await self._connection.channel(
+                    publisher_confirms=True,
+                    on_return_raises=True,
+                )
                 await channel.set_qos(prefetch_count=_PREFETCH_COUNT)
 
                 exchange = await channel.declare_exchange(
@@ -75,71 +88,192 @@ class RabbitMQConsumer:
                     aio_pika.ExchangeType.TOPIC,
                     durable=True,
                 )
+                dlx = await channel.declare_exchange(
+                    self._dlx_name,
+                    aio_pika.ExchangeType.DIRECT,
+                    durable=True,
+                )
+                dlq = await channel.declare_queue(self._dlq_name, durable=True)
+                await dlq.bind(dlx, routing_key=self._dlq_routing_key)
                 queue = await channel.declare_queue(
                     self._queue_name,
                     durable=True,
+                    arguments={
+                        "x-dead-letter-exchange": self._dlx_name,
+                        "x-dead-letter-routing-key": self._dlq_routing_key,
+                    },
                 )
                 await queue.bind(exchange, routing_key=self._routing_key)
 
-                LOGGER.info(
-                    "RabbitMQ consumer ready, waiting for messages",
-                    extra={"queue": self._queue_name},
-                )
-
+                LOGGER.info("RabbitMQ 消费者已就绪", extra={"queue": self._queue_name})
                 async with queue.iterator() as queue_iter:
-                    async for message in queue_iter:
-                        if self._stop_event.is_set():
-                            # Return the message so another worker picks it up
-                            await message.nack(requeue=True)
-                            break
-                        await self._dispatch(message)
-
+                    await self._consume(queue_iter, exchange, aio_pika)
             except asyncio.CancelledError:
                 break
-            except Exception as exc:
-                if self._stop_event.is_set():
-                    break
-                LOGGER.warning(
-                    "RabbitMQ consumer connection lost, retrying in %ds: %s",
-                    _RECONNECT_DELAY_SECONDS,
-                    exc,
-                )
-                await asyncio.sleep(_RECONNECT_DELAY_SECONDS)
+            except Exception:
+                if not self._stop_event.is_set():
+                    LOGGER.warning("RabbitMQ 消费循环异常，将在有限延迟后重试")
+                    await self._wait_before_reconnect()
             finally:
-                if self._connection is not None and not self._connection.is_closed:
-                    await self._connection.close()
+                connection = self._connection
                 self._connection = None
+                await self._close_connection(connection)
 
-        LOGGER.info("RabbitMQ consumer stopped")
+        LOGGER.info("RabbitMQ 消费者已停止", extra={"queue": self._queue_name})
 
-    async def _dispatch(self, message: Any) -> None:
-        """Parse one message and dispatch to handler; ack or nack based on outcome."""
+    async def _consume(self, queue_iter: Any, exchange: Any, aio_pika: Any) -> None:
+        """同时等待消息和停止信号，使空闲迭代器也能及时退出。"""
+        while not self._stop_event.is_set():
+            next_task = asyncio.create_task(anext(queue_iter))
+            stop_task = asyncio.create_task(self._stop_event.wait())
+            message: Any = None
+            try:
+                done, _ = await asyncio.wait(
+                    (next_task, stop_task),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if stop_task in done:
+                    if next_task in done:
+                        try:
+                            message = next_task.result()
+                        except StopAsyncIteration:
+                            message = None
+                    if message is not None:
+                        await message.nack(requeue=True)
+                    return
+
+                try:
+                    message = next_task.result()
+                except StopAsyncIteration:
+                    return
+
+                if self._stop_event.is_set():
+                    await message.nack(requeue=True)
+                    return
+                await self._dispatch(message, exchange, aio_pika)
+            finally:
+                for task in (next_task, stop_task):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(next_task, stop_task, return_exceptions=True)
+
+    async def _dispatch(self, message: Any, exchange: Any, aio_pika: Any) -> None:
+        """解析一条消息，并按处理结果确认、有限重发或转入 DLQ。"""
         from agentos.worker.message import RetryPolicy, TaskMessage
 
         try:
             task_msg = TaskMessage.from_bytes(message.body)
-        except Exception as exc:
-            LOGGER.warning(
-                "Unparseable TaskMessage discarded: %s (body prefix: %r)",
-                exc,
-                message.body[:120],
-            )
-            # Malformed message — send to DLQ, never requeue
+        except Exception:
+            LOGGER.warning("RabbitMQ 消息格式无效，已转入死信队列")
             await message.nack(requeue=False)
             return
 
         try:
             await self._handler.handle(task_msg)
-            await message.ack()
-        except Exception as exc:
-            LOGGER.exception(
-                "TaskHandler raised unexpected error; nacking message",
-                extra={"task_id": task_msg.task_id, "action": task_msg.action},
+        except asyncio.CancelledError:
+            await message.nack(requeue=True)
+            raise
+        except Exception:
+            if task_msg.retry_policy != RetryPolicy.RETRYABLE:
+                LOGGER.error(
+                    "RabbitMQ 消息策略禁止重试，已转入死信队列",
+                    extra={"task_id": task_msg.task_id, "action": task_msg.action.value},
+                )
+                await message.nack(requeue=False)
+                return
+
+            retry_count = self._retry_count(message)
+            if retry_count >= self._max_retries:
+                LOGGER.error(
+                    "RabbitMQ 消息重试次数已耗尽，已转入死信队列",
+                    extra={
+                        "task_id": task_msg.task_id,
+                        "action": task_msg.action.value,
+                        "retry_count": retry_count,
+                    },
+                )
+                await message.nack(requeue=False)
+                return
+
+            headers = dict(getattr(message, "headers", None) or {})
+            headers[_RETRY_HEADER] = retry_count + 1
+            headers.setdefault("idempotency_key", task_msg.idempotency_key)
+            retry_message = aio_pika.Message(
+                body=message.body,
+                delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
+                headers=headers,
+                content_type=getattr(message, "content_type", None) or "application/json",
+                message_id=getattr(message, "message_id", None) or task_msg.message_id,
             )
-            # Handler already persisted FAILED state; only requeue if explicitly retryable
-            requeue = task_msg.retry_policy == RetryPolicy.RETRYABLE
-            await message.nack(requeue=requeue)
+            try:
+                confirmation = await exchange.publish(
+                    retry_message,
+                    routing_key=self._routing_key,
+                    mandatory=True,
+                    timeout=self._publish_timeout_seconds,
+                )
+                self._require_positive_confirmation(confirmation)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                LOGGER.error(
+                    "RabbitMQ 重发未获得肯定确认，已转入死信队列",
+                    extra={"task_id": task_msg.task_id, "retry_count": retry_count + 1},
+                )
+                await message.nack(requeue=False)
+                return
+            # 只有重发得到肯定确认后，才确认仍在原队列中的消息。
+            await message.ack()
+            LOGGER.warning(
+                "RabbitMQ 消息处理失败，已完成有限重发",
+                extra={
+                    "task_id": task_msg.task_id,
+                    "action": task_msg.action.value,
+                    "retry_count": retry_count + 1,
+                },
+            )
+            return
+
+        await message.ack()
+
+    async def _wait_before_reconnect(self) -> None:
+        try:
+            await asyncio.wait_for(
+                self._stop_event.wait(),
+                timeout=_RECONNECT_DELAY_SECONDS,
+            )
+        except TimeoutError:
+            return
+
+    async def _close_connection(self, connection: Any) -> None:
+        if connection is None or self._is_closed(connection):
+            return
+        try:
+            await connection.close()
+        except Exception:
+            LOGGER.warning("RabbitMQ 消费者连接关闭失败")
+
+    @staticmethod
+    def _retry_count(message: Any) -> int:
+        value = (getattr(message, "headers", None) or {}).get(_RETRY_HEADER, 0)
+        try:
+            return max(0, int(value))
+        except (TypeError, ValueError):
+            return 0
+
+    @staticmethod
+    def _is_closed(resource: Any) -> bool:
+        value = getattr(resource, "is_closed", False)
+        return bool(value() if callable(value) else value)
+
+    @staticmethod
+    def _require_positive_confirmation(confirmation: Any) -> None:
+        """拒绝无确认或否定确认，避免确认原消息后造成消息丢失。"""
+        if confirmation is None or confirmation is False:
+            raise RuntimeError("RabbitMQ 重发未收到肯定确认")
+        if type(confirmation).__name__ in {"Nack", "Reject"}:
+            raise RuntimeError("RabbitMQ 重发收到否定确认")
 
     def stop(self) -> None:
-        """Signal the consumer to stop after finishing the current message."""
+        """停止接收新消息，并唤醒等待中的队列迭代器。"""
         self._stop_event.set()

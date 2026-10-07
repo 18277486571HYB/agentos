@@ -6,7 +6,7 @@ AgentOS 是面向商业化 Agent 产品的 Python Agent 运行时与编排底座
 
 ## 当前阶段
 
-- 阶段：**大步骤五**——应用服务、HTTP API、SSE 与 Agent 发布（步骤四 PostgreSQL 基础设施已完成）
+- 阶段：**可靠 Worker 与上下文检索收尾**——正式 Application ContextEngine、事件索引 Outbox、固定队列、Lease/Fencing、取消与 Recovery 已接入，正在进行失败路径、真实基础设施和部署兼容性验收
 - Python：3.11+
 - 包根目录：`src/agentos`
 - 进程角色：`agentos-api` 和 `agentos-worker`
@@ -56,11 +56,11 @@ uv run mypy src
 
 `pre-commit` 钩子会执行锁定版本的格式化、Lint、类型、单元测试和契约检查。使用 `uv run pre-commit install` 安装。覆盖率通过 `./scripts/check.ps1 -Task coverage` 输出；当前阶段尚未设置发布阈值。
 
-当前仓库暂不包含 FastAPI、ORM、`grpcio`、Redis 客户端或厂商 SDK 运行时依赖。只有在具体子步骤确实需要时，经过 Skill 要求的依赖与许可证审查后，才允许引入这些依赖。
+当前运行时依赖 FastAPI、asyncpg、HTTP/gRPC 适配器，以及按部署模式安装的 Elasticsearch 与 RabbitMQ 客户端。`elasticsearch` 和 `aio-pika` 保持为可选依赖；没有启用对应基础设施时，Worker 不能声称已完成真实检索、索引或消息验收。
 
 ## 可选本地依赖
 
-开发专用的 PostgreSQL、Redis、RabbitMQ、MinIO 和模型替身定义在 [`deploy/README.md`](deploy/README.md) 中。使用 Docker Desktop/Compose 时，可运行 `./scripts/local-deps.ps1 -Action Up`，使用 `-Action Status` 查看状态，再使用 `-Action Down` 停止。`-Action Reset` 只会永久删除本项目的本地数据卷。首次使用时，凭据会生成到被 Git 忽略的 `deploy/.env.local` 中。当前这些依赖尚未接入基线进程；MinIO 和模型替身也尚未获准作为生产选型。详见[本地开发运行手册](docs/runbooks/local-development.md)。
+可选的本地 PostgreSQL、RabbitMQ、Redis、MinIO 和模型替身定义在 [`deploy/README.md`](deploy/README.md) 中。Compose 只提供隔离的开发依赖，不代表生产部署；它使用 PostgreSQL 用户/数据库 `agentos`、主机端口 `55432`，以及 RabbitMQ AMQP 主机端口 `55672`。Worker 需要通过配置显式提供 `AGENTOS_DATABASE_URL`、`AGENTOS_RABBITMQ_URL`，以及正式 Elasticsearch、Embedding 和模型服务地址；Compose 不会自动把这些变量注入 AgentOS 进程。
 
 ## 运行基线进程
 
@@ -70,23 +70,50 @@ uv run python -m agentos.api_main --health-check
 uv run python -m agentos.worker_main --health-check
 ```
 
-## 数据库初始化
+## 数据库初始化与升级
 
-表结构统一维护在 `scripts/schema.sql`，使用 `CREATE TABLE IF NOT EXISTS`，可重复执行。
+表结构当前统一维护在 `scripts/schema.sql`，脚本可重复执行。它对新表使用 `CREATE TABLE IF NOT EXISTS`，对 Recovery、Outbox 投递租约和历史 Session Agent 列使用增量 `ALTER`。这不是完整的版本化 migration 系统；`CREATE TABLE IF NOT EXISTS` 不会自动修正已有表的类型、约束或索引。
 
-首次或新环境初始化：
+首次或本地隔离环境初始化：
 
 ```powershell
-# 1. 确保数据库存在
-uv run python _create_db.py
-
-# 2. 建表（需本地安装 psql，或用 Docker exec 执行）
-psql -U postgres -h 127.0.0.1 -d agentos -f scripts/schema.sql
+# Compose 本地 PostgreSQL：用户和数据库均为 agentos，主机端口默认为 55432
+psql -U agentos -h 127.0.0.1 -p 55432 -d agentos -f scripts/schema.sql
 ```
 
-如果本地没有 psql 命令行，也可以直接在 pgAdmin 或 DBeaver 里打开 `scripts/schema.sql` 执行。
+已有历史数据库升级前必须备份，并在维护窗口执行脚本后检查 `sessions`、`tasks`、`outbox`、`task_leases`、`agent_events` 的列、约束和索引。历史 0002 Schema 中的 `sessions.agent_id` 和 `agent_version_id` 会被保留但改为可空，以兼容当前 Session Repository；不要直接删除历史数据或表。若旧库存在重复 `(session_id, sequence)` 或重复 Outbox 幂等键，必须先人工清理，不能绕过唯一约束。
 
-当前基线进程入口只负责校验配置和依赖组装。它们尚未实现业务执行、HTTP 路由、Agent Loop、数据库访问或 Tool 执行。
+如果本地没有 `psql` 命令行，可以在 pgAdmin 或 DBeaver 中执行同一脚本。当前没有经过真实数据库连接验收时，只能报告单元测试通过，不能报告 Schema 升级或并发写入已验收。
+
+## 可靠事件流与 Worker 运行语义
+
+- PostgreSQL `agent_events` 是事件事实源；同一 Session 的 `sessions` 行在追加事件时先加 `FOR UPDATE`，再读取 `MAX(sequence)`、插入事件和索引 Outbox。sequence 表示已提交事件的 Session 内顺序；并发事件按取得数据库锁并提交的顺序编号，不表示协程创建顺序。
+- Task 提交、取消、完成、失败和 Recovery 使用 Session 级串行化；Task lease 使用单 Task 行和单调递增 `fencing_token`。旧 Worker 的 token 失效后不能覆盖新 Worker 的 Task、Run、Operation 或事件结果。
+- Outbox Relay 以消息行为单位使用 `FOR UPDATE SKIP LOCKED` 领取，写入 lease、退避和失败终态。RabbitMQ 发布确认成功后才标记 delivered；数据库 `failed_at` 是 Outbox 的失败终态，不等同于 RabbitMQ DLQ。
+- 任务交换机使用 `agentos.tasks`，固定任务队列为 `agentos.tasks.v1`，对应 DLX/DLQ 为 `agentos.tasks.v1.dlx` / `agentos.tasks.v1.dlq`。事件索引固定队列为 `agentos.events.index.v1`，对应 DLX/DLQ 为 `agentos.events.index.dlx` / `agentos.events.index.dlq`。索引链路为 PostgreSQL 事件和 Outbox → RabbitMQ → EventIndexConsumer → Elasticsearch；Elasticsearch 是可重建派生索引。
+- 取消会传播到活动模型/工具协程；工具超时、断连或结果不确定进入 Operation `UNKNOWN`，不得盲目重试。`FAILED` 表示已确认没有副作用，可以使用新的 operation_id 重试。
+- Backfill 从 PostgreSQL 分批读取可索引事件，支持 dry-run、batch-size、checkpoint 和幂等文档 ID；不能把 Elasticsearch 当作事实源。示例：`uv run python scripts/backfill_event_index.py --dry-run`；真实回填必须显式配置 `AGENTOS_DATABASE_URL`、`AGENTOS_ES_URL`、Embedding 服务，并使用 `--batch-size` 与 `--checkpoint-file`。
+- Operation `UNKNOWN` 只表示副作用结果无法确认，不是可自动重试的失败；必须通过外部提供商查询、人工对账或补偿流程确认后，使用新的 `operation_id` 继续，不能重放原操作。
+
+### Elasticsearch 索引切换
+
+当前写入版本索引 `agentos_events_v1`，读取别名为 `agentos_events`。若旧部署已经创建名为 `agentos_events` 的具体索引，不能直接创建同名 alias；必须在维护窗口备份、建立版本索引并完成 PostgreSQL backfill，再原子切换 alias。旧文档缺少当前事件字段或向量时不能直接混用，切换前要完成映射检查和回填验证。
+
+旧版本的 Worker 可能留下以 Worker 标识命名的 durable 队列。切换到固定队列前必须停止旧消费者，盘点并处理旧队列积压，再进行受控退休；混合运行会让同一个 routing key 的消息同时进入旧、新队列，Lease/Fencing 只能阻止部分重复执行，不能消除额外负载。
+
+RabbitMQ 队列参数不可原地修改。已有队列若没有 DLX 参数，新代码用 `x-dead-letter-exchange` 和 `x-dead-letter-routing-key` 重新声明同名队列会收到 `PRECONDITION_FAILED`。禁止应用自动删除或重建现有业务队列；应在维护窗口备份/排空消息后重建，或先采用新的队列版本并完成迁移。DLQ 重放也必须使用受控工具，确认消息 schema、租户范围和幂等键后再操作。
+
+### 本地与真实基础设施验收
+
+本地依赖可按 `deploy/README.md` 启停；若 Docker 不可用，不得声称 PostgreSQL、RabbitMQ、Elasticsearch 或 AI Platform 已完成真实验收。配置真实测试时使用合成数据和隔离资源：
+
+```powershell
+$env:AGENTOS_TEST_POSTGRES_DSN = "postgresql://..."
+$env:AGENTOS_TEST_RABBITMQ_URL = "amqp://..."
+uv run --extra queue pytest -q tests/integration
+```
+
+未设置对应环境变量时，集成测试应跳过；已显式设置但连接失败时应失败并脱敏，不得打印连接串、密码、Token 或生产数据。
 
 ## 仓库结构
 

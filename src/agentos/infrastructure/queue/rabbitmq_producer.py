@@ -1,78 +1,86 @@
-"""RabbitMQProducer：基于 aio-pika 实现 QueueProducer。
+"""RabbitMQ 生产者。
 
-规则：
-- 使用 aio-pika 的持久化消息（delivery_mode=PERSISTENT）保证 Broker 重启后消息不丢失。
-- 交换机类型使用 topic，routing_key 格式为 topic 字段内容，便于按租户或类型路由。
-- idempotency_key 写入消息 headers，消费方可用于幂等去重。
-- 连接和 Channel 复用（不为每条消息重建），Channel 异常时自动重连。
-- 连接参数从配置注入，不硬编码。
+生产者只复用一个连接、通道和交换机；发布使用 publisher confirms，只有收到肯定确认
+才向调用方返回成功。日志只记录拓扑标识，不记录连接地址、异常原文或消息正文。
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import math
 from typing import Any
 
 LOGGER = logging.getLogger(__name__)
 
-# 默认交换机名称；可通过构造函数覆盖
 _DEFAULT_EXCHANGE = "agentos.tasks"
-# 消息持久化投递模式
-_DELIVERY_MODE_PERSISTENT = 2
+_DEFAULT_PUBLISH_TIMEOUT_SECONDS = 10.0
 
 
 class RabbitMQProducer:
-    """基于 aio-pika 的 Queue 消息发布实现。
-
-    作为 OutboxRelay 的真实消息代理实现。
-    连接在首次 publish() 时惰性初始化，由调用方负责调用 shutdown() 关闭。
-
-    使用方式：
-        producer = RabbitMQProducer(url="amqp://guest:guest@localhost/")
-        await producer.publish(
-            topic="agentos.tasks",
-            payload=msg.to_bytes(),
-            idempotency_key=msg.idempotency_key,
-        )
-        await producer.shutdown()
-    """
+    """基于 aio-pika 的可靠消息生产者。"""
 
     def __init__(
         self,
         url: str,
         exchange_name: str = _DEFAULT_EXCHANGE,
+        publish_timeout_seconds: float = _DEFAULT_PUBLISH_TIMEOUT_SECONDS,
     ) -> None:
         if not url:
             raise ValueError("RabbitMQ URL 不能为空，请通过 AGENTOS_RABBITMQ_URL 配置")
+        if not exchange_name:
+            raise ValueError("RabbitMQ 交换机名称不能为空")
+        if not math.isfinite(publish_timeout_seconds) or publish_timeout_seconds <= 0:
+            raise ValueError("RabbitMQ 发布超时必须是有限的正数")
+
         self._url = url
         self._exchange_name = exchange_name
-        self._connection: Any = None   # aio_pika.RobustConnection
-        self._channel: Any = None      # aio_pika.Channel
-        self._exchange: Any = None     # aio_pika.Exchange
+        self._publish_timeout_seconds = publish_timeout_seconds
+        self._connection: Any = None
+        self._channel: Any = None
+        self._exchange: Any = None
+        self._connection_lock = asyncio.Lock()
 
     async def _ensure_connected(self) -> None:
-        """惰性初始化并复用连接；连接已断开时自动重建。"""
+        """惰性初始化并复用连接；初始化过程只能同时执行一次。"""
         try:
-            import aio_pika  # type: ignore[import-untyped]
+            import aio_pika
         except ImportError as exc:
             raise ImportError(
-                "aio-pika 未安装，RabbitMQ 生产者需要 aio-pika>=9.0。"
-                "请在引入 RabbitMQ 时添加该依赖：uv add 'aio-pika>=9.0,<10'"
+                "aio-pika 未安装，RabbitMQ 生产者需要 aio-pika>=9.0；请安装队列可选依赖"
             ) from exc
 
-        if self._connection is None or self._connection.is_closed:
-            LOGGER.info("建立 RabbitMQ 连接", extra={"url_masked": self._mask_url()})
-            # RobustConnection 在断线时自动重连，不需要手动重试
-            self._connection = await aio_pika.connect_robust(self._url)
-            self._channel = await self._connection.channel()
-            # 声明持久化 topic 交换机（已存在时幂等）
-            self._exchange = await self._channel.declare_exchange(
-                self._exchange_name,
-                aio_pika.ExchangeType.TOPIC,
-                durable=True,
-            )
+        async with self._connection_lock:
+            if self._is_ready():
+                return
+
+            previous_connection = self._connection
+            self._connection = None
+            self._channel = None
+            self._exchange = None
+            await self._close_connection(previous_connection)
+
+            connection: Any = None
+            try:
+                connection = await aio_pika.connect_robust(self._url)
+                channel = await connection.channel(
+                    publisher_confirms=True,
+                    on_return_raises=True,
+                )
+                exchange = await channel.declare_exchange(
+                    self._exchange_name,
+                    aio_pika.ExchangeType.TOPIC,
+                    durable=True,
+                )
+            except BaseException:
+                await self._close_connection(connection)
+                raise
+
+            self._connection = connection
+            self._channel = channel
+            self._exchange = exchange
             LOGGER.info(
-                "RabbitMQ 连接和交换机已就绪",
+                "RabbitMQ 生产者连接和交换机已就绪",
                 extra={"exchange": self._exchange_name},
             )
 
@@ -83,17 +91,17 @@ class RabbitMQProducer:
         payload: bytes,
         idempotency_key: str,
     ) -> None:
-        """发布消息到指定 topic；idempotency_key 写入消息 headers 供消费方去重。
-
-        topic 作为 routing_key，消费方通过绑定模式（如 "agentos.tasks.#"）路由。
-        消息标记为持久化，确保 Broker 重启后不丢失。
-        """
+        """将持久化消息发布到 topic，并等待 broker 的肯定确认。"""
         try:
-            import aio_pika  # type: ignore[import-untyped]
+            import aio_pika
         except ImportError as exc:
-            raise ImportError("aio-pika 未安装") from exc
+            raise ImportError("aio-pika 未安装，无法发布 RabbitMQ 消息") from exc
 
         await self._ensure_connected()
+        exchange = self._exchange
+        connection = self._connection
+        if exchange is None or connection is None:
+            raise RuntimeError("RabbitMQ 交换机尚未初始化")
 
         message = aio_pika.Message(
             body=payload,
@@ -105,43 +113,70 @@ class RabbitMQProducer:
         )
 
         try:
-            await self._exchange.publish(message, routing_key=topic)
-            LOGGER.debug(
-                "消息已发布到 RabbitMQ",
-                extra={"topic": topic, "idempotency_key": idempotency_key},
+            confirmation = await exchange.publish(
+                message,
+                routing_key=topic,
+                mandatory=True,
+                timeout=self._publish_timeout_seconds,
             )
-        except Exception as exc:
-            # 连接层异常时重置，下次 publish 触发重连
-            LOGGER.warning(
-                "RabbitMQ 消息发布失败，重置连接",
-                extra={"topic": topic},
-                exc_info=True,
-            )
+            self._require_positive_confirmation(confirmation)
+        except asyncio.CancelledError:
+            await self._invalidate_resources(connection)
+            raise
+        except Exception:
+            LOGGER.warning("RabbitMQ 消息发布失败，已释放连接资源")
+            await self._invalidate_resources(connection)
+            raise
+
+        LOGGER.debug("RabbitMQ 消息发布已确认", extra={"exchange": self._exchange_name})
+
+    async def shutdown(self) -> None:
+        """关闭连接并清空所有可复用资源。"""
+        async with self._connection_lock:
+            connection = self._connection
             self._connection = None
             self._channel = None
             self._exchange = None
-            raise
+            await self._close_connection(connection)
+        LOGGER.info("RabbitMQ 生产者连接已关闭")
 
-    async def shutdown(self) -> None:
-        """关闭连接；Worker 进程退出时调用。"""
-        if self._connection and not self._connection.is_closed:
-            await self._connection.close()
-            LOGGER.info("RabbitMQ 连接已关闭")
-        self._connection = None
-        self._channel = None
-        self._exchange = None
+    async def _invalidate_resources(self, expected_connection: Any) -> None:
+        """发布失败或断线后释放旧连接，避免继续复用失效通道。"""
+        async with self._connection_lock:
+            if self._connection is not expected_connection:
+                return
+            connection = self._connection
+            self._connection = None
+            self._channel = None
+            self._exchange = None
+            await self._close_connection(connection)
 
-    def _mask_url(self) -> str:
-        """将 URL 中的密码替换为 *** 后返回，用于日志。"""
+    async def _close_connection(self, connection: Any) -> None:
+        if connection is None or self._is_closed(connection):
+            return
         try:
-            from urllib.parse import urlparse, urlunparse
-            parsed = urlparse(self._url)
-            if parsed.password:
-                masked = parsed._replace(
-                    netloc=f"{parsed.username}:***@{parsed.hostname}"
-                    + (f":{parsed.port}" if parsed.port else "")
-                )
-                return urlunparse(masked)
+            await connection.close()
         except Exception:
-            pass
-        return "amqp://***"
+            LOGGER.warning("RabbitMQ 连接关闭失败")
+
+    def _is_ready(self) -> bool:
+        return (
+            self._connection is not None
+            and not self._is_closed(self._connection)
+            and self._channel is not None
+            and not self._is_closed(self._channel)
+            and self._exchange is not None
+        )
+
+    @staticmethod
+    def _is_closed(resource: Any) -> bool:
+        value = getattr(resource, "is_closed", False)
+        return bool(value() if callable(value) else value)
+
+    @staticmethod
+    def _require_positive_confirmation(confirmation: Any) -> None:
+        """拒绝无确认、否定确认，避免把未知发布状态当成成功。"""
+        if confirmation is None or confirmation is False:
+            raise RuntimeError("RabbitMQ 发布未收到肯定确认")
+        if type(confirmation).__name__ in {"Nack", "Reject"}:
+            raise RuntimeError("RabbitMQ 发布收到否定确认")

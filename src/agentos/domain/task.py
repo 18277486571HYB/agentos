@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
@@ -30,13 +30,13 @@ class TaskStatus(StrEnum):
         *         → CANCELLED : 用户或系统取消（COMPLETED 除外）
     """
 
-    PENDING = "pending"       # 等待 Worker 拾取
-    RUNNING = "running"       # 正在执行
-    WAITING = "waiting"       # 等待人工确认或外部输入
-    PAUSED = "paused"         # 用户主动暂停
-    COMPLETED = "completed"   # 正常完成，终态
-    FAILED = "failed"         # 不可恢复失败，终态
-    CANCELLED = "cancelled"   # 取消，终态
+    PENDING = "pending"  # 等待 Worker 拾取
+    RUNNING = "running"  # 正在执行
+    WAITING = "waiting"  # 等待人工确认或外部输入
+    PAUSED = "paused"  # 用户主动暂停
+    COMPLETED = "completed"  # 正常完成，终态
+    FAILED = "failed"  # 不可恢复失败，终态
+    CANCELLED = "cancelled"  # 取消，终态
 
 
 _TERMINAL_TASK_STATUSES: frozenset[TaskStatus] = frozenset(
@@ -60,12 +60,12 @@ class Task:
     id: uuid.UUID
     tenant_id: str
     session_id: uuid.UUID
-    agent_run_id: uuid.UUID | None   # 关联的底层 AgentRun，执行时赋值
+    agent_run_id: uuid.UUID | None  # 关联的底层 AgentRun，执行时赋值
     status: TaskStatus
-    input_message: str               # 用户输入或触发内容
-    output_message: str | None       # 最终输出（完成后赋值）
-    error_message: str | None        # 失败原因（失败后赋值）
-    lease_id: str | None             # Worker Lease 标识，用于 Fencing
+    input_message: str  # 用户输入或触发内容
+    output_message: str | None  # 最终输出（完成后赋值）
+    error_message: str | None  # 失败原因（失败后赋值）
+    lease_id: str | None  # Worker Lease 标识，用于 Fencing
     metadata: dict[str, Any]
     created_at: datetime
     updated_at: datetime
@@ -113,9 +113,7 @@ class Task:
         取消已完成的 Task 时抛出 TaskAlreadyTerminalError。
         """
         if self.is_terminal:
-            raise TaskAlreadyTerminalError(
-                f"Task {self.id} 已处于终态 {self.status}，不可再次迁移"
-            )
+            raise TaskAlreadyTerminalError(f"Task {self.id} 已处于终态 {self.status}，不可再次迁移")
         now = datetime.now(UTC)
         finished = now if status in _TERMINAL_TASK_STATUSES else self.finished_at
         return Task(
@@ -150,3 +148,13 @@ class TaskAlreadyTerminalError(Exception):
 
     def __init__(self, message: str) -> None:
         super().__init__(message)
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveryClaim:
+    """RecoveryScanner 原子领取的一次过期 Task 恢复代次。"""
+
+    task_id: uuid.UUID
+    tenant_id: str
+    session_id: uuid.UUID
+    generation: int

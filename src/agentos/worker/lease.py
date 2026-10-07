@@ -14,7 +14,6 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
 
 import asyncpg  # type: ignore[import-untyped]
 
@@ -31,6 +30,7 @@ _SQL_LEASE_ACQUIRE = _load_sql("lease_acquire.sql")
 _SQL_LEASE_RENEW = _load_sql("lease_renew.sql")
 _SQL_LEASE_RELEASE = _load_sql("lease_release.sql")
 _SQL_LEASE_GET = _load_sql("lease_get.sql")
+_SQL_LEASE_ASSERT = _load_sql("lease_assert_current.sql")
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,9 +88,7 @@ class LeaseRepository:
                 expires_at,
             )
         if row is None:
-            raise LeaseConflictError(
-                f"Task {task_id} 的租约已被其他 Worker 持有，无法获取"
-            )
+            raise LeaseConflictError(f"Task {task_id} 的租约已被其他 Worker 持有，无法获取")
         return Lease(
             task_id=task_id,
             worker_id=str(row["worker_id"]),
@@ -138,6 +136,22 @@ class LeaseRepository:
                 str(task_id),
                 worker_id,
                 fencing_token,
+            )
+
+    async def assert_current(self, lease: Lease) -> None:
+        """确认 lease 仍是当前有效 token；失效后禁止继续业务写入。"""
+        now = datetime.now(UTC)
+        async with self._pool.acquire() as conn:
+            current = await conn.fetchval(
+                _SQL_LEASE_ASSERT,
+                str(lease.task_id),
+                lease.worker_id,
+                lease.fencing_token,
+                now,
+            )
+        if current is None:
+            raise LeaseExpiredError(
+                f"Task {lease.task_id} 的 fencing_token 已失效，Worker 必须停止写入"
             )
 
     async def get(self, task_id: uuid.UUID) -> Lease | None:

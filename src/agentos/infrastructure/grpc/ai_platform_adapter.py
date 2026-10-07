@@ -11,13 +11,13 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import uuid
-from typing import Any, AsyncIterator
+from collections.abc import AsyncIterator
+from typing import Any
 
 from agentos.domain.errors import ExternalDependencyError
-from agentos.domain.loop import MessageRole, ModelMessage, ModelResponse, ToolCall
+from agentos.domain.loop import ModelMessage, ModelResponse, ToolCall
 from agentos.infrastructure.grpc.channel_manager import GrpcChannelManager
 from agentos.runtime.model_gateway import ProviderAdapter
 
@@ -64,12 +64,11 @@ class AIPlatformProviderAdapter(ProviderAdapter):
         """非流式推理：调用 CapabilityService.Execute，返回完整 ModelResponse。"""
         try:
             # grpcio 在集成阶段引入，此处延迟导入避免启动时崩溃
-            from google.protobuf import struct_pb2  # type: ignore[import-untyped]
-
-            from chat_platform_grpc_python.chatmov.platform.capability.v1 import (  # type: ignore[import-untyped]
+            from chat_platform_grpc_python.chatmov.platform.capability.v1 import (  # type: ignore[import-not-found]
                 capability_pb2,
                 capability_pb2_grpc,
             )
+            from google.protobuf import struct_pb2  # type: ignore[import-untyped]
         except ImportError as exc:
             raise ExternalDependencyError(
                 service_name="ai_platform_grpc",
@@ -114,12 +113,11 @@ class AIPlatformProviderAdapter(ProviderAdapter):
     ) -> AsyncIterator[str]:
         """流式推理：调用 CapabilityService.StreamExecute，逐 token yield delta。"""
         try:
-            from google.protobuf import struct_pb2  # type: ignore[import-untyped]
-
-            from chat_platform_grpc_python.chatmov.platform.capability.v1 import (  # type: ignore[import-untyped]
+            from chat_platform_grpc_python.chatmov.platform.capability.v1 import (
                 capability_pb2,
                 capability_pb2_grpc,
             )
+            from google.protobuf import struct_pb2
         except ImportError as exc:
             raise ExternalDependencyError(
                 service_name="ai_platform_grpc",

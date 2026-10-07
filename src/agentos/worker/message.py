@@ -19,16 +19,16 @@ from typing import Any
 class TaskAction(StrEnum):
     """Task 消息动作类型。消费方对未知类型应采用 skip 策略，不得抛硬错误。"""
 
-    EXECUTE_TASK = "execute_task"       # 触发 Worker 执行 Task
-    CANCEL_TASK = "cancel_task"         # 通知 Worker 取消正在执行的 Task
-    RECOVER_TASK = "recover_task"       # 恢复崩溃或租约超时的 Task
+    EXECUTE_TASK = "execute_task"  # 触发 Worker 执行 Task
+    CANCEL_TASK = "cancel_task"  # 通知 Worker 取消正在执行的 Task
+    RECOVER_TASK = "recover_task"  # 恢复崩溃或租约超时的 Task
 
 
 class RetryPolicy(StrEnum):
     """消息重试策略语义。"""
 
-    RETRYABLE = "retryable"             # 明确可重试（网络抖动、临时故障）
-    NON_RETRYABLE = "non_retryable"     # 明确不可重试（参数非法、资源不存在）
+    RETRYABLE = "retryable"  # 明确可重试（网络抖动、临时故障）
+    NON_RETRYABLE = "non_retryable"  # 明确不可重试（参数非法、资源不存在）
     UNKNOWN_SIDE_EFFECT = "unknown_side_effect"  # 副作用已发出但结果未知，禁止重试
 
 
@@ -41,13 +41,13 @@ class TaskMessage:
     payload 存储与 action 相关的业务字段，结构由 action 类型决定。
     """
 
-    message_id: str                         # 消息唯一 ID（UUID 字符串）
-    tenant_id: str                          # 所属租户
-    task_id: str                            # 关联的 Task UUID
-    action: TaskAction                      # 消息语义
-    payload: dict[str, Any]                 # 业务字段，结构由 action 决定
-    idempotency_key: str                    # 幂等键，同一业务动作生成同一键
-    schema_version: int = 1                 # 信封格式版本
+    message_id: str  # 消息唯一 ID（UUID 字符串）
+    tenant_id: str  # 所属租户
+    task_id: str  # 关联的 Task UUID
+    action: TaskAction  # 消息语义
+    payload: dict[str, Any]  # 业务字段，结构由 action 决定
+    idempotency_key: str  # 幂等键，同一业务动作生成同一键
+    schema_version: int = 1  # 信封格式版本
     retry_policy: RetryPolicy = RetryPolicy.RETRYABLE
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
@@ -58,17 +58,21 @@ class TaskMessage:
         tenant_id: str,
         task_id: str,
         session_id: str,
+        generation: int | None = None,
     ) -> TaskMessage:
-        """构造执行 Task 的消息；idempotency_key 绑定到 task_id。"""
+        """构造执行 Task 的消息；恢复代次使用新的幂等键。"""
+        payload: dict[str, Any] = {"session_id": session_id}
+        idempotency_key = f"execute:{task_id}"
+        if generation is not None:
+            payload["execution_generation"] = generation
+            idempotency_key = f"execute:{task_id}:{generation}"
         return cls(
             message_id=str(uuid.uuid4()),
             tenant_id=tenant_id,
             task_id=task_id,
             action=TaskAction.EXECUTE_TASK,
-            payload={
-                "session_id": session_id,
-            },
-            idempotency_key=f"execute:{task_id}",
+            payload=payload,
+            idempotency_key=idempotency_key,
         )
 
     @classmethod
@@ -80,20 +84,32 @@ class TaskMessage:
             task_id=task_id,
             action=TaskAction.CANCEL_TASK,
             payload={},
-            idempotency_key=f"cancel:{task_id}:{uuid.uuid4()}",
+            idempotency_key=f"cancel:{task_id}",
             retry_policy=RetryPolicy.RETRYABLE,
         )
 
     @classmethod
-    def for_recover(cls, *, tenant_id: str, task_id: str, reason: str) -> TaskMessage:
-        """构造恢复 Task 的消息。"""
+    def for_recover(
+        cls,
+        *,
+        tenant_id: str,
+        task_id: str,
+        reason: str,
+        generation: int | None = None,
+    ) -> TaskMessage:
+        """构造带恢复代次的恢复消息，防止旧消息重置新执行。"""
+        payload: dict[str, Any] = {"reason": reason}
+        idempotency_key = f"recover:{task_id}"
+        if generation is not None:
+            payload["recovery_generation"] = generation
+            idempotency_key = f"recover:{task_id}:{generation}"
         return cls(
             message_id=str(uuid.uuid4()),
             tenant_id=tenant_id,
             task_id=task_id,
             action=TaskAction.RECOVER_TASK,
-            payload={"reason": reason},
-            idempotency_key=f"recover:{task_id}:{uuid.uuid4()}",
+            payload=payload,
+            idempotency_key=idempotency_key,
         )
 
     def to_bytes(self) -> bytes:
@@ -120,8 +136,7 @@ class TaskMessage:
         version = int(obj.get("schema_version", 1))
         if version > 1:
             raise ValueError(
-                f"TaskMessage schema_version={version} 超出当前支持的最高版本 1，"
-                "请升级消费方版本"
+                f"TaskMessage schema_version={version} 超出当前支持的最高版本 1，请升级消费方版本"
             )
         return cls(
             message_id=obj["message_id"],

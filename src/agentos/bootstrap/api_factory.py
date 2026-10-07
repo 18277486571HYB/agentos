@@ -13,21 +13,24 @@ from __future__ import annotations
 
 import logging
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from typing import TYPE_CHECKING, Any, cast
 
 import asyncpg  # type: ignore[import-untyped]
 from fastapi import FastAPI
 
+from agentos.application.context_engine import ContextEngine
+from agentos.application.ports.reranker import RankedCandidate, RerankerPort
 from agentos.application.run_repository import RunNotFoundError, RunRepository
 from agentos.application.run_service import RunApplicationService
 from agentos.application.use_cases.create_step import RunNotActiveError
 from agentos.application.use_cases.update_run_status import RunAlreadyTerminalError
 from agentos.bootstrap.config import AppConfig
 from agentos.bootstrap.container import build_container
+from agentos.domain.event import AgentEvent
 from agentos.infrastructure.postgres.run_repository import PostgresRunRepository
-from agentos.application.context_engine import ContextEngine
 from agentos.interface.errors import (
     handle_authentication_error,
     handle_authorization_error,
@@ -47,7 +50,27 @@ from agentos.security.ports import (
     TokenVerifier,
 )
 
+if TYPE_CHECKING:
+    from agentos.domain.ports import EventStore, UnitOfWork
+
 LOGGER = logging.getLogger(__name__)
+
+
+class _NoopReranker:
+    """未配置独立重排服务时保留 RRF 原始顺序。"""
+
+    async def rerank(
+        self,
+        query: str,
+        candidates: list[str],
+        *,
+        top_k: int,
+    ) -> list[RankedCandidate]:
+        return [
+            RankedCandidate(index=index, score=float(len(candidates) - index))
+            for index in range(min(top_k, len(candidates)))
+        ]
+
 
 class _PoolEventReader:
     """Pool-level read-only wrapper for PostgresEventStore.
@@ -67,7 +90,7 @@ class _PoolEventReader:
         tenant_id: str,
         *,
         after_sequence: int | None = None,
-    ) -> list:
+    ) -> list[AgentEvent]:
         from agentos.infrastructure.postgres.event_store import PostgresEventStore
 
         async with self._pool.acquire() as conn:
@@ -80,7 +103,7 @@ class _PoolEventReader:
 async def _build_production_context_adapters(
     config: AppConfig,
     pool: asyncpg.Pool,
-) -> tuple:
+) -> tuple[Any, Any, Any, Any, Any]:
     """Assemble production ES retriever and gRPC compressor.
 
     Returns (retriever, compressor, grpc_manager, httpx_client, es_client).
@@ -89,7 +112,7 @@ async def _build_production_context_adapters(
     import os
 
     try:
-        from elasticsearch import AsyncElasticsearch  # type: ignore[import-untyped]
+        from elasticsearch import AsyncElasticsearch
     except ImportError as exc:
         raise RuntimeError(
             "生产环境需要 elasticsearch-py[async]，请执行 pip install 'elasticsearch[async]'"
@@ -97,11 +120,11 @@ async def _build_production_context_adapters(
 
     import httpx
 
-    from agentos.infrastructure.grpc.channel_manager import ChannelConfig, GrpcChannelManager
-    from agentos.infrastructure.grpc.embedding_adapter import AIPlatformEmbeddingAdapter
-    from agentos.infrastructure.grpc.context_compressor import AIPlatformContextCompressor
-    from agentos.infrastructure.http.reranker_adapter import HttpRerankerAdapter
     from agentos.infrastructure.elasticsearch.context_retriever import ElasticsearchContextRetriever
+    from agentos.infrastructure.grpc.channel_manager import ChannelConfig, GrpcChannelManager
+    from agentos.infrastructure.grpc.context_compressor import AIPlatformContextCompressor
+    from agentos.infrastructure.grpc.embedding_adapter import AIPlatformEmbeddingAdapter
+    from agentos.infrastructure.http.reranker_adapter import HttpRerankerAdapter
 
     # Read the AI platform token from env; never store it in AppConfig to avoid log leakage.
     platform_token = os.environ.get(config.ai_platform_token_secret_ref, "")
@@ -135,21 +158,28 @@ async def _build_production_context_adapters(
 
     # httpx client is reranker-exclusive; lifecycle managed by lifespan.
     httpx_client = httpx.AsyncClient()
-    reranker_adapter = HttpRerankerAdapter(
-        base_url=config.reranker_url,
-        http_client=httpx_client,
-        timeout_seconds=config.reranker_timeout_seconds,
-    )
+    reranker: RerankerPort
+    if config.reranker_url:
+        reranker = HttpRerankerAdapter(
+            base_url=config.reranker_url,
+            http_client=httpx_client,
+            timeout_seconds=config.reranker_timeout_seconds,
+        )
+    else:
+        reranker = _NoopReranker()
 
-    # ES client: pass basic_auth / api_key via env if needed; hosts only here.
-    es_client = AsyncElasticsearch(hosts=[config.es_url])
+    # ES client: use the configured API key when present; never log credentials.
+    es_client = AsyncElasticsearch(
+        hosts=[config.es_url],
+        api_key=config.es_api_key or None,
+    )
 
     pg_event_store = _PoolEventReader(pool)
 
     retriever = ElasticsearchContextRetriever(
         es_client=es_client,
         embedding_port=embedding_adapter,
-        reranker_port=reranker_adapter,
+        reranker_port=reranker,
         pg_event_store=pg_event_store,
         index_name=config.es_index_name,
     )
@@ -180,6 +210,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     try:
         import importlib.metadata as _meta
+
         _sdk_version = _meta.version("chat-platform-grpc-python")
     except Exception:
         _sdk_version = "unknown"
@@ -205,13 +236,19 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         def _uow_factory() -> PostgresUnitOfWork:
             return PostgresUnitOfWork(pool)
 
-        context_retriever, context_compressor, _grpc_manager, _httpx_client, _es_client = (
-            await _build_production_context_adapters(config, pool)
-        )
+        typed_uow_factory = cast(Callable[[], UnitOfWork], _uow_factory)
 
-        def _context_engine_factory(event_store: object) -> ContextEngine:
+        (
+            context_retriever,
+            context_compressor,
+            _grpc_manager,
+            _httpx_client,
+            _es_client,
+        ) = await _build_production_context_adapters(config, pool)
+
+        def _context_engine_factory(event_store: EventStore) -> ContextEngine:
             return ContextEngine(
-                event_store=event_store,  # type: ignore[arg-type]
+                event_store=event_store,
                 retriever=context_retriever,
                 compressor=context_compressor,
             )
@@ -220,16 +257,20 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             app.state.container,
             run_repository=repo,
             run_service=service,
-            uow_factory=_uow_factory,
+            uow_factory=typed_uow_factory,
             context_retriever=context_retriever,
             context_compressor=context_compressor,
             context_engine_factory=_context_engine_factory,
         )
-        LOGGER.info("数据库连接池初始化完成，RunApplicationService、UnitOfWork 工厂和 ContextEngine 工厂已就绪")
+        LOGGER.info(
+            "数据库连接池初始化完成，RunApplicationService、UnitOfWork 工厂和 "
+            "ContextEngine 工厂已就绪"
+        )
 
         # 预装内置插件（幂等，已安装时跳过）
         from agentos.bootstrap.builtin_plugins import bootstrap_builtin_plugins
-        await bootstrap_builtin_plugins(_uow_factory)
+
+        await bootstrap_builtin_plugins(typed_uow_factory)
     else:
         LOGGER.warning("未配置 AGENTOS_DATABASE_URL，数据库功能不可用（仅本地开发模式）")
 

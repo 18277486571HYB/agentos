@@ -13,22 +13,32 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
-from agentos.application.ports.tool_executor import ToolExecutorPort
-from agentos.application.ports.event_indexer import EventIndexerPort
+from agentos.application.ports.event_index_message import EventIndexMessage
+from agentos.application.ports.tool_executor import (
+    ToolAuthorizationError,
+    ToolExecutorError,
+    ToolExecutorPort,
+    ToolNotFoundError,
+)
 from agentos.domain.errors import DeadlineExceededError, ExternalDependencyError
 from agentos.domain.event import AgentEvent, EventType
-from agentos.domain.loop import LoopConfig, MessageRole, ModelMessage, ModelResponse, ToolCall, ToolResult
-from agentos.domain.operation import Operation, OperationStatus
-from agentos.domain.run import AgentRun, AgentStep, RunStatus, StepStatus
+from agentos.domain.loop import (
+    LoopConfig,
+    ModelResponse,
+    ToolCall,
+    ToolResult,
+)
+from agentos.domain.operation import Operation
+from agentos.domain.run import AgentRun, AgentStep, RunStatus
 from agentos.domain.usage import UsageCategory, UsageRecord
 from agentos.runtime.context import AgentContext
 
 if TYPE_CHECKING:
     from agentos.application.context_engine import ContextEngine as AppContextEngine
-    from agentos.domain.ports import UnitOfWork
+    from agentos.domain.ports import EventStore, UnitOfWork
     from agentos.runtime.model_gateway import ModelGateway
 
 LOGGER = logging.getLogger(__name__)
@@ -37,14 +47,19 @@ LOGGER = logging.getLogger(__name__)
 _MAX_TOKENS_PER_STEP = 4096
 
 
-def _fire_index(indexer: "EventIndexerPort", event: AgentEvent) -> None:
-    """Schedule a fire-and-forget ES index call; never blocks the main loop."""
-    async def _do() -> None:
-        try:
-            await indexer.index(event)
-        except Exception as exc:
-            LOGGER.warning("ES index failed, event_id=%s: %s", event.id, exc)
-    asyncio.ensure_future(_do())
+class _EmptyContextRetriever:
+    """没有正式检索适配器时的安全降级实现。"""
+
+    async def retrieve(
+        self,
+        *,
+        query: str,
+        session_id: uuid.UUID,
+        tenant_id: str,
+        max_sequence: int,
+        top_k: int,
+    ) -> list[AgentEvent]:
+        return []
 
 
 class LoopResult:
@@ -64,6 +79,10 @@ class LoopResult:
         self.error_message = error_message
 
 
+class _LoopCancelled(Exception):
+    """cancel_event 在外部调用完成前触发，阻止后续持久化。"""
+
+
 class TaskLoopRunner:
     """把 AgentLoop 执行逻辑与 UnitOfWork 持久化串联起来的 Runner。
 
@@ -79,31 +98,68 @@ class TaskLoopRunner:
 
     def __init__(
         self,
-        uow_factory: Callable[[], "UnitOfWork"],
-        model_gateway: "ModelGateway",
+        uow_factory: Callable[[], UnitOfWork],
+        model_gateway: ModelGateway,
         tool_executor: ToolExecutorPort,
         worker_id: str,
+        *,
+        context_recent_turns: int = 10,
+        context_retrieval_top_k: int = 10,
+        context_max_tokens: int = 6000,
     ) -> None:
         self._uow_factory = uow_factory
         self._model_gateway = model_gateway
         self._tool_executor = tool_executor
         self._worker_id = worker_id
-        self._context_engine_factory: Callable[["EventStore"], "AppContextEngine"] | None = None
-        self._event_indexer: EventIndexerPort | None = None
+        self._context_recent_turns = context_recent_turns
+        self._context_retrieval_top_k = context_retrieval_top_k
+        self._context_max_tokens = context_max_tokens
+        self._context_engine_factory: Callable[[EventStore], AppContextEngine] | None = None
+
+    def set_context_engine_factory(
+        self,
+        context_engine_factory: Callable[[EventStore], AppContextEngine],
+    ) -> None:
+        """注入正式 Application ContextEngine 工厂。"""
+        self._context_engine_factory = context_engine_factory
 
     def set_context_adapters(
         self,
-        context_engine_factory: Callable[["EventStore"], "AppContextEngine"],
-        event_indexer: EventIndexerPort,
+        context_engine_factory: Callable[[EventStore], AppContextEngine],
+        _event_indexer: object | None = None,
     ) -> None:
-        """Inject the production context engine factory and event indexer after construction.
+        """兼容旧装配入口，但索引已由 EventIndex Outbox 负责。"""
+        self.set_context_engine_factory(context_engine_factory)
 
-        Called by runner.py after the ES/gRPC adapters are built.  Keeping these
-        out of __init__ lets TaskHandler construct the runner before adapters are ready
-        without requiring Optional args on every call site.
-        """
-        self._context_engine_factory = context_engine_factory
-        self._event_indexer = event_indexer
+    async def _await_with_cancel(
+        self,
+        awaitable: Awaitable[Any],
+        cancel_event: asyncio.Event,
+    ) -> Any:
+        """等待外部协程；取消信号到达时取消底层调用并停止 Loop。"""
+        operation = asyncio.ensure_future(awaitable)
+        cancellation = asyncio.create_task(cancel_event.wait())
+        try:
+            done, _ = await asyncio.wait(
+                (operation, cancellation),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if cancellation in done and cancel_event.is_set():
+                if not operation.done():
+                    operation.cancel()
+                try:
+                    await operation
+                except BaseException:
+                    pass
+                raise _LoopCancelled
+            return await operation
+        finally:
+            if not cancellation.done():
+                cancellation.cancel()
+            try:
+                await cancellation
+            except asyncio.CancelledError:
+                pass
 
     async def run_task(
         self,
@@ -113,8 +169,17 @@ class TaskLoopRunner:
         session_id: uuid.UUID,
         input_message: str,
         cancel_event: asyncio.Event,
+        lease_check: Callable[[], Awaitable[None]] | None = None,
+        lease_worker_id: str | None = None,
+        fencing_token: int | None = None,
     ) -> LoopResult:
-        """执行一个完整 Task 的 Agent Loop，返回执行结果。"""
+        """执行一个完整 Task 的 Agent Loop，返回执行结果。
+
+        ``lease_check`` 在所有业务持久化点前后校验 Worker 的 fencing token。
+        它是可选的，以便保留不使用 Worker lease 的纯运行时测试入口。
+        """
+        if lease_check is not None:
+            await lease_check()
         LOGGER.info(
             "TaskLoopRunner 开始执行 Task",
             extra={"task_id": str(task_id), "tenant_id": tenant_id},
@@ -130,16 +195,23 @@ class TaskLoopRunner:
             tenant_id=tenant_id,
             agent_id="generic-agent",
             task_id=task_id,
+            session_id=session_id,
+            lease_check=lease_check,
+            lease_worker_id=lease_worker_id,
+            fencing_token=fencing_token,
         )
 
         steps_executed = 0
         final_output = ""
         finish_reason = "stop"
         error_message: str | None = None
+        execution_error: BaseException | None = None
 
         try:
             # 3. 主循环：重建 Context → 推理 → 工具调用 → 持久化
             while steps_executed < loop_config.max_steps:
+                if lease_check is not None:
+                    await lease_check()
                 if cancel_event.is_set():
                     finish_reason = "cancelled"
                     break
@@ -151,7 +223,7 @@ class TaskLoopRunner:
                     tenant_id=tenant_id,
                     instructions=str(agent_config.get("instructions", "")),
                     loop_config=loop_config,
-                    input_message=input_message if steps_executed == 0 else None,
+                    input_message=input_message,
                 )
 
                 # 加载本次通用 Agent 配置允许的工具 schema，注入给模型
@@ -161,25 +233,39 @@ class TaskLoopRunner:
                 )
 
                 # 推理
+                if lease_check is not None:
+                    await lease_check()
                 try:
-                    response = await self._model_gateway.complete(
-                        messages=ctx.message_list,
-                        tools=tools,
-                        model_config=dict(agent_config["model_config"]),
-                        loop_config=loop_config,
-                        timeout_seconds=120.0,
+                    response = await self._await_with_cancel(
+                        self._model_gateway.complete(
+                            messages=ctx.message_list,
+                            tools=tools,
+                            model_config=dict(agent_config["model_config"]),
+                            loop_config=loop_config,
+                            timeout_seconds=120.0,
+                        ),
+                        cancel_event,
                     )
-                except DeadlineExceededError as exc:
+                except _LoopCancelled:
+                    finish_reason = "cancelled"
+                    break
+                except DeadlineExceededError:
                     error_message = "模型推理超时"
                     finish_reason = "error"
                     LOGGER.warning("模型推理超时", extra={"task_id": str(task_id)})
                     break
-                except ExternalDependencyError as exc:
+                except ExternalDependencyError:
                     error_message = "模型服务不可用"
                     finish_reason = "error"
                     break
 
                 steps_executed += 1
+
+                if cancel_event.is_set():
+                    finish_reason = "cancelled"
+                    break
+                if lease_check is not None:
+                    await lease_check()
 
                 # 写入 MODEL_RESPONSE 事件和本轮 Step
                 await self._persist_step(
@@ -190,6 +276,9 @@ class TaskLoopRunner:
                     step_index=steps_executed - 1,
                     response=response,
                     model_config=dict(agent_config["model_config"]),
+                    lease_check=lease_check,
+                    lease_worker_id=lease_worker_id,
+                    fencing_token=fencing_token,
                 )
 
                 if response.content:
@@ -213,6 +302,10 @@ class TaskLoopRunner:
                     step_index=steps_executed - 1,
                     tool_calls=list(response.tool_calls),
                     loop_config=loop_config,
+                    cancel_event=cancel_event,
+                    lease_check=lease_check,
+                    lease_worker_id=lease_worker_id,
+                    fencing_token=fencing_token,
                 )
 
             else:
@@ -223,7 +316,10 @@ class TaskLoopRunner:
                     extra={"task_id": str(task_id), "max_steps": loop_config.max_steps},
                 )
 
-        except Exception:
+        except _LoopCancelled:
+            finish_reason = "cancelled"
+        except Exception as exc:
+            execution_error = exc
             finish_reason = "error"
             error_message = "执行异常"
             LOGGER.exception(
@@ -233,15 +329,33 @@ class TaskLoopRunner:
             raise
 
         finally:
-            # 更新 AgentRun 终态
+            # 更新 AgentRun 终态；租约失效时禁止写入旧 Worker 的结果。
             final_run_status = (
-                RunStatus.COMPLETED if finish_reason == "stop" else RunStatus.FAILED
+                RunStatus.COMPLETED
+                if finish_reason == "stop"
+                else RunStatus.CANCELLED
+                if finish_reason == "cancelled"
+                else RunStatus.FAILED
             )
-            await self._finish_run(
-                run=run,
-                tenant_id=tenant_id,
-                status=final_run_status,
-            )
+            try:
+                await self._finish_run(
+                    run=run,
+                    tenant_id=tenant_id,
+                    task_id=task_id,
+                    session_id=session_id,
+                    status=final_run_status,
+                    lease_check=lease_check,
+                    lease_worker_id=lease_worker_id,
+                    fencing_token=fencing_token,
+                )
+            except Exception:
+                if execution_error is None:
+                    raise
+                LOGGER.warning(
+                    "AgentRun 收尾写入失败，保留原始执行异常",
+                    extra={"task_id": str(task_id)},
+                    exc_info=True,
+                )
 
         LOGGER.info(
             "TaskLoopRunner 执行完毕",
@@ -272,21 +386,63 @@ class TaskLoopRunner:
                 raise ValueError(f"Session {session_id} 不存在")
             config = dict(session.config)
         model_config = config.get("model_config")
-        if not isinstance(model_config, dict) or not model_config.get("provider") or not model_config.get("model"):
+        if (
+            not isinstance(model_config, dict)
+            or not model_config.get("provider")
+            or not model_config.get("model")
+        ):
             raise ValueError("Session config.model_config 必须包含 provider 和 model")
         runtime = config.get("runtime_policy") or {}
         if not isinstance(runtime, dict):
             raise ValueError("Session config.runtime_policy 必须是对象")
         loop_config = LoopConfig(
             max_steps=int(runtime.get("max_steps", 20)),
-            max_tokens_per_step=int(
-                runtime.get("max_tokens_per_step", _MAX_TOKENS_PER_STEP)
+            max_tokens_per_step=int(runtime.get("max_tokens_per_step", _MAX_TOKENS_PER_STEP)),
+            tool_timeout_seconds=float(runtime.get("tool_timeout_seconds", 30.0)),
+            max_context_chars=int(runtime.get("context_max_tokens", self._context_max_tokens) * 4),
+            context_retrieval_top_k=int(
+                runtime.get("context_retrieval_top_k", self._context_retrieval_top_k)
             ),
-            tool_timeout_seconds=float(
-                runtime.get("tool_timeout_seconds", 30.0)
+            context_recent_window=int(
+                runtime.get("context_recent_turns", self._context_recent_turns)
             ),
         )
         return config, loop_config
+
+    async def _lock_session_for_write(
+        self,
+        uow: UnitOfWork,
+        *,
+        session_id: uuid.UUID,
+        tenant_id: str,
+    ) -> None:
+        """按统一顺序先锁住 Session，再允许锁定 Task lease。"""
+        session = await uow.sessions.get_for_update(session_id, tenant_id)
+        if session is None:
+            raise RuntimeError("Task 写入时找不到 Session")
+
+    async def _lock_current_lease(
+        self,
+        uow: UnitOfWork,
+        *,
+        task_id: uuid.UUID,
+        lease_check: Callable[[], Awaitable[None]] | None,
+        lease_worker_id: str | None,
+        fencing_token: int | None,
+    ) -> None:
+        """在业务事务中锁定 fencing lease，避免检查后被接管再提交。"""
+        if lease_worker_id is None or fencing_token is None:
+            return
+        current = await uow.lock_task_lease(
+            task_id=task_id,
+            worker_id=lease_worker_id,
+            fencing_token=fencing_token,
+        )
+        if current:
+            return
+        if lease_check is not None:
+            await lease_check()
+        raise RuntimeError("Task lease fencing 校验失败，禁止继续写入")
 
     async def _create_run(
         self,
@@ -294,6 +450,10 @@ class TaskLoopRunner:
         tenant_id: str,
         agent_id: str,
         task_id: uuid.UUID,
+        session_id: uuid.UUID,
+        lease_check: Callable[[], Awaitable[None]] | None = None,
+        lease_worker_id: str | None = None,
+        fencing_token: int | None = None,
     ) -> AgentRun:
         """创建 AgentRun 并持久化，返回 PENDING 状态的实体。"""
         run = AgentRun.create(
@@ -303,7 +463,23 @@ class TaskLoopRunner:
         )
         uow = self._uow_factory()
         async with uow as u:
+            await self._lock_session_for_write(
+                u,
+                session_id=session_id,
+                tenant_id=tenant_id,
+            )
+            await self._lock_current_lease(
+                u,
+                task_id=task_id,
+                lease_check=lease_check,
+                lease_worker_id=lease_worker_id,
+                fencing_token=fencing_token,
+            )
+            if lease_check is not None:
+                await lease_check()
             await u.runs.save_run(run)
+            if lease_check is not None:
+                await lease_check()
             await u.commit()
         return run
 
@@ -317,57 +493,45 @@ class TaskLoopRunner:
         loop_config: LoopConfig,
         input_message: str | None,
     ) -> AgentContext:
-        """从 EventStore 重建 AgentContext；首轮追加用户输入消息。
+        """在有效 UoW 内使用正式 Application ContextEngine 重建上下文。
 
-        When a context_engine_factory is injected (production), we go through the
-        full application.ContextEngine path: ES hybrid retrieval + compression check.
-        Without it (test / stub path), we fall back to the runtime ContextEngine which
-        just replays events linearly.
+        EventStore 是上下文事实源；ContextEngine 工厂必须接收当前 UoW 的
+        `u.events`，不能使用脱离事务的占位对象或 `None`。首轮和后续轮次
+        都使用当前 Task 输入作为语义检索 query，但只有 PG 中不存在该用户
+        事件时才由 ContextEngine 添加兼容消息。
         """
         if self._context_engine_factory is not None:
-            # Production path: MemoryContextEngine with ES retrieval + sliding window compression.
             uow = self._uow_factory()
             async with uow as u:
-                events = await u.events.load_session_events(session_id, tenant_id)
-            engine = self._context_engine_factory(None)
-            ctx = await engine.build(
+                engine = self._context_engine_factory(u.events)
+                return await engine.build(
+                    instructions=instructions,
+                    model_config={},
+                    loop_config=loop_config,
+                    run_id=run_id,
+                    tenant_id=tenant_id,
+                    session_id=session_id,
+                    query=input_message or "",
+                    current_input=input_message,
+                )
+
+        # 没有正式适配器时，仍使用 Application ContextEngine 从 PostgreSQL
+        # 重建上下文，但显式关闭历史检索，避免重新依赖旧 Runtime 实现。
+        from agentos.application.context_engine import ContextEngine as _ApplicationEngine
+
+        uow = self._uow_factory()
+        async with uow as u:
+            engine = _ApplicationEngine(u.events, _EmptyContextRetriever())
+            return await engine.build(
                 instructions=instructions,
                 model_config={},
-                events=events,
                 loop_config=loop_config,
                 run_id=run_id,
                 tenant_id=tenant_id,
-                current_input=input_message,
                 session_id=session_id,
+                query=input_message or "",
+                current_input=input_message,
             )
-        else:
-            # Fallback path (local/test): linear event replay via runtime ContextEngine.
-            from agentos.runtime.context_engine import ContextEngine as _RuntimeEngine
-            uow = self._uow_factory()
-            async with uow as u:
-                events = await u.events.load_session_events(session_id, tenant_id)
-            _engine = _RuntimeEngine()
-            ctx = _engine.build(
-                instructions=instructions,
-                model_config={},
-                events=events,
-                loop_config=loop_config,
-                run_id=run_id,
-                tenant_id=tenant_id,
-            )
-
-        # New Tasks persist USER_MESSAGE before they are published to the
-        # worker.  Keep this fallback for tasks created before that event was
-        # introduced (and for direct runner tests), but avoid duplicating the
-        # current turn when it is already present in the rebuilt context.
-        if input_message and (
-            not ctx.message_list
-            or ctx.message_list[-1].role != MessageRole.USER
-            or ctx.message_list[-1].content != input_message
-        ):
-            ctx = ctx.with_user_message(input_message)
-
-        return ctx
 
     async def _persist_step(
         self,
@@ -379,6 +543,9 @@ class TaskLoopRunner:
         step_index: int,
         response: ModelResponse,
         model_config: dict[str, Any],
+        lease_check: Callable[[], Awaitable[None]] | None = None,
+        lease_worker_id: str | None = None,
+        fencing_token: int | None = None,
     ) -> None:
         """持久化一轮推理步骤：AgentStep + MODEL_RESPONSE 事件 + UsageRecord。"""
         step = AgentStep.create(
@@ -388,6 +555,20 @@ class TaskLoopRunner:
         )
         uow = self._uow_factory()
         async with uow as u:
+            await self._lock_session_for_write(
+                u,
+                session_id=session_id,
+                tenant_id=tenant_id,
+            )
+            await self._lock_current_lease(
+                u,
+                task_id=task_id,
+                lease_check=lease_check,
+                lease_worker_id=lease_worker_id,
+                fencing_token=fencing_token,
+            )
+            if lease_check is not None:
+                await lease_check()
             await u.runs.save_step(step)
 
             # MODEL_RESPONSE 事件
@@ -403,7 +584,8 @@ class TaskLoopRunner:
                     "has_tool_calls": response.has_tool_calls,
                 },
             )
-            await u.events.append(model_event)
+            persisted_model_event = await u.events.append(model_event)
+            await self._publish_index_message(u, persisted_model_event)
 
             # 写 UsageRecord（token 用量由 Provider Adapter 返回，此处用占位值）
             # 真实 token 数在步骤七 Provider Adapter 集成后从 response.usage 读取
@@ -418,10 +600,23 @@ class TaskLoopRunner:
                 model_id=str(model_config.get("model", "unknown")),
             )
             await u.usage.save(usage)
+            if lease_check is not None:
+                await lease_check()
             await u.commit()
 
-        if self._event_indexer is not None:
-            _fire_index(self._event_indexer, model_event)
+    async def _publish_index_message(
+        self,
+        uow: UnitOfWork,
+        event: AgentEvent,
+    ) -> None:
+        """在同一事务中写入索引 Outbox，避免提交后丢失索引事件。"""
+        message = EventIndexMessage.from_event(event)
+        await uow.outbox.publish(
+            topic="agentos.events.index",
+            payload=message.to_bytes(),
+            idempotency_key=message.idempotency_key,
+            tenant_id=event.tenant_id,
+        )
 
     async def _execute_tools(
         self,
@@ -433,6 +628,10 @@ class TaskLoopRunner:
         step_index: int,
         tool_calls: list[ToolCall],
         loop_config: LoopConfig,
+        cancel_event: asyncio.Event,
+        lease_check: Callable[[], Awaitable[None]] | None = None,
+        lease_worker_id: str | None = None,
+        fencing_token: int | None = None,
     ) -> None:
         """并发执行所有工具调用，每次调用前写 Operation PENDING，完成后更新终态。"""
         tasks = [
@@ -444,10 +643,14 @@ class TaskLoopRunner:
                 step_index=step_index,
                 tool_call=tc,
                 timeout_seconds=loop_config.tool_timeout_seconds,
+                cancel_event=cancel_event,
+                lease_check=lease_check,
+                lease_worker_id=lease_worker_id,
+                fencing_token=fencing_token,
             )
             for tc in tool_calls
         ]
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*tasks)
 
     async def _execute_one_tool(
         self,
@@ -459,6 +662,10 @@ class TaskLoopRunner:
         step_index: int,
         tool_call: ToolCall,
         timeout_seconds: float,
+        cancel_event: asyncio.Event,
+        lease_check: Callable[[], Awaitable[None]] | None = None,
+        lease_worker_id: str | None = None,
+        fencing_token: int | None = None,
     ) -> None:
         """执行单个工具调用并持久化 Operation 和 TOOL_RESULT 事件。"""
         operation_id = str(uuid.uuid4())
@@ -473,36 +680,88 @@ class TaskLoopRunner:
         )
         uow = self._uow_factory()
         async with uow as u:
+            await self._lock_session_for_write(
+                u,
+                session_id=session_id,
+                tenant_id=tenant_id,
+            )
+            await self._lock_current_lease(
+                u,
+                task_id=task_id,
+                lease_check=lease_check,
+                lease_worker_id=lease_worker_id,
+                fencing_token=fencing_token,
+            )
+            if lease_check is not None:
+                await lease_check()
             await u.operations.save(op)
+            if lease_check is not None:
+                await lease_check()
             await u.commit()
 
         # 执行工具（副作用已发出后更新 Operation）
-        result: ToolResult
+        result: ToolResult | None = None
         final_op: Operation
+        cancellation_requested = False
         try:
-            result = await self._tool_executor.execute(
-                tool_call,
-                tenant_id=tenant_id,
-                run_id=str(run_id),
-                step_id=tool_call.id,
-                timeout_seconds=timeout_seconds,
+            result = await self._await_with_cancel(
+                self._tool_executor.execute(
+                    tool_call,
+                    tenant_id=tenant_id,
+                    run_id=str(run_id),
+                    step_id=tool_call.id,
+                    timeout_seconds=timeout_seconds,
+                ),
+                cancel_event,
             )
-            final_op = op.mark_success(result_summary=result.output[:256])
-            event_type = EventType.TOOL_RESULT
-            event_payload: dict[str, Any] = {
-                "tool_call_id": tool_call.id,
-                "tool_name": tool_call.tool_name,
-                "output": result.output,
-                "operation_id": operation_id,
-            }
-        except Exception as exc:
-            # 副作用结果未知（超时/崩溃），标记 UNKNOWN，禁止重试
-            final_op = op.mark_unknown(result_summary=str(exc)[:256])
+            if result.is_error:
+                # Executor 已返回错误但没有确认副作用是否发生，不能错误标记 SUCCESS。
+                final_op = op.mark_unknown(result_summary="tool returned an error")
+                event_type = EventType.TOOL_ERROR
+                event_payload = {
+                    "tool_call_id": tool_call.id,
+                    "tool_name": tool_call.tool_name,
+                    "error": "tool_result_error",
+                    "operation_id": operation_id,
+                }
+            else:
+                final_op = op.mark_success(result_summary=result.output[:256])
+                event_type = EventType.TOOL_RESULT
+                event_payload = {
+                    "tool_call_id": tool_call.id,
+                    "tool_name": tool_call.tool_name,
+                    "output": result.output,
+                    "operation_id": operation_id,
+                }
+        except _LoopCancelled:
+            # 取消底层调用后，副作用结果仍可能未知，先写 UNKNOWN 再停止 Loop。
+            cancellation_requested = True
+            final_op = op.mark_unknown(result_summary="tool execution cancelled")
             event_type = EventType.TOOL_ERROR
             event_payload = {
                 "tool_call_id": tool_call.id,
                 "tool_name": tool_call.tool_name,
-                "error": str(exc),
+                "error": "tool_cancelled",
+                "operation_id": operation_id,
+            }
+        except (ToolNotFoundError, ToolAuthorizationError) as exc:
+            # 工具不存在或权限不足可确定未发出副作用，记录 FAILED。
+            final_op = op.mark_failed(result_summary=type(exc).__name__)
+            event_type = EventType.TOOL_ERROR
+            event_payload = {
+                "tool_call_id": tool_call.id,
+                "tool_name": tool_call.tool_name,
+                "error": type(exc).__name__,
+                "operation_id": operation_id,
+            }
+        except ToolExecutorError as exc:
+            # 超时、连接错误及其他执行器错误无法证明副作用结果，记录 UNKNOWN。
+            final_op = op.mark_unknown(result_summary=type(exc).__name__)
+            event_type = EventType.TOOL_ERROR
+            event_payload = {
+                "tool_call_id": tool_call.id,
+                "tool_name": tool_call.tool_name,
+                "error": type(exc).__name__,
                 "operation_id": operation_id,
             }
             LOGGER.warning(
@@ -510,12 +769,48 @@ class TaskLoopRunner:
                 extra={
                     "tool_name": tool_call.tool_name,
                     "operation_id": operation_id,
+                    "error_type": type(exc).__name__,
                 },
             )
+        except Exception as exc:
+            # 未知异常同样不能假设副作用未发生。
+            final_op = op.mark_unknown(result_summary=type(exc).__name__)
+            event_type = EventType.TOOL_ERROR
+            event_payload = {
+                "tool_call_id": tool_call.id,
+                "tool_name": tool_call.tool_name,
+                "error": type(exc).__name__,
+                "operation_id": operation_id,
+            }
+            LOGGER.warning(
+                "工具调用异常，Operation 标记为 UNKNOWN",
+                extra={
+                    "tool_name": tool_call.tool_name,
+                    "operation_id": operation_id,
+                    "error_type": type(exc).__name__,
+                },
+            )
+
+        if lease_check is not None:
+            await lease_check()
 
         # 更新 Operation 终态 + 写入 TOOL_RESULT / TOOL_ERROR 事件
         uow2 = self._uow_factory()
         async with uow2 as u2:
+            await self._lock_session_for_write(
+                u2,
+                session_id=session_id,
+                tenant_id=tenant_id,
+            )
+            await self._lock_current_lease(
+                u2,
+                task_id=task_id,
+                lease_check=lease_check,
+                lease_worker_id=lease_worker_id,
+                fencing_token=fencing_token,
+            )
+            if lease_check is not None:
+                await lease_check()
             await u2.operations.save(final_op)
             tool_event = AgentEvent.create(
                 tenant_id=tenant_id,
@@ -526,24 +821,48 @@ class TaskLoopRunner:
                 correlation_id=tool_call.id,
                 payload=event_payload,
             )
-            await u2.events.append(tool_event)
+            persisted_tool_event = await u2.events.append(tool_event)
+            await self._publish_index_message(u2, persisted_tool_event)
+            if lease_check is not None:
+                await lease_check()
             await u2.commit()
 
-        if self._event_indexer is not None:
-            _fire_index(self._event_indexer, tool_event)
+        if cancellation_requested:
+            raise _LoopCancelled
 
     async def _finish_run(
         self,
         *,
         run: AgentRun,
         tenant_id: str,
+        task_id: uuid.UUID,
+        session_id: uuid.UUID,
         status: RunStatus,
+        lease_check: Callable[[], Awaitable[None]] | None = None,
+        lease_worker_id: str | None = None,
+        fencing_token: int | None = None,
     ) -> None:
         """将 AgentRun 迁移到终态。"""
         uow = self._uow_factory()
         async with uow as u:
+            await self._lock_session_for_write(
+                u,
+                session_id=session_id,
+                tenant_id=tenant_id,
+            )
+            await self._lock_current_lease(
+                u,
+                task_id=task_id,
+                lease_check=lease_check,
+                lease_worker_id=lease_worker_id,
+                fencing_token=fencing_token,
+            )
+            if lease_check is not None:
+                await lease_check()
             updated = run.with_status(status)
             await u.runs.save_run(updated)
+            if lease_check is not None:
+                await lease_check()
             await u.commit()
 
     async def _load_tool_definitions(
@@ -582,4 +901,4 @@ class TaskLoopRunner:
                 extra={"missing_tools": list(missing), "tenant_id": tenant_id},
             )
 
-        return definitions  # type: ignore[return-value]
+        return definitions

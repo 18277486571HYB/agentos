@@ -26,6 +26,7 @@ def _load_sql(name: str) -> str:
 
 
 _SQL_SELECT = _load_sql("session_select.sql")
+_SQL_SELECT_FOR_UPDATE = _load_sql("session_select_for_update.sql")
 _SQL_INSERT = _load_sql("session_insert.sql")
 _SQL_LIST = _load_sql("session_list.sql")
 
@@ -42,7 +43,9 @@ def _row_to_session(row: asyncpg.Record) -> Session:
     return Session(
         id=uuid.UUID(str(row["id"])),
         tenant_id=str(row["tenant_id"]),
-        config=json.loads(row["config"]) if isinstance(row["config"], str) else (row["config"] or {}),
+        config=json.loads(row["config"])
+        if isinstance(row["config"], str)
+        else (row["config"] or {}),
         user_id=str(row["user_id"]),
         title=str(row["title"]),
         status=SessionStatus(row["status"]),
@@ -60,6 +63,11 @@ class PostgresSessionRepository:
 
     async def get(self, session_id: uuid.UUID, tenant_id: str) -> Session | None:
         row = await self._conn.fetchrow(_SQL_SELECT, session_id, tenant_id)
+        return _row_to_session(row) if row else None
+
+    async def get_for_update(self, session_id: uuid.UUID, tenant_id: str) -> Session | None:
+        """在当前事务中锁定 Session 行后读取。"""
+        row = await self._conn.fetchrow(_SQL_SELECT_FOR_UPDATE, session_id, tenant_id)
         return _row_to_session(row) if row else None
 
     async def save(self, session: Session) -> None:

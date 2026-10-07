@@ -31,11 +31,13 @@ class AIPlatformHttpProviderAdapter(ProviderAdapter):
         base_url: str,
         platform_token: str,
         *,
+        http_client: httpx.AsyncClient | None = None,
         timeout_seconds: float = 120.0,
         contract_version: str = "1.0",
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._platform_token = platform_token
+        self._http_client = http_client
         self._timeout_seconds = timeout_seconds
         self._contract_version = contract_version
 
@@ -55,15 +57,23 @@ class AIPlatformHttpProviderAdapter(ProviderAdapter):
         )
 
         try:
-            async with httpx.AsyncClient() as client:
-                response = await client.post(
+            if self._http_client is None:
+                async with httpx.AsyncClient() as client:
+                    response = await client.post(
+                        f"{self._base_url}/internal/v1/execute",
+                        json=payload,
+                        headers=self._headers(),
+                        timeout=self._timeout_seconds,
+                    )
+            else:
+                response = await self._http_client.post(
                     f"{self._base_url}/internal/v1/execute",
                     json=payload,
                     headers=self._headers(),
                     timeout=self._timeout_seconds,
                 )
-                response.raise_for_status()
-                body = response.json()
+            response.raise_for_status()
+            body = response.json()
         except httpx.HTTPStatusError as exc:
             LOGGER.warning(
                 "AI 中台 HTTP 调用失败",
@@ -106,8 +116,22 @@ class AIPlatformHttpProviderAdapter(ProviderAdapter):
         )
 
         try:
-            async with httpx.AsyncClient() as client:
-                async with client.stream(
+            if self._http_client is None:
+                async with httpx.AsyncClient() as client:
+                    async with client.stream(
+                        "POST",
+                        f"{self._base_url}/internal/v1/execute/stream",
+                        json=payload,
+                        headers=self._headers(),
+                        timeout=self._timeout_seconds,
+                    ) as response:
+                        response.raise_for_status()
+                        async for line in response.aiter_lines():
+                            text = self._parse_stream_line(line)
+                            if text:
+                                yield text
+            else:
+                async with self._http_client.stream(
                     "POST",
                     f"{self._base_url}/internal/v1/execute/stream",
                     json=payload,
@@ -116,17 +140,8 @@ class AIPlatformHttpProviderAdapter(ProviderAdapter):
                 ) as response:
                     response.raise_for_status()
                     async for line in response.aiter_lines():
-                        if not line.startswith("data:"):
-                            continue
-                        data = line[5:].strip()
-                        if not data or data == "[DONE]":
-                            continue
-                        try:
-                            chunk = json.loads(data)
-                        except json.JSONDecodeError:
-                            continue
-                        text = chunk.get("text") or chunk.get("content") or chunk.get("delta")
-                        if isinstance(text, str) and text:
+                        text = self._parse_stream_line(line)
+                        if text:
                             yield text
         except httpx.HTTPStatusError as exc:
             raise ExternalDependencyError(
@@ -140,6 +155,20 @@ class AIPlatformHttpProviderAdapter(ProviderAdapter):
                 operation_id=request_id,
                 retryable=True,
             ) from exc
+
+    @staticmethod
+    def _parse_stream_line(line: str) -> str | None:
+        if not line.startswith("data:"):
+            return None
+        data = line[5:].strip()
+        if not data or data == "[DONE]":
+            return None
+        try:
+            chunk = json.loads(data)
+        except json.JSONDecodeError:
+            return None
+        text = chunk.get("text") or chunk.get("content") or chunk.get("delta")
+        return text if isinstance(text, str) and text else None
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -161,11 +190,7 @@ class AIPlatformHttpProviderAdapter(ProviderAdapter):
                 {
                     "role": message.role.value,
                     "content": message.content,
-                    **(
-                        {"tool_call_id": message.tool_call_id}
-                        if message.tool_call_id
-                        else {}
-                    ),
+                    **({"tool_call_id": message.tool_call_id} if message.tool_call_id else {}),
                 }
                 for message in messages
             ]
@@ -206,11 +231,7 @@ class AIPlatformHttpProviderAdapter(ProviderAdapter):
 
         raw_tool_calls = body.get("tool_calls", [])
         tool_calls = tuple(
-            ToolCall(
-                id=str(item.get("id", uuid.uuid4())),
-                tool_name=str(item.get("name", item.get("tool_name", ""))),
-                args=item.get("arguments", item.get("args", {})),
-            )
+            AIPlatformHttpProviderAdapter._parse_tool_call(item)
             for item in raw_tool_calls
             if isinstance(item, dict)
         )
@@ -218,4 +239,14 @@ class AIPlatformHttpProviderAdapter(ProviderAdapter):
             content=str(body.get("text", body.get("content", ""))),
             tool_calls=tool_calls,
             finish_reason=str(body.get("finish_reason", "stop")),
+        )
+
+    @staticmethod
+    def _parse_tool_call(item: dict[str, Any]) -> ToolCall:
+        raw_args = item.get("arguments", item.get("args", {}))
+        args = raw_args if isinstance(raw_args, dict) else {}
+        return ToolCall(
+            id=str(item.get("id", uuid.uuid4())),
+            tool_name=str(item.get("name", item.get("tool_name", ""))),
+            args=args,
         )

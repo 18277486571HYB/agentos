@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from agentos.domain.event import AgentEvent
 from agentos.domain.session import Session, SessionStatus
 from agentos.domain.task import Task, TaskStatus
 from agentos.runtime.task_loop_runner import LoopResult
@@ -40,6 +41,7 @@ class _MemoryUnitOfWork:
         self.sessions = _SessionRepository(repository)
         self.tasks = _TaskRepository(repository)
         self.events = _EventRepository(repository)
+        self.outbox = _OutboxRepository()
 
     async def __aenter__(self) -> _MemoryUnitOfWork:
         return self
@@ -59,6 +61,9 @@ class _SessionRepository:
         session = self._repository.sessions.get(session_id)
         return session if session is not None and session.tenant_id == tenant_id else None
 
+    async def get_for_update(self, session_id: uuid.UUID, tenant_id: str) -> Session | None:
+        return await self.get(session_id, tenant_id)
+
     async def save(self, session: Session) -> None:
         await self._repository.save(session)
 
@@ -74,13 +79,32 @@ class _TaskRepository:
     async def save(self, task: Task) -> None:
         await self._repository.save(task)
 
+    async def save_fenced(
+        self,
+        task: Task,
+        *,
+        worker_id: str,
+        fencing_token: int,
+        expected_status: TaskStatus | None = None,
+    ) -> bool:
+        await self._repository.save(task)
+        return True
+
+
+class _OutboxRepository:
+    async def publish(self, **_: object) -> None:
+        return None
+
 
 class _EventRepository:
     def __init__(self, repository: _MemoryRepository) -> None:
         self._repository = repository
 
-    async def append(self, event: object, **_: object) -> None:
-        self._repository.events.append(event)
+    async def append(self, event: object, **_: object) -> AgentEvent:
+        assert isinstance(event, AgentEvent)
+        persisted = event.with_sequence(len(self._repository.events) + 1)
+        self._repository.events.append(persisted)
+        return persisted
 
 
 class _MemoryLeaseRepository:
@@ -93,6 +117,9 @@ class _MemoryLeaseRepository:
             acquired_at=now,
             expires_at=now + timedelta(seconds=ttl_seconds),
         )
+
+    async def assert_current(self, lease: Lease) -> None:
+        return None
 
     async def release(self, **_: object) -> None:
         return None

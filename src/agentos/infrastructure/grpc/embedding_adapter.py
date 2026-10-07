@@ -53,11 +53,11 @@ class AIPlatformEmbeddingAdapter:
             return []
 
         try:
-            from google.protobuf import struct_pb2  # type: ignore[import-untyped]
-            from chat_platform_grpc_python.chatmov.platform.capability.v1 import (  # type: ignore[import-untyped]
+            from chat_platform_grpc_python.chatmov.platform.capability.v1 import (  # type: ignore[import-not-found]
                 capability_pb2,
                 capability_pb2_grpc,
             )
+            from google.protobuf import struct_pb2  # type: ignore[import-untyped]
         except ImportError as exc:
             raise EmbeddingError(f"gRPC SDK not available: {exc}") from exc
 
@@ -101,9 +101,9 @@ class AIPlatformEmbeddingAdapter:
 
         vectors_raw = result_dict.get("vectors", [])
         if not isinstance(vectors_raw, list) or len(vectors_raw) != len(texts):
+            vector_count = len(vectors_raw) if isinstance(vectors_raw, list) else "invalid"
             raise EmbeddingError(
-                f"AI platform returned {len(vectors_raw) if isinstance(vectors_raw, list) else 'invalid'} "
-                f"vectors for {len(texts)} inputs"
+                f"AI platform returned {vector_count} vectors for {len(texts)} inputs"
             )
 
         try:

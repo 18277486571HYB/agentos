@@ -12,8 +12,8 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from agentos.application.ports.embedding import EmbeddingPort, EmbeddingError
-from agentos.application.ports.event_indexer import EventIndexerError, INDEXABLE_EVENT_TYPES
+from agentos.application.ports.embedding import EmbeddingError, EmbeddingPort
+from agentos.application.ports.event_indexer import INDEXABLE_EVENT_TYPES, EventIndexerError
 from agentos.domain.event import AgentEvent
 
 LOGGER = logging.getLogger(__name__)
@@ -41,6 +41,15 @@ def _event_to_content(event: AgentEvent) -> str:
     return ""
 
 
+def _event_role(event: AgentEvent) -> str:
+    """返回 ES 文档中的标准消息角色。"""
+    if event.event_type.value == "user_message":
+        return "user"
+    if event.event_type.value == "model_response":
+        return "assistant"
+    return "tool"
+
+
 def _build_doc(event: AgentEvent, vector: list[float]) -> dict[str, Any]:
     """构造 ES 文档体。"""
     return {
@@ -49,6 +58,7 @@ def _build_doc(event: AgentEvent, vector: list[float]) -> dict[str, Any]:
         "tenant_id": event.tenant_id,
         "sequence": event.sequence,
         "event_type": event.event_type.value,
+        "role": _event_role(event),
         "step_index": event.step_index,
         "correlation_id": event.correlation_id,
         "occurred_at": event.occurred_at.isoformat(),
@@ -57,6 +67,21 @@ def _build_doc(event: AgentEvent, vector: list[float]) -> dict[str, Any]:
         # 向量检索字段
         "content_vector": vector,
     }
+
+
+def _mapping_dims(mapping_response: dict[str, Any], index_name: str) -> int | None:
+    """从 ES mapping 响应读取 dense_vector 维度。"""
+    index_mapping = mapping_response.get(index_name)
+    if not isinstance(index_mapping, dict):
+        index_mapping = next(iter(mapping_response.values()), {})
+    mappings = index_mapping.get("mappings", {}) if isinstance(index_mapping, dict) else {}
+    properties = mappings.get("properties", {}) if isinstance(mappings, dict) else {}
+    vector_mapping = properties.get("content_vector", {}) if isinstance(properties, dict) else {}
+    dims = vector_mapping.get("dims") if isinstance(vector_mapping, dict) else None
+    try:
+        return int(dims) if dims is not None else None
+    except (TypeError, ValueError):
+        return None
 
 
 class ElasticsearchEventIndexer:
@@ -71,10 +96,107 @@ class ElasticsearchEventIndexer:
         es_client: Any,  # elasticsearch.AsyncElasticsearch
         embedding_port: EmbeddingPort,
         index_name: str = _INDEX_NAME,
+        embedding_dims: int | None = None,
     ) -> None:
         self._es = es_client
         self._embedding = embedding_port
         self._index = index_name
+        self._embedding_dims = embedding_dims
+
+    async def ensure_index(
+        self,
+        *,
+        read_alias: str,
+        write_index: str,
+    ) -> None:
+        """创建或校验版本化索引，并把读写别名指向写索引。"""
+        if self._embedding_dims is None:
+            raise EventIndexerError("ES 索引初始化需要配置 embedding_dims")
+        if not write_index.strip() or not read_alias.strip():
+            raise EventIndexerError("ES 索引名和别名不能为空")
+
+        mappings = {
+            "properties": {
+                "event_id": {"type": "keyword"},
+                "tenant_id": {"type": "keyword"},
+                "session_id": {"type": "keyword"},
+                "sequence": {"type": "long"},
+                "event_type": {"type": "keyword"},
+                "role": {"type": "keyword"},
+                "step_index": {"type": "integer"},
+                "correlation_id": {"type": "keyword"},
+                "content": {"type": "text"},
+                "content_vector": {
+                    "type": "dense_vector",
+                    "dims": self._embedding_dims,
+                    "index": True,
+                    "similarity": "cosine",
+                },
+                "occurred_at": {"type": "date"},
+            }
+        }
+        try:
+            exists = await self._es.indices.exists(index=write_index)
+            if not exists:
+                await self._es.indices.create(index=write_index, mappings=mappings)
+            else:
+                mapping_response = await self._es.indices.get_mapping(index=write_index)
+                actual_dims = _mapping_dims(mapping_response, write_index)
+                if actual_dims != self._embedding_dims:
+                    raise EventIndexerError(
+                        f"ES 向量维度不匹配：mapping={actual_dims}，配置={self._embedding_dims}"
+                    )
+
+            aliases = {}
+            try:
+                aliases = await self._es.indices.get_alias(name=read_alias)
+            except Exception:
+                aliases = {}
+            actions = [
+                {"remove": {"index": index_name, "alias": read_alias}} for index_name in aliases
+            ]
+            if not any(index_name == write_index for index_name in aliases):
+                actions.append(
+                    {
+                        "add": {
+                            "index": write_index,
+                            "alias": read_alias,
+                            "is_write_index": True,
+                        }
+                    }
+                )
+            elif actions:
+                actions.append(
+                    {
+                        "add": {
+                            "index": write_index,
+                            "alias": read_alias,
+                            "is_write_index": True,
+                        }
+                    }
+                )
+            if actions:
+                await self._es.indices.update_aliases(actions=actions)
+        except EventIndexerError:
+            raise
+        except Exception as exc:
+            raise EventIndexerError(f"ES 索引初始化失败：{exc}") from exc
+
+    async def validate_embedding_dimensions(
+        self,
+        probe_text: str = "agentos embedding dimension probe",
+    ) -> None:
+        """调用真实 Embedding 服务，确认返回维度与配置一致。"""
+        if self._embedding_dims is None:
+            raise EventIndexerError("未配置 embedding_dims，无法校验向量维度")
+        try:
+            vector = await self._embedding.embed(probe_text)
+        except EmbeddingError as exc:
+            raise EventIndexerError(f"Embedding 维度探测失败：{exc}") from exc
+        if len(vector) != self._embedding_dims:
+            raise EventIndexerError(
+                f"Embedding 实际维度不匹配：实际={len(vector)}，配置={self._embedding_dims}"
+            )
 
     async def index(self, event: AgentEvent) -> None:
         """为单条事件建立搜索索引。sequence 未赋值时拒绝写入。"""
@@ -93,6 +215,10 @@ class ElasticsearchEventIndexer:
             vector = await self._embedding.embed(content)
         except EmbeddingError as exc:
             raise EventIndexerError(f"生成 embedding 失败：{exc}") from exc
+        if self._embedding_dims is not None and len(vector) != self._embedding_dims:
+            raise EventIndexerError(
+                f"Embedding 维度不匹配：实际={len(vector)}，配置={self._embedding_dims}"
+            )
 
         doc = _build_doc(event, vector)
         doc_id = f"{event.session_id}_{event.sequence}"
@@ -113,7 +239,8 @@ class ElasticsearchEventIndexer:
     async def index_batch(self, events: list[AgentEvent]) -> None:
         """批量索引，使用 ES bulk API 减少往返次数。"""
         indexable = [
-            e for e in events
+            e
+            for e in events
             if e.sequence is not None
             and e.event_type.value in INDEXABLE_EVENT_TYPES
             and _event_to_content(e)
@@ -128,7 +255,11 @@ class ElasticsearchEventIndexer:
             raise EventIndexerError(f"批量生成 embedding 失败：{exc}") from exc
 
         operations: list[dict[str, Any]] = []
-        for event, vector in zip(indexable, vectors):
+        for event, vector in zip(indexable, vectors, strict=True):
+            if self._embedding_dims is not None and len(vector) != self._embedding_dims:
+                raise EventIndexerError(
+                    f"Embedding 维度不匹配：实际={len(vector)}，配置={self._embedding_dims}"
+                )
             doc_id = f"{event.session_id}_{event.sequence}"
             operations.append({"index": {"_index": self._index, "_id": doc_id}})
             operations.append(_build_doc(event, vector))

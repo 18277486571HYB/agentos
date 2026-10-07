@@ -9,22 +9,29 @@
 
 from __future__ import annotations
 
+import uuid
+from datetime import UTC, datetime
+from pathlib import Path
 from types import TracebackType
 
 import asyncpg  # type: ignore[import-untyped]
 
-from agentos.infrastructure.postgres.plugin_repository import PostgresPluginRepository
 from agentos.infrastructure.postgres.approval_repository import PostgresApprovalRepository
 from agentos.infrastructure.postgres.artifact_repository import PostgresArtifactRepository
 from agentos.infrastructure.postgres.event_store import PostgresEventStore
 from agentos.infrastructure.postgres.operation_repository import PostgresOperationRepository
 from agentos.infrastructure.postgres.outbox_repository import PostgresOutboxRepository
+from agentos.infrastructure.postgres.plugin_repository import PostgresPluginRepository
 from agentos.infrastructure.postgres.run_repository import PostgresRunRepository
 from agentos.infrastructure.postgres.session_repository import PostgresSessionRepository
 from agentos.infrastructure.postgres.task_repository import PostgresTaskRepository
 from agentos.infrastructure.postgres.tenant_repository import PostgresTenantRepository
 from agentos.infrastructure.postgres.tool_repository import PostgresToolRepository
 from agentos.infrastructure.postgres.usage_repository import PostgresUsageRepository
+
+_SQL_LEASE_LOCK = (Path(__file__).parent / "sql" / "lease_lock_current.sql").read_text(
+    encoding="utf-8"
+)
 
 
 class PostgresUnitOfWork:
@@ -38,7 +45,7 @@ class PostgresUnitOfWork:
     def __init__(self, pool: asyncpg.Pool) -> None:
         self._pool = pool
         # 以下属性在 __aenter__ 后可用
-        self._conn: asyncpg.Connection  # type: ignore[type-arg]
+        self._conn: asyncpg.Connection
         self.tenants: PostgresTenantRepository
         self.sessions: PostgresSessionRepository
         self.tasks: PostgresTaskRepository
@@ -50,6 +57,7 @@ class PostgresUnitOfWork:
         self.operations: PostgresOperationRepository
         self.outbox: PostgresOutboxRepository
         self.tools: PostgresToolRepository
+        self.plugins: PostgresPluginRepository
 
     async def __aenter__(self) -> PostgresUnitOfWork:
         self._conn = await self._pool.acquire()
@@ -68,6 +76,23 @@ class PostgresUnitOfWork:
         self.tools = PostgresToolRepository(self._conn)
         self.plugins = PostgresPluginRepository(self._conn)
         return self
+
+    async def lock_task_lease(
+        self,
+        *,
+        task_id: uuid.UUID,
+        worker_id: str,
+        fencing_token: int,
+    ) -> bool:
+        """在当前事务中锁住有效 lease 行，阻止接管直到事务结束。"""
+        row = await self._conn.fetchrow(
+            _SQL_LEASE_LOCK,
+            str(task_id),
+            worker_id,
+            fencing_token,
+            datetime.now(UTC),
+        )
+        return row is not None
 
     async def commit(self) -> None:
         """提交当前事务。"""

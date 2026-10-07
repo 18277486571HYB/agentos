@@ -9,22 +9,22 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import AsyncIterator
 from datetime import datetime
-from typing import Any, Protocol, runtime_checkable
+from typing import Protocol, runtime_checkable
 
 from agentos.domain.approval import Approval
 from agentos.domain.artifact import Artifact
 from agentos.domain.event import AgentEvent
 from agentos.domain.loop import LoopConfig, ModelResponse, ToolCall, ToolResult
+from agentos.domain.operation import Operation
 from agentos.domain.plugin import Plugin, PluginStatus
 from agentos.domain.run import AgentRun, AgentStep
 from agentos.domain.session import Session
-from agentos.domain.task import Task
+from agentos.domain.task import RecoveryClaim, Task, TaskStatus
 from agentos.domain.tenant import Tenant
-from agentos.domain.operation import Operation, OperationStatus
-from agentos.domain.tool import Tool, ToolStatus
+from agentos.domain.tool import Tool
 from agentos.domain.usage import UsageRecord
-
 
 # ──────────────────────────────────────────────
 # 基础工具 Port
@@ -83,6 +83,10 @@ class SessionRepository(Protocol):
         """按 ID 查询 Session；不存在或不属于该租户时返回 None。"""
         ...
 
+    async def get_for_update(self, session_id: uuid.UUID, tenant_id: str) -> Session | None:
+        """在当前事务中锁定并读取 Session，供并发准入控制使用。"""
+        ...
+
     async def save(self, session: Session) -> None:
         """新增或更新 Session（幂等）。"""
         ...
@@ -106,8 +110,38 @@ class TaskRepository(Protocol):
         """按 ID 查询 Task；不存在或不属于该租户时返回 None。"""
         ...
 
+    async def claim_stale_for_recovery(
+        self,
+        *,
+        now: datetime,
+        claim_until: datetime,
+        limit: int = 50,
+    ) -> list[RecoveryClaim]:
+        """原子领取租约已过期的 Task，返回递增恢复代次。"""
+        ...
+
+    async def recover_claimed(
+        self,
+        task_id: uuid.UUID,
+        tenant_id: str,
+        generation: int,
+    ) -> Task | None:
+        """仅按 Recovery 代次 CAS 将已领取 Task 重置为 PENDING。"""
+        ...
+
     async def save(self, task: Task) -> None:
         """新增或更新 Task（幂等）。"""
+        ...
+
+    async def save_fenced(
+        self,
+        task: Task,
+        *,
+        worker_id: str,
+        fencing_token: int,
+        expected_status: TaskStatus | None = None,
+    ) -> bool:
+        """仅在当前 Worker 持有有效 fencing lease 时更新 Task。"""
         ...
 
     async def list_pending(self, *, limit: int = 20) -> list[Task]:
@@ -142,9 +176,7 @@ class RunRepository(Protocol):
         """新增或更新 Step（幂等）。"""
         ...
 
-    async def list_steps(
-        self, run_id: uuid.UUID, tenant_id: str
-    ) -> list[AgentStep]:
+    async def list_steps(self, run_id: uuid.UUID, tenant_id: str) -> list[AgentStep]:
         """返回 Run 下的全部 Step，按 step_index 升序。"""
         ...
 
@@ -156,8 +188,14 @@ class EventStore(Protocol):
     事件一旦写入永不修改；sequence 和 version 校验防止并发乱序写入。
     """
 
-    async def append(self, event: AgentEvent, *, expected_sequence: int | None = None) -> None:
-        """追加事件；expected_sequence 不匹配时抛出 OptimisticLockError。"""
+    async def append(
+        self, event: AgentEvent, *, expected_sequence: int | None = None
+    ) -> AgentEvent:
+        """追加事件并返回带持久化 sequence 的不可变副本。"""
+        ...
+
+    async def get_by_id(self, event_id: uuid.UUID, tenant_id: str) -> AgentEvent | None:
+        """按事件 ID 和租户读取单条事件，供索引消费者重载事实源。"""
         ...
 
     async def load_session_events(
@@ -175,32 +213,22 @@ class EventStore(Protocol):
 class ApprovalRepository(Protocol):
     """人工审批 Approval 持久化端口。"""
 
-    async def get(self, approval_id: uuid.UUID, tenant_id: str) -> Approval | None:
-        ...
+    async def get(self, approval_id: uuid.UUID, tenant_id: str) -> Approval | None: ...
 
-    async def save(self, approval: Approval) -> None:
-        ...
+    async def save(self, approval: Approval) -> None: ...
 
-    async def list_pending_by_task(
-        self, task_id: uuid.UUID, tenant_id: str
-    ) -> list[Approval]:
-        ...
+    async def list_pending_by_task(self, task_id: uuid.UUID, tenant_id: str) -> list[Approval]: ...
 
 
 @runtime_checkable
 class ArtifactRepository(Protocol):
     """Artifact 持久化端口。"""
 
-    async def get(self, artifact_id: uuid.UUID, tenant_id: str) -> Artifact | None:
-        ...
+    async def get(self, artifact_id: uuid.UUID, tenant_id: str) -> Artifact | None: ...
 
-    async def save(self, artifact: Artifact) -> None:
-        ...
+    async def save(self, artifact: Artifact) -> None: ...
 
-    async def list_by_task(
-        self, task_id: uuid.UUID, tenant_id: str
-    ) -> list[Artifact]:
-        ...
+    async def list_by_task(self, task_id: uuid.UUID, tenant_id: str) -> list[Artifact]: ...
 
 
 @runtime_checkable
@@ -238,9 +266,7 @@ class PluginRepository(Protocol):
         """按 ID 查询 Plugin；不存在或不属于该租户时返回 None。"""
         ...
 
-    async def get_by_name_version(
-        self, name: str, version: str, tenant_id: str
-    ) -> Plugin | None:
+    async def get_by_name_version(self, name: str, version: str, tenant_id: str) -> Plugin | None:
         """按 manifest_name + version 查询；用于上传时去重。"""
         ...
 
@@ -274,9 +300,7 @@ class ToolRepository(Protocol):
         """新增或更新 Tool（幂等）。"""
         ...
 
-    async def list_by_names(
-        self, names: list[str], tenant_id: str
-    ) -> list[Tool]:
+    async def list_by_names(self, names: list[str], tenant_id: str) -> list[Tool]:
         """批量按名称查询 ACTIVE 工具，用于推理前加载工具 schema。"""
         ...
 
@@ -300,6 +324,7 @@ class OperationRepository(Protocol):
     async def list_unknown(self, *, limit: int = 50) -> list[Operation]:
         """返回处于 UNKNOWN 状态的 Operation 列表，供 Recovery Worker 核查。"""
         ...
+
 
 # ──────────────────────────────────────────────
 # UnitOfWork Port（事务边界）
@@ -327,6 +352,16 @@ class UnitOfWork(Protocol):
     plugins: PluginRepository
     outbox: OutboxPort
 
+    async def lock_task_lease(
+        self,
+        *,
+        task_id: uuid.UUID,
+        worker_id: str,
+        fencing_token: int,
+    ) -> bool:
+        """在当前事务中锁定并验证 Task lease，供 fencing 写入使用。"""
+        ...
+
     async def commit(self) -> None:
         """提交当前事务。"""
         ...
@@ -335,11 +370,9 @@ class UnitOfWork(Protocol):
         """回滚当前事务。"""
         ...
 
-    async def __aenter__(self) -> UnitOfWork:
-        ...
+    async def __aenter__(self) -> UnitOfWork: ...
 
-    async def __aexit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
-        ...
+    async def __aexit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None: ...
 
 
 # ──────────────────────────────────────────────
@@ -388,7 +421,7 @@ class ModelGateway(Protocol):
         messages: list[dict[str, object]],
         model_config: dict[str, object],
         loop_config: LoopConfig,
-    ):  # type: ignore[return]
+    ) -> AsyncIterator[str]:
         """流式推理，返回 AsyncIterator[str]（token 级 delta）。"""
         ...
 

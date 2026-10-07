@@ -12,9 +12,15 @@ _DEFAULT_HOST = "127.0.0.1"
 _DEFAULT_API_PORT = 8080
 _DEFAULT_WORKER_POLL_INTERVAL_SECONDS = 1.0
 _DEFAULT_LOG_LEVEL = "INFO"
-
 _DEFAULT_DATABASE_POOL_MIN = 2
 _DEFAULT_DATABASE_POOL_MAX = 10
+_DEFAULT_ES_INDEX_NAME = "agentos_events"
+_DEFAULT_ES_WRITE_INDEX_NAME = "agentos_events_v1"
+_DEFAULT_EMBEDDING_MODEL = "text-embedding-v1"
+_DEFAULT_EMBEDDING_DIMS = 1536
+_DEFAULT_CONTEXT_RETRIEVAL_TOP_K = 10
+_DEFAULT_CONTEXT_RECENT_TURNS = 10
+_DEFAULT_CONTEXT_MAX_TOKENS = 6000
 
 
 class ConfigurationError(ValueError):
@@ -34,57 +40,34 @@ class AppConfig:
     database_url: str = ""
     database_pool_min: int = _DEFAULT_DATABASE_POOL_MIN
     database_pool_max: int = _DEFAULT_DATABASE_POOL_MAX
-    # ── chat-auth / JWT 认证 ──────────────────────────────────────────────
+    # chat-auth / JWT 认证
     chat_auth_url: str = ""
-    """chat-auth HTTP 服务地址，如 http://chat-auth:8081。"""
     jwks_url: str = ""
-    """JWKS 端点；留空时从 chat_auth_url 推导为 {chat_auth_url}/.well-known/jwks.json。"""
     jwt_issuer: str = ""
-    """JWT iss 期望值；非 local/test 环境必填。"""
     jwt_audience: str = "agentos"
-    """JWT aud 期望值。"""
     jwks_cache_ttl_seconds: int = 300
-    """JWKS 公钥缓存有效期（秒）；过期后下次 verify 时异步刷新，默认 300。"""
     auth_http_timeout_seconds: float = 3.0
-    """调用 chat-auth HTTP API 的超时上限（秒）。"""
-    # ── AI 中台（gRPC CapabilityService）─────────────────────────────────
+    # AI 中台
     ai_platform_grpc_endpoint: str = ""
-    """AI 中台 gRPC endpoint，格式 host:port，如 ai-platform:50051。"""
     ai_platform_token_secret_ref: str = "AI_PLATFORM_TOKEN"
-    """AI 中台内部服务 Token 的环境变量名（通过 SecretRef/ENV 解析）。"""
     ai_platform_use_tls: bool = True
-    """AI 中台 gRPC 是否启用 TLS/mTLS；local/test 环境可设为 False。"""
-    # ── RabbitMQ 消息队列 ────────────────────────────────────────────────
+    # RabbitMQ
     rabbitmq_url: str = ""
-    """RabbitMQ AMQP 连接 URL，如 amqp://user:pass@rabbitmq:5672/。"""
     rabbitmq_exchange: str = "agentos.tasks"
-    """AgentOS 使用的 RabbitMQ 交换机名称。"""
-    # ── Elasticsearch 历史检索 ───────────────────────────────────────────
+    # Elasticsearch：读别名与版本化写索引分开配置
     es_url: str = ""
-    """Elasticsearch URL，如 https://es:9200。留空时禁用 ES 检索，退化为纯滑动窗口。"""
     es_api_key: str = ""
-    """Elasticsearch API Key（可选）。"""
-    es_index_name: str = "agentos_events"
-    """AgentOS 事件索引名称。"""
-    context_recent_turns: int = 10
-    """上下文滑动窗口保留的最近轮数。"""
-    context_max_tokens: int = 6000
-    """上下文 token 预算上限（粗估），超出时裁剪旧消息。"""
-    # ── Elasticsearch（上下文检索）────────────────────────────────────────
-    es_url: str = ""
-    """ES HTTP 地址，如 http://elasticsearch:9200；非 local/test 必填。"""
-    es_index_name: str = "agentos_events"
-    """ES 事件索引名；与 event_indexer 保持一致。"""
-    # ── Reranker HTTP 服务 ───────────────────────────────────────────────
+    es_index_name: str = _DEFAULT_ES_INDEX_NAME
+    es_write_index_name: str = _DEFAULT_ES_WRITE_INDEX_NAME
+    # 检索和重排
+    embedding_model: str = _DEFAULT_EMBEDDING_MODEL
+    embedding_dims: int = _DEFAULT_EMBEDDING_DIMS
     reranker_url: str = ""
-    """跨编码器重排服务地址，如 http://reranker:8000；非 local/test 必填。"""
     reranker_timeout_seconds: float = 5.0
-    """Reranker 单次请求超时（秒）。"""
-    # ── Embedding / Compressor 模型（走 AI 中台 gRPC）────────────────────
-    embedding_model: str = "text-embedding-v1"
-    """向量化模型名称；传给 AIPlatformEmbeddingAdapter。"""
+    context_retrieval_top_k: int = _DEFAULT_CONTEXT_RETRIEVAL_TOP_K
+    context_recent_turns: int = _DEFAULT_CONTEXT_RECENT_TURNS
+    context_max_tokens: int = _DEFAULT_CONTEXT_MAX_TOKENS
     compressor_model: str = "claude-sonnet-5"
-    """上下文压缩模型名称；传给 AIPlatformContextCompressor。"""
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> AppConfig:
@@ -139,13 +122,44 @@ class AppConfig:
             rabbitmq_exchange=source.get("AGENTOS_RABBITMQ_EXCHANGE", "agentos.tasks"),
             es_url=source.get("AGENTOS_ES_URL", ""),
             es_api_key=source.get("AGENTOS_ES_API_KEY", ""),
-            es_index_name=source.get("AGENTOS_ES_INDEX_NAME", "agentos_events"),
+            es_index_name=source.get("AGENTOS_ES_INDEX_NAME", _DEFAULT_ES_INDEX_NAME),
+            es_write_index_name=source.get(
+                "AGENTOS_ES_WRITE_INDEX_NAME", _DEFAULT_ES_WRITE_INDEX_NAME
+            ),
+            embedding_model=source.get("AGENTOS_EMBEDDING_MODEL", _DEFAULT_EMBEDDING_MODEL),
+            embedding_dims=_read_int(
+                source,
+                "AGENTOS_EMBEDDING_DIMS",
+                _DEFAULT_EMBEDDING_DIMS,
+                minimum=1,
+                maximum=65536,
+            ),
+            reranker_url=source.get("AGENTOS_RERANKER_URL", ""),
+            reranker_timeout_seconds=_read_float(
+                source, "AGENTOS_RERANKER_TIMEOUT_SECONDS", 5.0, minimum=0.1
+            ),
+            context_retrieval_top_k=_read_int(
+                source,
+                "AGENTOS_CONTEXT_RETRIEVAL_TOP_K",
+                _DEFAULT_CONTEXT_RETRIEVAL_TOP_K,
+                minimum=1,
+                maximum=100,
+            ),
             context_recent_turns=_read_int(
-                source, "AGENTOS_CONTEXT_RECENT_TURNS", 10, minimum=1, maximum=100
+                source,
+                "AGENTOS_CONTEXT_RECENT_TURNS",
+                _DEFAULT_CONTEXT_RECENT_TURNS,
+                minimum=1,
+                maximum=100,
             ),
             context_max_tokens=_read_int(
-                source, "AGENTOS_CONTEXT_MAX_TOKENS", 6000, minimum=1000, maximum=128000
+                source,
+                "AGENTOS_CONTEXT_MAX_TOKENS",
+                _DEFAULT_CONTEXT_MAX_TOKENS,
+                minimum=1000,
+                maximum=128000,
             ),
+            compressor_model=source.get("AGENTOS_COMPRESSOR_MODEL", "claude-sonnet-5"),
         )
         config.validate()
         return config
@@ -164,22 +178,18 @@ class AppConfig:
             raise ConfigurationError(
                 "AGENTOS_DATABASE_POOL_MIN must not exceed AGENTOS_DATABASE_POOL_MAX"
             )
+        if not self.embedding_model.strip():
+            raise ConfigurationError("AGENTOS_EMBEDDING_MODEL 不能为空")
+        if not self.es_index_name.strip() or not self.es_write_index_name.strip():
+            raise ConfigurationError(
+                "AGENTOS_ES_INDEX_NAME 和 AGENTOS_ES_WRITE_INDEX_NAME 不能为空"
+            )
         if self.environment not in {"local", "test"} and not self.chat_auth_url.strip():
-            raise ConfigurationError(
-                "AGENTOS_CHAT_AUTH_URL 在非 local/test 环境下必须配置"
-            )
+            raise ConfigurationError("AGENTOS_CHAT_AUTH_URL 在非 local/test 环境下必须配置")
         if self.environment not in {"local", "test"} and not self.jwt_issuer.strip():
-            raise ConfigurationError(
-                "AGENTOS_JWT_ISSUER 在非 local/test 环境下必须配置"
-            )
+            raise ConfigurationError("AGENTOS_JWT_ISSUER 在非 local/test 环境下必须配置")
         if self.environment not in {"local", "test"} and not self.es_url.strip():
-            raise ConfigurationError(
-                "AGENTOS_ES_URL 在非 local/test 环境下必须配置"
-            )
-        if self.environment not in {"local", "test"} and not self.reranker_url.strip():
-            raise ConfigurationError(
-                "AGENTOS_RERANKER_URL 在非 local/test 环境下必须配置"
-            )
+            raise ConfigurationError("AGENTOS_ES_URL 在非 local/test 环境下必须配置")
         if self.environment not in {"local", "test"} and not self.ai_platform_grpc_endpoint.strip():
             raise ConfigurationError(
                 "AGENTOS_AI_PLATFORM_GRPC_ENDPOINT 在非 local/test 环境下必须配置"

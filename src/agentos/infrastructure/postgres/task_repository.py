@@ -16,7 +16,7 @@ from typing import Any
 
 import asyncpg  # type: ignore[import-untyped]
 
-from agentos.domain.task import Task, TaskStatus
+from agentos.domain.task import RecoveryClaim, Task, TaskStatus
 
 _SQL_DIR = Path(__file__).parent / "sql"
 
@@ -27,6 +27,9 @@ def _load_sql(name: str) -> str:
 
 _SQL_SELECT = _load_sql("task_select.sql")
 _SQL_INSERT = _load_sql("task_insert.sql")
+_SQL_SAVE_FENCED = _load_sql("task_save_fenced.sql")
+_SQL_CLAIM_STALE_RECOVERY = _load_sql("task_claim_stale_recovery.sql")
+_SQL_RECOVER_CLAIMED = _load_sql("task_recover_claimed.sql")
 _SQL_LIST_PENDING = _load_sql("task_list_pending.sql")
 _SQL_LIST_BY_SESSION = _load_sql("task_list_by_session.sql")
 
@@ -68,6 +71,41 @@ class PostgresTaskRepository:
         row = await self._conn.fetchrow(_SQL_SELECT, task_id, tenant_id)
         return _row_to_task(row) if row else None
 
+    async def claim_stale_for_recovery(
+        self,
+        *,
+        now: datetime,
+        claim_until: datetime,
+        limit: int = 50,
+    ) -> list[RecoveryClaim]:
+        """原子领取过期 Task，避免多个 RecoveryScanner 重复生成恢复消息。"""
+        rows = await self._conn.fetch(_SQL_CLAIM_STALE_RECOVERY, now, claim_until, limit)
+        return [
+            RecoveryClaim(
+                task_id=uuid.UUID(str(row["task_id"])),
+                tenant_id=str(row["tenant_id"]),
+                session_id=uuid.UUID(str(row["session_id"])),
+                generation=int(row["generation"]),
+            )
+            for row in rows
+        ]
+
+    async def recover_claimed(
+        self,
+        task_id: uuid.UUID,
+        tenant_id: str,
+        generation: int,
+    ) -> Task | None:
+        """仅按 recovery_generation CAS 重置已领取的 Task。"""
+        row = await self._conn.fetchrow(
+            _SQL_RECOVER_CLAIMED,
+            task_id,
+            tenant_id,
+            generation,
+            datetime.now(UTC),
+        )
+        return _row_to_task(row) if row else None
+
     async def save(self, task: Task) -> None:
         """新增或更新 Task（幂等）。"""
         await self._conn.fetchrow(
@@ -86,6 +124,34 @@ class PostgresTaskRepository:
             task.updated_at,
             task.finished_at,
         )
+
+    async def save_fenced(
+        self,
+        task: Task,
+        *,
+        worker_id: str,
+        fencing_token: int,
+        expected_status: TaskStatus | None = None,
+    ) -> bool:
+        """仅在当前 Worker 持有有效 lease 时更新 Task，并锁住 lease 行。"""
+        row = await self._conn.fetchrow(
+            _SQL_SAVE_FENCED,
+            task.id,
+            task.tenant_id,
+            task.agent_run_id,
+            task.status.value,
+            task.output_message,
+            task.error_message,
+            task.lease_id,
+            json.dumps(task.metadata, ensure_ascii=False),
+            task.updated_at,
+            task.finished_at,
+            worker_id,
+            fencing_token,
+            datetime.now(UTC),
+            expected_status.value if expected_status is not None else None,
+        )
+        return row is not None
 
     async def list_pending(self, *, limit: int = 20) -> list[Task]:
         """返回 PENDING 状态的 Task 列表，Worker 拾取用（跨租户）。"""

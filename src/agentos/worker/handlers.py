@@ -19,7 +19,7 @@ from agentos.domain.event import AgentEvent, EventType
 from agentos.domain.session import SessionStatus
 from agentos.domain.task import TaskStatus
 from agentos.runtime.task_loop_runner import LoopResult, TaskLoopRunner
-from agentos.worker.lease import LeaseConflictError, LeaseExpiredError, LeaseRepository
+from agentos.worker.lease import Lease, LeaseConflictError, LeaseExpiredError, LeaseRepository
 from agentos.worker.message import TaskAction, TaskMessage
 
 if TYPE_CHECKING:
@@ -30,6 +30,7 @@ LOGGER = logging.getLogger(__name__)
 # 续租间隔：租约 TTL 的一半，留出足够余量
 _RENEW_INTERVAL_SECONDS = 25
 _LEASE_TTL_SECONDS = 60
+_CANCEL_POLL_INTERVAL_SECONDS = 1.0
 
 
 class TaskHandler:
@@ -59,6 +60,22 @@ class TaskHandler:
         self._lease_repo = lease_repo
         self._uow_factory = uow_factory
         self._loop_runner_factory = loop_runner_factory
+        self._active_cancel_events: dict[uuid.UUID, asyncio.Event] = {}
+        self._active_tasks_lock = asyncio.Lock()
+
+    async def _register_active_task(self, task_id: uuid.UUID, cancel_event: asyncio.Event) -> None:
+        async with self._active_tasks_lock:
+            self._active_cancel_events[task_id] = cancel_event
+
+    async def _unregister_active_task(self, task_id: uuid.UUID) -> None:
+        async with self._active_tasks_lock:
+            self._active_cancel_events.pop(task_id, None)
+
+    async def _signal_cancel(self, task_id: uuid.UUID) -> None:
+        async with self._active_tasks_lock:
+            cancel_event = self._active_cancel_events.get(task_id)
+            if cancel_event is not None:
+                cancel_event.set()
 
     async def handle(self, message: TaskMessage) -> None:
         """处理一条消息；路由到对应的动作处理器。"""
@@ -104,18 +121,21 @@ class TaskHandler:
             )
             return
 
-        # 2. 启动后台续租任务
+        # 2. 注册活动 Task，使同进程取消消息可以立即打断执行
         cancel_event = asyncio.Event()
-        renew_task = asyncio.create_task(
-            self._renew_loop(
-                task_id=task_id,
-                fencing_token=lease.fencing_token,
-                cancel_event=cancel_event,
-            )
-        )
-
+        renew_task: asyncio.Task[None] | None = None
         task = None
         try:
+            await self._lease_repo.assert_current(lease)
+            await self._register_active_task(task_id, cancel_event)
+            renew_task = asyncio.create_task(
+                self._renew_loop(
+                    task_id=task_id,
+                    tenant_id=tenant_id,
+                    fencing_token=lease.fencing_token,
+                    cancel_event=cancel_event,
+                )
+            )
             # 3. 标记 Task 为 RUNNING（与 TASK_STARTED 事件同事务）
             uow = self._uow_factory()
             async with uow as u:
@@ -127,8 +147,29 @@ class TaskHandler:
                     )
                     return
 
-                running_task = task.with_status(TaskStatus.RUNNING)
-                await u.tasks.save(running_task)
+                session = await u.sessions.get_for_update(task.session_id, tenant_id)
+                if session is None:
+                    LOGGER.warning(
+                        "Task 执行时找不到 Session，跳过执行",
+                        extra={"task_id": message.task_id},
+                    )
+                    return
+                task = await u.tasks.get(task_id, tenant_id)
+                if task is None or task.is_terminal:
+                    return
+
+                await self._lease_repo.assert_current(lease)
+                running_task = task.with_status(
+                    TaskStatus.RUNNING,
+                    lease_id=str(lease.fencing_token),
+                )
+                if not await u.tasks.save_fenced(
+                    running_task,
+                    worker_id=lease.worker_id,
+                    fencing_token=lease.fencing_token,
+                    expected_status=task.status,
+                ):
+                    raise LeaseExpiredError("Task lease fencing 校验失败")
 
                 event = AgentEvent.create(
                     tenant_id=tenant_id,
@@ -147,26 +188,47 @@ class TaskHandler:
                 session_id=task.session_id,
                 input_message=task.input_message,
                 cancel_event=cancel_event,
+                lease_check=lambda: self._lease_repo.assert_current(lease),
+                lease_worker_id=lease.worker_id,
+                fencing_token=lease.fencing_token,
             )
 
             # Agent Loop can return a structured dependency failure without raising.
             # Preserve that outcome instead of exposing it as a successful empty task.
+            if result.finish_reason == "cancelled":
+                await self._mark_cancelled(
+                    task_id=task_id,
+                    tenant_id=tenant_id,
+                    lease=lease,
+                )
+                return
             if result.finish_reason != "stop" or result.error_message:
                 await self._mark_failed(
                     task_id=task_id,
                     tenant_id=tenant_id,
                     error=result.error_message or f"Agent Loop 结束原因：{result.finish_reason}",
+                    lease=lease,
                 )
                 return
 
             # 5. 记录完成状态
             uow2 = self._uow_factory()
             async with uow2 as u2:
+                session = await u2.sessions.get_for_update(task.session_id, tenant_id)
+                if session is None:
+                    raise RuntimeError("Task 完成时找不到 Session")
+                await self._lease_repo.assert_current(lease)
                 finished = running_task.with_status(
                     TaskStatus.COMPLETED,
                     output_message=result.final_output,
                 )
-                await u2.tasks.save(finished)
+                if not await u2.tasks.save_fenced(
+                    finished,
+                    worker_id=lease.worker_id,
+                    fencing_token=lease.fencing_token,
+                    expected_status=TaskStatus.RUNNING,
+                ):
+                    raise LeaseExpiredError("Task lease fencing 校验失败")
 
                 done_event = AgentEvent.create(
                     tenant_id=tenant_id,
@@ -205,14 +267,17 @@ class TaskHandler:
                 task_id=task_id,
                 tenant_id=tenant_id,
                 error="执行异常，详见日志",
+                lease=lease,
             )
         finally:
             cancel_event.set()
-            renew_task.cancel()
-            try:
-                await renew_task
-            except (asyncio.CancelledError, Exception):
-                pass
+            if renew_task is not None:
+                renew_task.cancel()
+                try:
+                    await renew_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+            await self._unregister_active_task(task_id)
             await self._lease_repo.release(
                 task_id=task_id,
                 worker_id=self._worker_id,
@@ -224,8 +289,18 @@ class TaskHandler:
         task_id = uuid.UUID(message.task_id)
         tenant_id = message.tenant_id
 
+        # 先通知本进程中的活动 Runner，模型/工具返回后不会继续新的持久化。
+        await self._signal_cancel(task_id)
+
         uow = self._uow_factory()
         async with uow as u:
+            task = await u.tasks.get(task_id, tenant_id)
+            if task is None:
+                return
+            session = await u.sessions.get_for_update(task.session_id, tenant_id)
+            if session is None:
+                return
+            # Session 行锁将取消与 Worker 的终态写入串行化；重新读取实现状态 CAS。
             task = await u.tasks.get(task_id, tenant_id)
             if task is None or task.is_terminal:
                 return
@@ -248,36 +323,51 @@ class TaskHandler:
             await u.commit()
 
     async def _handle_recover(self, message: TaskMessage) -> None:
-        """恢复 Task：将 RUNNING/WAITING 状态重置为 PENDING，触发重新执行。
-
-        重置后 Outbox 会写入新的 EXECUTE_TASK 消息，由 OutboxRelay 投递。
-        """
+        """按 Recovery generation CAS 恢复过期 Task，并重新投递执行消息。"""
         task_id = uuid.UUID(message.task_id)
         tenant_id = message.tenant_id
+        raw_generation = message.payload.get("recovery_generation")
+        if not isinstance(raw_generation, int) or isinstance(raw_generation, bool):
+            LOGGER.warning(
+                "恢复消息缺少有效 recovery_generation，跳过旧格式消息",
+                extra={"task_id": message.task_id},
+            )
+            return
 
         uow = self._uow_factory()
         async with uow as u:
-            task = await u.tasks.get(task_id, tenant_id)
-            if task is None or task.is_terminal:
+            current = await u.tasks.get(task_id, tenant_id)
+            if current is None or current.is_terminal:
                 return
-            # 重置为 PENDING，清空 lease_id，等待重新调度
-            recovered = task.with_status(TaskStatus.PENDING, lease_id="")
-            await u.tasks.save(recovered)
+            # 与 Task 状态迁移保持固定锁顺序：先 Session，再 Task CAS，再写事件。
+            session = await u.sessions.get_for_update(current.session_id, tenant_id)
+            if session is None:
+                return
+            recovered = await u.tasks.recover_claimed(
+                task_id,
+                tenant_id,
+                raw_generation,
+            )
+            if recovered is None:
+                return
 
             event = AgentEvent.create(
                 tenant_id=tenant_id,
-                session_id=task.session_id,
+                session_id=recovered.session_id,
                 event_type=EventType.RUN_RECOVERED,
                 task_id=task_id,
-                payload={"reason": message.payload.get("reason", "")},
+                payload={
+                    "reason": message.payload.get("reason", ""),
+                    "recovery_generation": raw_generation,
+                },
             )
             await u.events.append(event)
 
-            # 重新投递执行消息
             retry_msg = TaskMessage.for_execute(
                 tenant_id=tenant_id,
                 task_id=str(task_id),
-                session_id=str(task.session_id),
+                session_id=str(recovered.session_id),
+                generation=raw_generation,
             )
             await u.outbox.publish(
                 topic="agentos.tasks",
@@ -288,21 +378,53 @@ class TaskHandler:
             await u.commit()
 
         LOGGER.info(
-            "Task 已重置为 PENDING，等待重新调度",
-            extra={"task_id": message.task_id},
+            "Task 已按 recovery generation 重置为 PENDING",
+            extra={"task_id": message.task_id, "generation": raw_generation},
         )
 
     async def _renew_loop(
         self,
         task_id: uuid.UUID,
+        tenant_id: str,
         fencing_token: int,
         cancel_event: asyncio.Event,
     ) -> None:
-        """后台续租循环；续租失败时设置 cancel_event 通知主循环立即停止。"""
+        """续租循环并轮询 Task 状态，取消或租约失效时通知主循环。"""
+        elapsed = 0.0
         while not cancel_event.is_set():
-            await asyncio.sleep(_RENEW_INTERVAL_SECONDS)
-            if cancel_event.is_set():
+            try:
+                await asyncio.wait_for(
+                    cancel_event.wait(),
+                    timeout=_CANCEL_POLL_INTERVAL_SECONDS,
+                )
                 break
+            except TimeoutError:
+                elapsed += _CANCEL_POLL_INTERVAL_SECONDS
+
+            # 跨 Worker 的取消通过数据库状态传播；同进程取消由 registry 立即设置。
+            try:
+                uow = self._uow_factory()
+                async with uow as u:
+                    task = await u.tasks.get(task_id, tenant_id)
+                if task is None or task.status in {
+                    TaskStatus.WAITING,
+                    TaskStatus.PAUSED,
+                    TaskStatus.COMPLETED,
+                    TaskStatus.FAILED,
+                    TaskStatus.CANCELLED,
+                }:
+                    cancel_event.set()
+                    break
+            except Exception:
+                LOGGER.warning(
+                    "轮询 Task 取消状态失败，下次继续检查",
+                    extra={"task_id": str(task_id)},
+                    exc_info=True,
+                )
+
+            if elapsed < _RENEW_INTERVAL_SECONDS:
+                continue
+            elapsed = 0.0
             try:
                 await self._lease_repo.renew(
                     task_id=task_id,
@@ -324,40 +446,100 @@ class TaskHandler:
                     exc_info=True,
                 )
 
+    async def _mark_cancelled(
+        self,
+        *,
+        task_id: uuid.UUID,
+        tenant_id: str,
+        lease: Lease | None = None,
+    ) -> None:
+        """将仍在执行的 Task 安全迁移到 CANCELLED。"""
+        uow = self._uow_factory()
+        async with uow as u:
+            task = await u.tasks.get(task_id, tenant_id)
+            if task is None:
+                return
+            session = await u.sessions.get_for_update(task.session_id, tenant_id)
+            if session is None:
+                return
+            task = await u.tasks.get(task_id, tenant_id)
+            if task is None or task.is_terminal:
+                return
+            if lease is not None:
+                await self._lease_repo.assert_current(lease)
+            cancelled = task.with_status(TaskStatus.CANCELLED)
+            if lease is None:
+                await u.tasks.save(cancelled)
+            elif not await u.tasks.save_fenced(
+                cancelled,
+                worker_id=lease.worker_id,
+                fencing_token=lease.fencing_token,
+                expected_status=task.status,
+            ):
+                raise LeaseExpiredError("Task lease fencing 校验失败")
+            cancelled_event = AgentEvent.create(
+                tenant_id=tenant_id,
+                session_id=task.session_id,
+                event_type=EventType.TASK_CANCELLED,
+                task_id=task_id,
+            )
+            await u.events.append(cancelled_event)
+            await self._restore_session_idle(
+                uow=u,
+                session_id=task.session_id,
+                tenant_id=tenant_id,
+            )
+            if lease is not None:
+                await self._lease_repo.assert_current(lease)
+            await u.commit()
+
     async def _mark_failed(
         self,
         task_id: uuid.UUID,
         tenant_id: str,
         error: str,
+        lease: Lease | None = None,
     ) -> None:
         """标记 Task 为 FAILED 并写入失败事件。"""
-        try:
-            uow = self._uow_factory()
-            async with uow as u:
-                task = await u.tasks.get(task_id, tenant_id)
-                if task is None or task.is_terminal:
-                    return
-                failed = task.with_status(TaskStatus.FAILED, error_message=error)
+        uow = self._uow_factory()
+        async with uow as u:
+            task = await u.tasks.get(task_id, tenant_id)
+            if task is None:
+                return
+            session = await u.sessions.get_for_update(task.session_id, tenant_id)
+            if session is None:
+                return
+            task = await u.tasks.get(task_id, tenant_id)
+            if task is None or task.is_terminal:
+                return
+            if lease is not None:
+                await self._lease_repo.assert_current(lease)
+            failed = task.with_status(TaskStatus.FAILED, error_message=error)
+            if lease is None:
                 await u.tasks.save(failed)
-                event = AgentEvent.create(
-                    tenant_id=tenant_id,
-                    session_id=task.session_id,
-                    event_type=EventType.TASK_FAILED,
-                    task_id=task_id,
-                    payload={"error": error},
-                )
-                await u.events.append(event)
-                await self._restore_session_idle(
-                    uow=u,
-                    session_id=task.session_id,
-                    tenant_id=tenant_id,
-                )
-                await u.commit()
-        except Exception:
-            LOGGER.exception(
-                "标记 FAILED 时发生异常",
-                extra={"task_id": str(task_id)},
+            elif not await u.tasks.save_fenced(
+                failed,
+                worker_id=lease.worker_id,
+                fencing_token=lease.fencing_token,
+                expected_status=task.status,
+            ):
+                raise LeaseExpiredError("Task lease fencing 校验失败")
+            failed_event = AgentEvent.create(
+                tenant_id=tenant_id,
+                session_id=task.session_id,
+                event_type=EventType.TASK_FAILED,
+                task_id=task_id,
+                payload={"error": error},
             )
+            await u.events.append(failed_event)
+            await self._restore_session_idle(
+                uow=u,
+                session_id=task.session_id,
+                tenant_id=tenant_id,
+            )
+            if lease is not None:
+                await self._lease_repo.assert_current(lease)
+            await u.commit()
 
     async def _restore_session_idle(
         self,

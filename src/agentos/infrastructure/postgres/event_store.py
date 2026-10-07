@@ -2,8 +2,8 @@
 
 规则：
 - 所有 SQL 从 sql/ 目录加载，禁止在 Python 中硬编码 SQL。
-- sequence 在同一事务内由 SELECT MAX(sequence) + 1 计算后传入，保证单调不重复。
-- UNIQUE(session_id, sequence) 约束防止并发乱序写入——约束冲突意味着乐观锁失败。
+- sequence 在同一事务内先锁定所属 Session 行，再计算并插入，保证同一 Session 的追加串行。
+- UNIQUE(session_id, sequence) 约束作为最后防线；约束冲突意味着并发写入未经过统一锁。
 - expected_sequence 校验在 Python 侧完成：先查最大序号，不匹配时抛出 OptimisticLockError。
 - 接受 Connection，由 UnitOfWork 统一管理事务。
 - 不引入任何 ORM。
@@ -32,6 +32,8 @@ def _load_sql(name: str) -> str:
 _SQL_INSERT = _load_sql("event_insert.sql")
 _SQL_LIST = _load_sql("event_list.sql")
 _SQL_MAX_SEQUENCE = _load_sql("event_max_sequence.sql")
+_SQL_LOCK_SESSION = _load_sql("session_lock.sql")
+_SQL_SELECT_BY_ID = _load_sql("event_select_by_id.sql")
 
 
 def _utc(dt: datetime | None) -> datetime | None:
@@ -64,8 +66,8 @@ def _row_to_event(row: asyncpg.Record) -> AgentEvent:
 class PostgresEventStore:
     """asyncpg 实现的 EventStore。接受 Connection，由 UnitOfWork 管理事务。
 
-    sequence 由此类在事务内计算：先 SELECT MAX(sequence)，再 INSERT sequence+1。
-    调用方必须在 UnitOfWork 事务内调用 append()，否则 SELECT+INSERT 不在同一事务，
+    sequence 由此类在事务内计算：先锁定所属 Session 行，再 SELECT MAX(sequence)，最后 INSERT。
+    调用方必须在 UnitOfWork 事务内调用 append()，否则锁和 SELECT + INSERT 不在同一事务，
     无法保证 sequence 单调性。
     """
 
@@ -84,6 +86,14 @@ class PostgresEventStore:
         则校验当前最大序号，不匹配时抛出 OptimisticLockError。
         返回携带 sequence 的新不可变副本。
         """
+        row_lock = await self._conn.fetchrow(
+            _SQL_LOCK_SESSION,
+            event.session_id,
+            event.tenant_id,
+        )
+        if row_lock is None:
+            raise OptimisticLockError("Session", str(event.session_id))
+
         row_seq = await self._conn.fetchrow(_SQL_MAX_SEQUENCE, event.session_id)
         current_max: int = int(row_seq["max_seq"]) if row_seq else 0
 
@@ -106,6 +116,11 @@ class PostgresEventStore:
             event.occurred_at,
         )
         return _row_to_event(row)
+
+    async def get_by_id(self, event_id: uuid.UUID, tenant_id: str) -> AgentEvent | None:
+        """按事件 ID 和租户加载单条事件。"""
+        row = await self._conn.fetchrow(_SQL_SELECT_BY_ID, event_id, tenant_id)
+        return _row_to_event(row) if row is not None else None
 
     async def load_session_events(
         self,

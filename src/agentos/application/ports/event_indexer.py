@@ -16,20 +16,22 @@ class EventIndexerError(Exception):
 
 
 # 只对这几类事件建立检索索引，生命周期事件不需要语义检索
-INDEXABLE_EVENT_TYPES = frozenset([
-    "user_message",
-    "model_response",
-    "tool_result",
-    "tool_error",
-])
+INDEXABLE_EVENT_TYPES = frozenset(
+    [
+        "user_message",
+        "model_response",
+        "tool_result",
+        "tool_error",
+    ]
+)
 
 
 @runtime_checkable
 class EventIndexerPort(Protocol):
     """将 AgentEvent 写入搜索索引的 Port 接口。
 
-    调用方在 PG commit 之后 fire-and-forget 调用；
-    实现方负责生成 embedding 并写入向量+全文索引。
+    调用方通过 EventIndexMessage 和 Outbox 保证可靠投递；该 Port 本身只负责
+    生成向量并幂等写入搜索索引。
     """
 
     async def index(self, event: AgentEvent) -> None:
