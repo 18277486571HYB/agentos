@@ -23,8 +23,8 @@ from agentos.runtime.model_gateway import ProviderAdapter
 
 LOGGER = logging.getLogger(__name__)
 
-# CapabilityService capability 名称：文本对话
-_CAPABILITY_CHAT = "chat"
+# CapabilityService capability 名称：文本生成
+_CAPABILITY_CHAT = "text.generate"
 # 流式响应中标记完成的 completed 标志
 _STREAM_COMPLETED = True
 
@@ -64,7 +64,7 @@ class AIPlatformProviderAdapter(ProviderAdapter):
         """非流式推理：调用 CapabilityService.Execute，返回完整 ModelResponse。"""
         try:
             # grpcio 在集成阶段引入，此处延迟导入避免启动时崩溃
-            from chat_platform_grpc_python.chatmov.platform.capability.v1 import (  # type: ignore[import-not-found]
+            from chatmov.platform.capability.v1 import (  # type: ignore[import-not-found]
                 capability_pb2,
                 capability_pb2_grpc,
             )
@@ -113,7 +113,7 @@ class AIPlatformProviderAdapter(ProviderAdapter):
     ) -> AsyncIterator[str]:
         """流式推理：调用 CapabilityService.StreamExecute，逐 token yield delta。"""
         try:
-            from chat_platform_grpc_python.chatmov.platform.capability.v1 import (
+            from chatmov.platform.capability.v1 import (
                 capability_pb2,
                 capability_pb2_grpc,
             )
@@ -198,11 +198,13 @@ class AIPlatformProviderAdapter(ProviderAdapter):
 
     def _parse_execute_response(self, response: Any) -> ModelResponse:
         """将 ExecuteResponse.result Struct 解析为 ModelResponse。"""
+        from google.protobuf.json_format import MessageToDict  # type: ignore[import-untyped]
+
         result_dict: dict[str, Any] = {}
         if response.result:
-            result_dict = dict(response.result)
+            result_dict = MessageToDict(response.result, preserving_proto_field_name=True)
 
-        content = str(result_dict.get("content", ""))
+        content = str(result_dict.get("content", result_dict.get("text", "")))
         finish_reason = str(result_dict.get("finish_reason", "stop"))
 
         # 解析工具调用（AI 中台返回 tool_calls 列表时）

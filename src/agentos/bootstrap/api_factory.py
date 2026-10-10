@@ -30,6 +30,7 @@ from agentos.application.use_cases.update_run_status import RunAlreadyTerminalEr
 from agentos.bootstrap.config import AppConfig
 from agentos.bootstrap.container import build_container
 from agentos.domain.event import AgentEvent
+from agentos.domain.ports import UnitOfWork
 from agentos.infrastructure.postgres.run_repository import PostgresRunRepository
 from agentos.interface.errors import (
     handle_authentication_error,
@@ -51,7 +52,7 @@ from agentos.security.ports import (
 )
 
 if TYPE_CHECKING:
-    from agentos.domain.ports import EventStore, UnitOfWork
+    from agentos.domain.ports import EventStore
 
 LOGGER = logging.getLogger(__name__)
 

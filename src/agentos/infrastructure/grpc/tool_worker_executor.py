@@ -119,7 +119,8 @@ class GrpcToolWorkerExecutor:
             import asyncio
 
             from google.protobuf import struct_pb2  # type: ignore[import-untyped]
-            from chat_platform_grpc_python.chatmov.platform.capability.v1 import (  # type: ignore[import-untyped]
+            from google.protobuf.json_format import MessageToDict  # type: ignore[import-untyped]
+            from chatmov.platform.capability.v1 import (  # type: ignore[import-untyped]
                 capability_pb2,
                 capability_pb2_grpc,
             )
@@ -157,7 +158,7 @@ class GrpcToolWorkerExecutor:
                         f"工具 {call.tool_name!r} 调用超时（{timeout_seconds}s）"
                     ) from exc
 
-            result_dict: dict[str, Any] = dict(response.result) if response.result else {}
+            result_dict: dict[str, Any] = MessageToDict(response.result, preserving_proto_field_name=True) if response.result else {}
             output = result_dict.get("output", json.dumps(result_dict, ensure_ascii=False))
             return ToolResult(
                 tool_call_id=call.id,

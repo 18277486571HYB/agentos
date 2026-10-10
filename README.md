@@ -56,19 +56,73 @@ uv run mypy src
 
 `pre-commit` 钩子会执行锁定版本的格式化、Lint、类型、单元测试和契约检查。使用 `uv run pre-commit install` 安装。覆盖率通过 `./scripts/check.ps1 -Task coverage` 输出；当前阶段尚未设置发布阈值。
 
-当前运行时依赖 FastAPI、asyncpg、HTTP/gRPC 适配器，以及按部署模式安装的 Elasticsearch 与 RabbitMQ 客户端。`elasticsearch` 和 `aio-pika` 保持为可选依赖；没有启用对应基础设施时，Worker 不能声称已完成真实检索、索引或消息验收。
+当前运行时依赖 FastAPI、asyncpg、HTTP/gRPC 适配器，以及按部署模式安装的 Elasticsearch 与 RabbitMQ 客户端。`elasticsearch` 和 `aio-pika` 保持为可选依赖；没有启用对应基础设施时，Worker 不能声称已完成真实检索、索引或消息验收。Embedding 服务临时不可用时，Worker 会保留正式任务执行，停用事件索引消费者并由 ContextEngine 使用 PostgreSQL 最近窗口降级；Embedding 恢复后重启 Worker 才会继续处理积压的索引消息。向量维度与 ES mapping 不匹配仍会阻止 Worker 启动，避免写入不可检索的数据。
 
-## 可选本地依赖
+## 统一启动入口
 
-可选的本地 PostgreSQL、RabbitMQ、Redis、MinIO 和模型替身定义在 [`deploy/README.md`](deploy/README.md) 中。Compose 只提供隔离的开发依赖，不代表生产部署；它使用 PostgreSQL 用户/数据库 `agentos`、主机端口 `55432`，以及 RabbitMQ AMQP 主机端口 `55672`。Worker 需要通过配置显式提供 `AGENTOS_DATABASE_URL`、`AGENTOS_RABBITMQ_URL`，以及正式 Elasticsearch、Embedding 和模型服务地址；Compose 不会自动把这些变量注入 AgentOS 进程。
+本地日常启动只执行 `start.py`，不需要分别记忆 API 和 Worker 的模块入口。统一入口会在当前进程下拉起两个子进程，并在 Ctrl+C 时一起回收：
 
-## 运行基线进程
+| 进程 | 数量 | 监听端口 | 作用 |
+|---|---:|---:|---|
+| AgentOS API | 1 | `127.0.0.1:8080` | HTTP API、Session/Task/调试接口 |
+| AgentOS Worker | 1 | 无独立监听端口 | 消费 RabbitMQ、执行 Agent Loop、写入事件和索引 |
+
+启动前必须准备以下外部服务。连接地址和本地开发配置统一放在 [`agentos/.env`](.env)；该文件是本机配置，不提交到远程仓库。
+
+| 服务 | 地址 | 本机开发账号/密码 | 用途 |
+|---|---|---|---|
+| PostgreSQL | `127.0.0.1:5432` | 用户 `postgres`，密码 `postgres`，数据库 `agentos` | 事件事实源、Session/Task 数据 |
+| RabbitMQ | `127.0.0.1:5672` | 用户 `guest`，密码 `guest`，vhost `/` | Task 和事件索引消息 |
+| Elasticsearch | `http://127.0.0.1:9200` | 本地无认证 | 事件向量/检索派生索引 |
+| chat-auth | `http://127.0.0.1:9100` | 由认证中心提供 | JWKS 和平台权限 |
+| AI 中台 HTTP | `http://127.0.0.1:8100` | Bearer Token：`dev-console-static-token` | Embedding、压缩和 HTTP 调试 |
+| AI 中台 gRPC | `127.0.0.1:8110` | Bearer Token：`dev-console-static-token` | Worker 调用模型/能力协议 |
+
+AgentOS 不负责启动 PostgreSQL、RabbitMQ、Elasticsearch、chat-auth 或 AI 中台；这些是外部服务。AI 中台自身可用 [`chatmov-backend/start.py`](../chatmov-backend/start.py) 统一启动。
+
+### 启动 AgentOS
+
+```powershell
+cd D:\ChatMov\agentos
+uv run python start.py
+```
+
+启动前只检查依赖、不拉起进程：
+
+```powershell
+uv run python start.py --check
+```
+
+排查单个角色时可临时使用：
+
+```powershell
+uv run python start.py --api-only
+uv run python start.py --worker-only
+```
+
+`--api-only` 和 `--worker-only` 是故障排查选项，日常联调仍使用不带参数的 `start.py`。只有确认依赖已经由其他方式提供时，才使用 `--skip-dependency-check`。
+
+### 依赖启动顺序
+
+1. 启动本机 PostgreSQL、RabbitMQ、Elasticsearch 和 chat-auth。
+2. 启动 AI 中台：`cd D:\ChatMov\chatmov-backend; .\.venv\Scripts\python.exe start.py`。
+3. 确认 `8100` 和 `8110` 已监听后，启动 AgentOS：`uv run python start.py`。
+
+AgentOS 内部的 API/Worker 模块入口仍保留用于测试和底层排障，但不再作为项目日常启动说明。
+
+## 本地 Console 上下文调试
+
+Console 只允许在 `AGENTOS_ENVIRONMENT=local` 或 `test` 下运行，且要求显式提供租户和 Session UUID。它复用正式的 TaskApplicationService、PostgreSQL EventStore、Elasticsearch 检索和 Application ContextEngine，不绕过 Outbox/Worker 执行链路，也不会在 `context` 检查中写入事件或触发压缩。
+
+先确保已配置 `AGENTOS_DATABASE_URL`、Elasticsearch、AI 中台 Embedding/压缩服务和对应 Token，再执行：
 
 ```powershell
 $env:AGENTOS_ENVIRONMENT = "local"
-uv run python -m agentos.api_main --health-check
-uv run python -m agentos.worker_main --health-check
+uv run agentos-console context --tenant-id <tenant-id> --session-id <session-uuid> --query "要检查的历史问题"
+uv run agentos-console ask --tenant-id <tenant-id> --session-id <session-uuid> "新的问题" --show-context
 ```
+
+默认输出为便于终端阅读的消息列表；需要脚本处理时可追加 `--output json`。`ask` 默认只提交正式 Task；追加 `--wait-seconds 30` 可在有限时间内查询终态。`--top-k`、`--recent-turns` 和 `--max-context-chars` 仅用于本次调试覆盖上下文参数，不会修改 Session 配置。Console 输出可能包含明确请求查看的上下文内容，不应在生产环境使用或将输出写入共享日志。
 
 ## 数据库初始化与升级
 

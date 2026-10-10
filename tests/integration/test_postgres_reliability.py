@@ -7,9 +7,11 @@ from datetime import UTC, datetime, timedelta
 import asyncpg  # type: ignore[import-untyped]
 import pytest
 
+from agentos.application.task_service import TaskApplicationService
 from agentos.domain.errors import OptimisticLockError
 from agentos.domain.event import AgentEvent, EventType
 from agentos.domain.session import Session
+from agentos.domain.task import TaskStatus
 from agentos.infrastructure.postgres.unit_of_work import PostgresUnitOfWork
 from agentos.worker.lease import LeaseExpiredError, LeaseRepository
 
@@ -135,6 +137,54 @@ async def test_lease_takeover_fences_old_worker(postgres_pool: asyncpg.Pool) -> 
     assert second.fencing_token == first.fencing_token + 1
     with pytest.raises(LeaseExpiredError):
         await repository.assert_current(first)
+
+
+@pytest.mark.asyncio
+async def test_save_fenced_handles_uuid_task_and_text_lease(postgres_pool: asyncpg.Pool) -> None:
+    session = await _create_session(postgres_pool)
+    task = await TaskApplicationService(PostgresUnitOfWork(postgres_pool)).submit_task(
+        tenant_id=TENANT,
+        session_id=session.id,
+        input_message="synthetic fenced task",
+    )
+    lease = await LeaseRepository(postgres_pool).acquire(
+        task_id=task.id, worker_id="worker-a", ttl_seconds=60
+    )
+    running = task.with_status(TaskStatus.RUNNING)
+
+    async with PostgresUnitOfWork(postgres_pool) as uow:
+        assert not await uow.tasks.save_fenced(
+            running, worker_id="worker-b", fencing_token=lease.fencing_token
+        )
+        assert not await uow.tasks.save_fenced(
+            running, worker_id=lease.worker_id, fencing_token=lease.fencing_token + 1
+        )
+        assert not await uow.tasks.save_fenced(
+            running,
+            worker_id=lease.worker_id,
+            fencing_token=lease.fencing_token,
+            expected_status=TaskStatus.RUNNING,
+        )
+        assert await uow.tasks.save_fenced(
+            running,
+            worker_id=lease.worker_id,
+            fencing_token=lease.fencing_token,
+            expected_status=TaskStatus.PENDING,
+        )
+        await uow.commit()
+
+    completed = running.with_status(TaskStatus.COMPLETED, output_message="fenced output")
+    async with PostgresUnitOfWork(postgres_pool) as uow:
+        assert await uow.tasks.save_fenced(
+            completed, worker_id=lease.worker_id, fencing_token=lease.fencing_token
+        )
+        await uow.commit()
+
+    async with PostgresUnitOfWork(postgres_pool) as uow:
+        saved = await uow.tasks.get(task.id, TENANT)
+    assert saved is not None
+    assert saved.status == TaskStatus.COMPLETED
+    assert saved.output_message == "fenced output"
 
 
 @pytest.mark.asyncio

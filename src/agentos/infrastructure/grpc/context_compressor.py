@@ -20,7 +20,7 @@ from agentos.infrastructure.grpc.channel_manager import GrpcChannelManager
 
 LOGGER = logging.getLogger(__name__)
 
-_CAPABILITY_CHAT = "chat"
+_CAPABILITY_CHAT = "text.generate"
 
 # System prompt injected before the conversation history so the model knows its job.
 _COMPRESS_SYSTEM_PROMPT = (
@@ -60,11 +60,12 @@ class AIPlatformContextCompressor:
     ) -> str:
         """Compress messages into a summary string via a single gRPC call."""
         try:
-            from chat_platform_grpc_python.chatmov.platform.capability.v1 import (  # type: ignore[import-not-found]
+            from chatmov.platform.capability.v1 import (  # type: ignore[import-not-found]
                 capability_pb2,
                 capability_pb2_grpc,
             )
             from google.protobuf import struct_pb2  # type: ignore[import-untyped]
+            from google.protobuf.json_format import MessageToDict  # type: ignore[import-untyped]
         except ImportError as exc:
             raise ContextCompressorError(f"gRPC SDK not available: {exc}") from exc
 
@@ -117,9 +118,9 @@ class AIPlatformContextCompressor:
 
         result_dict: dict[str, Any] = {}
         if response.result:
-            result_dict = dict(response.result)
+            result_dict = MessageToDict(response.result, preserving_proto_field_name=True)
 
-        content = str(result_dict.get("content", "")).strip()
+        content = str(result_dict.get("content", result_dict.get("text", ""))).strip()
         if not content:
             raise ContextCompressorError("AI platform returned empty summary")
 

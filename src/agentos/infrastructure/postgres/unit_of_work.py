@@ -109,8 +109,11 @@ class PostgresUnitOfWork:
         exc_tb: TracebackType | None,
     ) -> None:
         try:
-            if exc_type is not None:
-                # 异常时自动 rollback，确保连接状态干净后才归还 Pool
+            # An explicit commit ends the transaction; otherwise always roll
+            # back before returning the connection to the pool.  This keeps
+            # read-only or early-return paths from handing an active
+            # transaction to asyncpg's pool reset hook.
+            if self._conn.is_in_transaction():
                 await self._conn.execute("ROLLBACK")
         finally:
             await self._pool.release(self._conn)

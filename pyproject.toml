@@ -19,6 +19,9 @@ dependencies = [
     "chat-platform-grpc-python @ file:///D:/ChatMov/chat-common/python-sdk/dist/chat_platform_grpc_python-0.1.0-py3-none-any.whl",
 ]
 
+[project.scripts]
+agentos-console = "agentos.console:main"
+
 [dependency-groups]
 dev = [
   "mypy>=1.13,<2",

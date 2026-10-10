@@ -8,15 +8,17 @@ import signal
 import socket
 import uuid
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 import asyncpg  # type: ignore[import-untyped]
 
 from agentos.application.context_engine import ContextEngine
 from agentos.application.ports.context_retriever import ContextRetrieverPort
+from agentos.application.ports.event_indexer import EventIndexerUnavailableError
 from agentos.application.ports.reranker import RankedCandidate, RerankerPort
 from agentos.bootstrap.config import AppConfig
 from agentos.domain.event import AgentEvent
+from agentos.domain.ports import UnitOfWork
 from agentos.infrastructure.postgres.unit_of_work import PostgresUnitOfWork
 from agentos.worker.event_index_consumer import (
     INDEX_QUEUE_NAME,
@@ -28,9 +30,6 @@ from agentos.worker.handlers import TaskHandler
 from agentos.worker.lease import LeaseRepository
 from agentos.worker.outbox_relay import OutboxRelay, QueueProducer
 from agentos.worker.recovery import RecoveryScanner
-
-if TYPE_CHECKING:
-    from agentos.domain.ports import UnitOfWork
 
 LOGGER = logging.getLogger(__name__)
 
@@ -75,6 +74,19 @@ class _NoopReranker:
             RankedCandidate(index=index, score=float(len(candidates) - index))
             for index in range(min(top_k, len(candidates)))
         ]
+
+
+async def _validate_embedding_for_worker(event_indexer: Any) -> bool:
+    """Embedding 依赖不可用时保留任务链路，暂停派生索引消费者。"""
+    try:
+        await event_indexer.validate_embedding_dimensions()
+    except EventIndexerUnavailableError as exc:
+        LOGGER.warning(
+            "Embedding 服务不可用，降级为 PostgreSQL 最近窗口上下文；事件索引消费者暂不启动：%s",
+            exc,
+        )
+        return False
+    return True
 
 
 async def run_worker(config: AppConfig) -> None:
@@ -138,7 +150,7 @@ async def run_worker(config: AppConfig) -> None:
             read_alias=config.es_index_name,
             write_index=config.es_write_index_name,
         )
-        await event_indexer.validate_embedding_dimensions()
+        embedding_available = await _validate_embedding_for_worker(event_indexer)
 
         tool_executor = _build_tool_executor(config)
         loop_runner = _build_task_loop_runner(
@@ -184,22 +196,28 @@ async def run_worker(config: AppConfig) -> None:
             queue_name="agentos.tasks.v1",
             routing_key="agentos.tasks",
         )
-        index_consumer = EventIndexConsumer(
-            url=config.rabbitmq_url,
-            handler=index_handler,
-            exchange_name=config.rabbitmq_exchange,
-            queue_name=INDEX_QUEUE_NAME,
-            routing_key=INDEX_ROUTING_KEY,
-        )
+        if embedding_available:
+            index_consumer = EventIndexConsumer(
+                url=config.rabbitmq_url,
+                handler=index_handler,
+                exchange_name=config.rabbitmq_exchange,
+                queue_name=INDEX_QUEUE_NAME,
+                routing_key=INDEX_ROUTING_KEY,
+            )
+        else:
+            LOGGER.warning("Embedding 不可用，事件索引消息保留在队列中等待后续恢复")
 
         background_tasks.extend(
             [
                 asyncio.create_task(outbox_relay.run_forever(), name="outbox-relay"),
                 asyncio.create_task(recovery_scanner.run_forever(), name="recovery-scanner"),
                 asyncio.create_task(task_consumer.run_forever(), name="task-consumer"),
-                asyncio.create_task(index_consumer.run_forever(), name="event-index-consumer"),
             ]
         )
+        if index_consumer is not None:
+            background_tasks.append(
+                asyncio.create_task(index_consumer.run_forever(), name="event-index-consumer")
+            )
 
         stop_event = asyncio.Event()
 

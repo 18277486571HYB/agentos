@@ -13,7 +13,11 @@ import logging
 from typing import Any
 
 from agentos.application.ports.embedding import EmbeddingError, EmbeddingPort
-from agentos.application.ports.event_indexer import INDEXABLE_EVENT_TYPES, EventIndexerError
+from agentos.application.ports.event_indexer import (
+    INDEXABLE_EVENT_TYPES,
+    EventIndexerError,
+    EventIndexerUnavailableError,
+)
 from agentos.domain.event import AgentEvent
 
 LOGGER = logging.getLogger(__name__)
@@ -192,7 +196,9 @@ class ElasticsearchEventIndexer:
         try:
             vector = await self._embedding.embed(probe_text)
         except EmbeddingError as exc:
-            raise EventIndexerError(f"Embedding 维度探测失败：{exc}") from exc
+            raise EventIndexerUnavailableError(
+                f"Embedding 维度探测依赖不可用：{exc}"
+            ) from exc
         if len(vector) != self._embedding_dims:
             raise EventIndexerError(
                 f"Embedding 实际维度不匹配：实际={len(vector)}，配置={self._embedding_dims}"

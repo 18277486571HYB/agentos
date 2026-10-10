@@ -15,6 +15,10 @@ class EventIndexerError(Exception):
     """索引写入失败时抛出的应用层错误。"""
 
 
+class EventIndexerUnavailableError(EventIndexerError):
+    """索引依赖暂时不可用时抛出的错误，可由 Worker 降级处理。"""
+
+
 # 只对这几类事件建立检索索引，生命周期事件不需要语义检索
 INDEXABLE_EVENT_TYPES = frozenset(
     [

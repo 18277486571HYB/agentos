@@ -22,7 +22,7 @@ SET agent_run_id   = $3,
     updated_at     = $9,
     finished_at    = $10
 FROM valid_lease
-WHERE t.id = $1
+WHERE t.id = $1::uuid
   AND t.tenant_id = $2
   AND ($14::text IS NULL OR t.status = $14::text)
   AND valid_lease.task_id = $1::text
