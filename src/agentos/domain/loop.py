@@ -71,6 +71,50 @@ class ToolResult:
         return self.error is not None
 
 
+class UsageOperation(StrEnum):
+    """模型用量所属的操作，不绑定供应商接口。"""
+
+    CHAT = "chat"
+    EMBEDDING = "embedding"
+    CONTEXT_COMPRESSION = "context_compression"
+    RERANK = "rerank"
+
+
+@dataclass(frozen=True, slots=True)
+class UsageMetrics:
+    """供应商无关的用量；None 表示未知，0 表示明确报告零消耗。
+
+    缓存输入是输入 Token 的子集，总量是汇总信息，均不得再次累加计费。
+    provider 标识适配来源，不推断中转服务背后的实际供应商。
+    """
+
+    provider: str
+    operation: UsageOperation = UsageOperation.CHAT
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    total_tokens: int | None = None
+    cached_input_tokens: int | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("input_tokens", "output_tokens", "total_tokens", "cached_input_tokens"):
+            value = getattr(self, name)
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, int) or value < 0
+            ):
+                raise ValueError(f"{name} 必须是非负整数或 None")
+
+    def as_dict(self) -> dict[str, str | int | None]:
+        """只暴露标准计量字段，不携带原始响应或凭据。"""
+        return {
+            "provider": self.provider,
+            "operation": self.operation.value,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "total_tokens": self.total_tokens,
+            "cached_input_tokens": self.cached_input_tokens,
+        }
+
+
 @dataclass(frozen=True, slots=True)
 class ModelResponse:
     """模型单次推理的完整响应。
@@ -78,11 +122,13 @@ class ModelResponse:
     content 为文字回复（可为空字符串）；
     tool_calls 非空时表示模型请求执行工具，Loop 应先执行工具再继续推理。
     finish_reason 由模型提供，用于决定 Loop 是否终止。
+    usage 为子适配器标准化后的用量；未报告时保持 None。
     """
 
     content: str
     tool_calls: tuple[ToolCall, ...] = field(default_factory=tuple)
     finish_reason: str = "stop"
+    usage: UsageMetrics | None = None
 
     @property
     def has_tool_calls(self) -> bool:
@@ -113,13 +159,9 @@ class LoopConfig:
         if self.max_steps < 1:
             raise ValueError(f"max_steps 必须 >= 1，当前值：{self.max_steps}")
         if self.max_tokens_per_step < 1:
-            raise ValueError(
-                f"max_tokens_per_step 必须 >= 1，当前值：{self.max_tokens_per_step}"
-            )
+            raise ValueError(f"max_tokens_per_step 必须 >= 1，当前值：{self.max_tokens_per_step}")
         if self.tool_timeout_seconds <= 0:
-            raise ValueError(
-                f"tool_timeout_seconds 必须 > 0，当前值：{self.tool_timeout_seconds}"
-            )
+            raise ValueError(f"tool_timeout_seconds 必须 > 0，当前值：{self.tool_timeout_seconds}")
         if self.max_context_chars < 1000:
             raise ValueError(f"max_context_chars 必须 >= 1000，当前值：{self.max_context_chars}")
         if not 0.0 < self.compression_threshold <= 1.0:

@@ -38,10 +38,6 @@ class _AsyncCloseWithAclose(Protocol):
     async def aclose(self) -> None: ...
 
 
-class _AsyncShutdown(Protocol):
-    async def shutdown(self) -> None: ...
-
-
 class ConsoleError(RuntimeError):
     """Console 调试参数或依赖不可用。"""
 
@@ -53,7 +49,6 @@ class _ConsoleRuntime:
     pool: asyncpg.Pool
     uow_factory: Callable[[], UnitOfWork]
     context_engine_factory: Callable[[EventStore], ContextEngine]
-    grpc_manager: _AsyncShutdown | None
     http_client: _AsyncCloseWithAclose | None
     es_client: _AsyncClose | None
 
@@ -64,8 +59,6 @@ class _ConsoleRuntime:
             await self.es_client.close()
         if self.http_client is not None:
             await self.http_client.aclose()
-        if self.grpc_manager is not None:
-            await self.grpc_manager.shutdown()
 
 
 def _load_local_env() -> None:
@@ -181,7 +174,7 @@ async def _open_runtime(config: AppConfig) -> _ConsoleRuntime:
         (
             retriever,
             compressor,
-            grpc_manager,
+            usage_recorder,
             http_client,
             es_client,
         ) = await _build_production_context_adapters(config, pool)
@@ -191,20 +184,21 @@ async def _open_runtime(config: AppConfig) -> _ConsoleRuntime:
                 event_store=event_store,
                 retriever=retriever,
                 compressor=compressor,
+                usage_recorder=usage_recorder,
+                compressor_model=config.compressor_model,
             )
 
         return _ConsoleRuntime(
             pool=pool,
             uow_factory=cast(Callable[[], UnitOfWork], lambda: PostgresUnitOfWork(pool)),
             context_engine_factory=context_engine_factory,
-            grpc_manager=cast(_AsyncShutdown, grpc_manager),
             http_client=cast(_AsyncCloseWithAclose, http_client),
             es_client=cast(_AsyncClose, es_client),
         )
     except Exception as exc:
         await pool.close()
         raise ConsoleError(
-            "上下文适配器初始化失败，请检查本地 Elasticsearch、Embedding 和 AI 中台配置"
+            "上下文适配器初始化失败，请检查本地 Elasticsearch、New API、Embedding 和 Rerank 配置"
         ) from exc
 
 

@@ -21,6 +21,8 @@ _DEFAULT_EMBEDDING_DIMS = 1536
 _DEFAULT_CONTEXT_RETRIEVAL_TOP_K = 10
 _DEFAULT_CONTEXT_RECENT_TURNS = 10
 _DEFAULT_CONTEXT_MAX_TOKENS = 6000
+_DEFAULT_NEW_API_BASE_URL = "http://127.0.0.1:3000/v1"
+_DEFAULT_NEW_API_TIMEOUT_SECONDS = 120.0
 
 
 class ConfigurationError(ValueError):
@@ -40,17 +42,18 @@ class AppConfig:
     database_url: str = ""
     database_pool_min: int = _DEFAULT_DATABASE_POOL_MIN
     database_pool_max: int = _DEFAULT_DATABASE_POOL_MAX
-    # chat-auth / JWT 认证
+    # chat-auth / JWT 认证（仅保护 AgentOS 对外 API）
     chat_auth_url: str = ""
     jwks_url: str = ""
     jwt_issuer: str = ""
-    jwt_audience: str = "agentos"
+    jwt_audience: str = "chatmov-platform"
     jwks_cache_ttl_seconds: int = 300
     auth_http_timeout_seconds: float = 3.0
-    # AI 中台
-    ai_platform_grpc_endpoint: str = ""
-    ai_platform_token_secret_ref: str = "AI_PLATFORM_TOKEN"
-    ai_platform_use_tls: bool = True
+    # New API
+    ai_adapter: str = "new_api"
+    new_api_base_url: str = _DEFAULT_NEW_API_BASE_URL
+    new_api_api_key: str = ""
+    new_api_timeout_seconds: float = _DEFAULT_NEW_API_TIMEOUT_SECONDS
     # RabbitMQ
     rabbitmq_url: str = ""
     rabbitmq_exchange: str = "agentos.tasks"
@@ -62,7 +65,7 @@ class AppConfig:
     # 检索和重排
     embedding_model: str = _DEFAULT_EMBEDDING_MODEL
     embedding_dims: int = _DEFAULT_EMBEDDING_DIMS
-    reranker_url: str = ""
+    reranker_model: str = ""
     reranker_timeout_seconds: float = 5.0
     context_retrieval_top_k: int = _DEFAULT_CONTEXT_RETRIEVAL_TOP_K
     context_recent_turns: int = _DEFAULT_CONTEXT_RECENT_TURNS
@@ -71,7 +74,7 @@ class AppConfig:
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> AppConfig:
-        """构建经过校验的配置，不读取密钥，也不访问网络。"""
+        """构建经过校验的配置，不访问网络；密钥仅从传入配置源读取。"""
         source = os.environ if environ is None else environ
         config = cls(
             environment=source.get("AGENTOS_ENVIRONMENT", _DEFAULT_ENVIRONMENT),
@@ -105,19 +108,22 @@ class AppConfig:
             chat_auth_url=source.get("AGENTOS_CHAT_AUTH_URL", ""),
             jwks_url=source.get("AGENTOS_JWKS_URL", ""),
             jwt_issuer=source.get("AGENTOS_JWT_ISSUER", ""),
-            jwt_audience=source.get("AGENTOS_JWT_AUDIENCE", "agentos"),
+            jwt_audience=source.get("AGENTOS_JWT_AUDIENCE", "chatmov-platform"),
             jwks_cache_ttl_seconds=_read_int(
                 source, "AGENTOS_JWKS_CACHE_TTL_SECONDS", 300, minimum=10, maximum=3600
             ),
             auth_http_timeout_seconds=_read_float(
                 source, "AGENTOS_AUTH_HTTP_TIMEOUT_SECONDS", 3.0, minimum=0.1
             ),
-            ai_platform_grpc_endpoint=source.get("AGENTOS_AI_PLATFORM_GRPC_ENDPOINT", ""),
-            ai_platform_token_secret_ref=source.get(
-                "AGENTOS_AI_PLATFORM_TOKEN_SECRET_REF", "AI_PLATFORM_TOKEN"
+            ai_adapter=source.get("AGENTOS_AI_ADAPTER", "new_api"),
+            new_api_base_url=source.get("AGENTOS_NEW_API_BASE_URL", _DEFAULT_NEW_API_BASE_URL),
+            new_api_api_key=source.get("AGENTOS_NEW_API_API_KEY", ""),
+            new_api_timeout_seconds=_read_float(
+                source,
+                "AGENTOS_NEW_API_TIMEOUT_SECONDS",
+                _DEFAULT_NEW_API_TIMEOUT_SECONDS,
+                minimum=0.1,
             ),
-            ai_platform_use_tls=source.get("AGENTOS_AI_PLATFORM_USE_TLS", "true").lower()
-            != "false",
             rabbitmq_url=source.get("AGENTOS_RABBITMQ_URL", ""),
             rabbitmq_exchange=source.get("AGENTOS_RABBITMQ_EXCHANGE", "agentos.tasks"),
             es_url=source.get("AGENTOS_ES_URL", ""),
@@ -134,7 +140,7 @@ class AppConfig:
                 minimum=1,
                 maximum=65536,
             ),
-            reranker_url=source.get("AGENTOS_RERANKER_URL", ""),
+            reranker_model=source.get("AGENTOS_RERANKER_MODEL", ""),
             reranker_timeout_seconds=_read_float(
                 source, "AGENTOS_RERANKER_TIMEOUT_SECONDS", 5.0, minimum=0.1
             ),
@@ -185,15 +191,19 @@ class AppConfig:
                 "AGENTOS_ES_INDEX_NAME 和 AGENTOS_ES_WRITE_INDEX_NAME 不能为空"
             )
         if self.environment not in {"local", "test"} and not self.chat_auth_url.strip():
-            raise ConfigurationError("AGENTOS_CHAT_AUTH_URL 在非 local/test 环境下必须配置")
+            raise ConfigurationError("AGENTOS_CHAT_AUTH_URL 必须配置")
+        if not self.ai_adapter.strip():
+            raise ConfigurationError("AGENTOS_AI_ADAPTER must not be empty")
+        if not self.new_api_base_url.strip():
+            raise ConfigurationError("AGENTOS_NEW_API_BASE_URL must not be empty")
+        if self.environment not in {"local", "test"} and not self.new_api_api_key:
+            raise ConfigurationError("AGENTOS_NEW_API_API_KEY 必须配置")
         if self.environment not in {"local", "test"} and not self.jwt_issuer.strip():
-            raise ConfigurationError("AGENTOS_JWT_ISSUER 在非 local/test 环境下必须配置")
+            raise ConfigurationError("AGENTOS_JWT_ISSUER 在所有环境下必须配置")
+        if not self.jwt_audience.strip():
+            raise ConfigurationError("AGENTOS_JWT_AUDIENCE must not be empty")
         if self.environment not in {"local", "test"} and not self.es_url.strip():
             raise ConfigurationError("AGENTOS_ES_URL 在非 local/test 环境下必须配置")
-        if self.environment not in {"local", "test"} and not self.ai_platform_grpc_endpoint.strip():
-            raise ConfigurationError(
-                "AGENTOS_AI_PLATFORM_GRPC_ENDPOINT 在非 local/test 环境下必须配置"
-            )
 
     @property
     def effective_jwks_url(self) -> str:

@@ -5,6 +5,7 @@ from typing import Any
 
 import pytest
 
+from agentos.application.ports.embedding import EmbeddingError
 from agentos.application.ports.event_index_message import EventIndexMessage
 from agentos.application.ports.event_indexer import EventIndexerError
 from agentos.domain.event import AgentEvent, EventType
@@ -115,6 +116,14 @@ class _Embedding:
 
     async def embed_batch(self, texts: list[str]) -> list[list[float]]:
         return [[0.1, 0.2] for _ in texts]
+
+
+class _UnavailableEmbedding(_Embedding):
+    async def embed(self, text: str) -> list[float]:
+        raise EmbeddingError("embedding provider unavailable")
+
+    async def embed_batch(self, texts: list[str]) -> list[list[float]]:
+        raise EmbeddingError("embedding provider unavailable")
 
 
 class _EsClient:
@@ -266,7 +275,32 @@ async def test_event_indexer_writes_vector_and_idempotent_document_id() -> None:
 
 
 @pytest.mark.asyncio
-async def test_event_indexer_rejects_wrong_embedding_dimension() -> None:
+async def test_event_indexer_writes_content_only_when_embedding_is_unavailable() -> None:
+    es = _EsClient()
+    indexer = ElasticsearchEventIndexer(es, _UnavailableEmbedding(), embedding_dims=2)
+    event = _event()
+
+    await indexer.index(event)
+
+    document = es.index_calls[0]["document"]
+    assert es.index_calls[0]["id"] == f"{event.session_id}_{event.sequence}"
+    assert document["content"] == "hello"
+    assert "content_vector" not in document
+
+
+@pytest.mark.asyncio
+async def test_event_indexer_batch_writes_content_only_when_embedding_is_unavailable() -> None:
+    es = _EsClient()
+    indexer = ElasticsearchEventIndexer(es, _UnavailableEmbedding(), embedding_dims=2)
+    events = [_event(sequence=1), _event(sequence=2)]
+
+    await indexer.index_batch(events)
+
+    operations = es.bulk_calls[0]["operations"]
+    documents = [operations[1], operations[3]]
+    assert [document["content"] for document in documents] == ["hello", "hello"]
+    assert all("content_vector" not in document for document in documents)
+
     class _WrongEmbedding(_Embedding):
         async def embed(self, text: str) -> list[float]:
             return [0.1]

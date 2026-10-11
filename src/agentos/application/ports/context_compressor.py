@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Protocol, runtime_checkable
 
-from agentos.domain.loop import ModelMessage
+from agentos.domain.loop import ModelMessage, UsageMetrics
 
 
 class ContextCompressorError(Exception):
@@ -36,4 +36,18 @@ class ContextCompressorPort(Protocol):
         - 服务不可用时抛出 ContextCompressorError。
         - 返回的字符串不含任何角色前缀，直接注入 SYSTEM 消息 content。
         """
+        ...
+
+
+@runtime_checkable
+class UsageAwareContextCompressorPort(Protocol):
+    """可选的 usage-aware 扩展，不改变 ContextCompressorPort 返回类型。"""
+
+    async def compress_with_usage(
+        self,
+        messages: list[ModelMessage],
+        *,
+        tenant_id: str,
+    ) -> tuple[str, UsageMetrics | None]:
+        """压缩消息并返回同一次请求的标准化 usage。"""
         ...

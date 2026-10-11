@@ -23,6 +23,7 @@ from agentos.application.ports.tool_executor import (
     ToolExecutorPort,
     ToolNotFoundError,
 )
+from agentos.application.usage_ledger import save_usage_metrics
 from agentos.domain.errors import DeadlineExceededError, ExternalDependencyError
 from agentos.domain.event import AgentEvent, EventType
 from agentos.domain.loop import (
@@ -33,7 +34,6 @@ from agentos.domain.loop import (
 )
 from agentos.domain.operation import Operation
 from agentos.domain.run import AgentRun, AgentStep, RunStatus
-from agentos.domain.usage import UsageCategory, UsageRecord
 from agentos.runtime.context import AgentContext
 
 if TYPE_CHECKING:
@@ -276,6 +276,7 @@ class TaskLoopRunner:
                     step_index=steps_executed - 1,
                     response=response,
                     model_config=dict(agent_config["model_config"]),
+                    agent_id=run.agent_id,
                     lease_check=lease_check,
                     lease_worker_id=lease_worker_id,
                     fencing_token=fencing_token,
@@ -504,6 +505,12 @@ class TaskLoopRunner:
             uow = self._uow_factory()
             async with uow as u:
                 engine = self._context_engine_factory(u.events)
+                await engine.maybe_compress(
+                    session_id=session_id,
+                    tenant_id=tenant_id,
+                    query=input_message or "",
+                    loop_config=loop_config,
+                )
                 return await engine.build(
                     instructions=instructions,
                     model_config={},
@@ -543,6 +550,7 @@ class TaskLoopRunner:
         step_index: int,
         response: ModelResponse,
         model_config: dict[str, Any],
+        agent_id: str = "generic-agent",
         lease_check: Callable[[], Awaitable[None]] | None = None,
         lease_worker_id: str | None = None,
         fencing_token: int | None = None,
@@ -587,19 +595,26 @@ class TaskLoopRunner:
             persisted_model_event = await u.events.append(model_event)
             await self._publish_index_message(u, persisted_model_event)
 
-            # 写 UsageRecord（token 用量由 Provider Adapter 返回，此处用占位值）
-            # 真实 token 数在步骤七 Provider Adapter 集成后从 response.usage 读取
-            usage = UsageRecord.create(
-                tenant_id=tenant_id,
-                agent_id=str(model_config.get("model", "unknown")),
-                category=UsageCategory.LLM_OUTPUT_TOKENS,
-                quantity=0,  # Provider Adapter 集成后替换为真实值
-                session_id=session_id,
-                task_id=task_id,
-                run_id=run_id,
-                model_id=str(model_config.get("model", "unknown")),
-            )
-            await u.usage.save(usage)
+            # 记录 Provider 返回的真实 Token 用量；未提供可拆分 usage 时不伪造零值。
+            usage_metrics = response.usage
+            if usage_metrics is not None:
+                correlation_id = f"model:{run_id}:step:{step_index}"
+                saved_records = await save_usage_metrics(
+                    u,
+                    usage=usage_metrics,
+                    tenant_id=tenant_id,
+                    agent_id=agent_id,
+                    session_id=session_id,
+                    task_id=task_id,
+                    run_id=run_id,
+                    model_id=str(model_config.get("model", "unknown")),
+                    correlation_id=correlation_id,
+                )
+                if saved_records == 0:
+                    LOGGER.warning(
+                        "Provider 返回了无法拆分的模型用量，跳过 UsageRecord",
+                        extra={"provider": usage_metrics.provider, "run_id": str(run_id)},
+                    )
             if lease_check is not None:
                 await lease_check()
             await u.commit()

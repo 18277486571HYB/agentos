@@ -12,12 +12,16 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from agentos.domain.event import AgentEvent, EventType
-from agentos.domain.loop import LoopConfig, MessageRole, ModelMessage
+from agentos.domain.loop import LoopConfig, MessageRole, ModelMessage, UsageMetrics
 from agentos.runtime.context import AgentContext
 
 if TYPE_CHECKING:
-    from agentos.application.ports.context_compressor import ContextCompressorPort
+    from agentos.application.ports.context_compressor import (
+        ContextCompressorPort,
+        UsageAwareContextCompressorPort,
+    )
     from agentos.application.ports.context_retriever import ContextRetrieverPort
+    from agentos.application.ports.usage import UsageRecorder
     from agentos.domain.ports import EventStore
 
 LOGGER = logging.getLogger(__name__)
@@ -99,10 +103,14 @@ class ContextEngine:
         event_store: EventStore,
         retriever: ContextRetrieverPort,
         compressor: ContextCompressorPort | None = None,
+        usage_recorder: UsageRecorder | None = None,
+        compressor_model: str | None = None,
     ) -> None:
         self._store = event_store
         self._retriever = retriever
         self._compressor = compressor
+        self._usage_recorder = usage_recorder
+        self._compressor_model = compressor_model
 
     async def build(
         self,
@@ -239,7 +247,22 @@ class ContextEngine:
             return False
 
         try:
-            summary = await self._compressor.compress(compress_messages, tenant_id=tenant_id)
+            if isinstance(self._compressor, UsageAwareContextCompressorPort):
+                summary, usage = await self._compressor.compress_with_usage(
+                    compress_messages,
+                    tenant_id=tenant_id,
+                )
+                await self._record_usage(
+                    usage,
+                    tenant_id=tenant_id,
+                    session_id=session_id,
+                    correlation_id=f"context-compression:{session_id}:{to_compress[0].sequence}:{to_compress[-1].sequence}",
+                )
+            else:
+                summary = await self._compressor.compress(
+                    compress_messages,
+                    tenant_id=tenant_id,
+                )
         except Exception as exc:
             LOGGER.warning("上下文压缩失败，继续使用未压缩上下文：%s", exc)
             return False
@@ -259,6 +282,28 @@ class ContextEngine:
         await self._store.append(compaction_event)
         LOGGER.info("上下文历史已压缩", extra={"session_id": str(session_id)})
         return True
+
+    async def _record_usage(
+        self,
+        usage: UsageMetrics | None,
+        *,
+        tenant_id: str,
+        session_id: uuid.UUID,
+        correlation_id: str,
+    ) -> None:
+        if usage is None or self._usage_recorder is None:
+            return
+        try:
+            await self._usage_recorder.record_metrics(
+                usage=usage,
+                tenant_id=tenant_id,
+                agent_id="context-compressor",
+                session_id=session_id,
+                model_id=self._compressor_model,
+                correlation_id=correlation_id,
+            )
+        except Exception:
+            LOGGER.warning("上下文压缩用量落账失败", exc_info=True)
 
     @staticmethod
     def _fallback_current_input(current_input: str | None) -> list[ModelMessage]:

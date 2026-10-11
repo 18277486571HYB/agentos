@@ -201,7 +201,6 @@ async def test_ask_show_context_submits_task_then_reads_context(
         pool=cast(Any, object()),
         uow_factory=cast(Any, lambda: uow),
         context_engine_factory=cast(Any, lambda event_store: cast(ContextEngine, engine)),
-        grpc_manager=None,
         http_client=None,
         es_client=None,
     )
@@ -247,11 +246,10 @@ async def test_runtime_closes_all_long_lived_resources() -> None:
         pool=cast(Any, _Resource("pool")),
         uow_factory=cast(Any, lambda: _Uow(_session())),
         context_engine_factory=cast(Any, lambda event_store: cast(ContextEngine, _Engine([]))),
-        grpc_manager=cast(Any, _Resource("grpc")),
         http_client=cast(Any, _Resource("http")),
         es_client=cast(Any, _Resource("es")),
     )
 
     await runtime.close()
 
-    assert closed == ["pool", "es", "http", "grpc"]
+    assert closed == ["pool", "es", "http"]

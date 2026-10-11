@@ -22,7 +22,6 @@ import asyncpg  # type: ignore[import-untyped]
 from fastapi import FastAPI
 
 from agentos.application.context_engine import ContextEngine
-from agentos.application.ports.reranker import RankedCandidate, RerankerPort
 from agentos.application.run_repository import RunNotFoundError, RunRepository
 from agentos.application.run_service import RunApplicationService
 from agentos.application.use_cases.create_step import RunNotActiveError
@@ -57,22 +56,6 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger(__name__)
 
 
-class _NoopReranker:
-    """未配置独立重排服务时保留 RRF 原始顺序。"""
-
-    async def rerank(
-        self,
-        query: str,
-        candidates: list[str],
-        *,
-        top_k: int,
-    ) -> list[RankedCandidate]:
-        return [
-            RankedCandidate(index=index, score=float(len(candidates) - index))
-            for index in range(min(top_k, len(candidates)))
-        ]
-
-
 class _PoolEventReader:
     """Pool-level read-only wrapper for PostgresEventStore.
 
@@ -105,13 +88,10 @@ async def _build_production_context_adapters(
     config: AppConfig,
     pool: asyncpg.Pool,
 ) -> tuple[Any, Any, Any, Any, Any]:
-    """Assemble production ES retriever and gRPC compressor.
+    """Assemble production context adapters backed by New API.
 
-    Returns (retriever, compressor, grpc_manager, httpx_client, es_client).
-    The caller owns the lifecycle of the last three and must close them on shutdown.
+    The caller owns the lifecycle of the shared HTTP and Elasticsearch clients.
     """
-    import os
-
     try:
         from elasticsearch import AsyncElasticsearch
     except ImportError as exc:
@@ -121,79 +101,37 @@ async def _build_production_context_adapters(
 
     import httpx
 
+    from agentos.application.usage_ledger import UoWFactory, UsageLedger
+    from agentos.infrastructure.ai.factory import build_ai_adapter
     from agentos.infrastructure.elasticsearch.context_retriever import ElasticsearchContextRetriever
-    from agentos.infrastructure.grpc.channel_manager import ChannelConfig, GrpcChannelManager
-    from agentos.infrastructure.grpc.context_compressor import AIPlatformContextCompressor
-    from agentos.infrastructure.grpc.embedding_adapter import AIPlatformEmbeddingAdapter
-    from agentos.infrastructure.http.reranker_adapter import HttpRerankerAdapter
+    from agentos.infrastructure.postgres.unit_of_work import PostgresUnitOfWork
 
-    # Read the AI platform token from env; never store it in AppConfig to avoid log leakage.
-    platform_token = os.environ.get(config.ai_platform_token_secret_ref, "")
-    if not platform_token:
-        raise RuntimeError(
-            f"生产环境缺少 AI 中台 Token，请设置环境变量 {config.ai_platform_token_secret_ref}"
-        )
-
-    # One GrpcChannelManager shared by both embedding and compressor adapters.
-    grpc_manager = GrpcChannelManager()
-    grpc_manager.register(
-        ChannelConfig(
-            endpoint=config.ai_platform_grpc_endpoint,
-            use_tls=config.ai_platform_use_tls,
-        )
-    )
-
-    embedding_adapter = AIPlatformEmbeddingAdapter(
-        channel_manager=grpc_manager,
-        endpoint=config.ai_platform_grpc_endpoint,
-        platform_token=platform_token,
-        model=config.embedding_model,
-    )
-
-    compressor_adapter = AIPlatformContextCompressor(
-        channel_manager=grpc_manager,
-        endpoint=config.ai_platform_grpc_endpoint,
-        platform_token=platform_token,
-        model=config.compressor_model,
-    )
-
-    # httpx client is reranker-exclusive; lifecycle managed by lifespan.
     httpx_client = httpx.AsyncClient()
-    reranker: RerankerPort
-    if config.reranker_url:
-        reranker = HttpRerankerAdapter(
-            base_url=config.reranker_url,
-            http_client=httpx_client,
-            timeout_seconds=config.reranker_timeout_seconds,
+    es_client: Any | None = None
+    try:
+        ai_adapter = build_ai_adapter(config, http_client=httpx_client)
+        es_client = AsyncElasticsearch(
+            hosts=[config.es_url],
+            api_key=config.es_api_key or None,
         )
-    else:
-        reranker = _NoopReranker()
-
-    # ES client: use the configured API key when present; never log credentials.
-    es_client = AsyncElasticsearch(
-        hosts=[config.es_url],
-        api_key=config.es_api_key or None,
-    )
-
-    pg_event_store = _PoolEventReader(pool)
-
-    retriever = ElasticsearchContextRetriever(
-        es_client=es_client,
-        embedding_port=embedding_adapter,
-        reranker_port=reranker,
-        pg_event_store=pg_event_store,
-        index_name=config.es_index_name,
-    )
-
-    LOGGER.info(
-        "生产环境 Context 适配器已就绪",
-        extra={
-            "es_url": config.es_url,
-            "reranker_url": config.reranker_url,
-            "grpc_endpoint": config.ai_platform_grpc_endpoint,
-        },
-    )
-    return retriever, compressor_adapter, grpc_manager, httpx_client, es_client
+        pg_event_store = _PoolEventReader(pool)
+        usage_recorder = UsageLedger(cast(UoWFactory, lambda: PostgresUnitOfWork(pool)))
+        retriever = ElasticsearchContextRetriever(
+            es_client=es_client,
+            embedding_port=ai_adapter.embedding,
+            reranker_port=ai_adapter.reranker,
+            pg_event_store=pg_event_store,
+            index_name=config.es_index_name,
+            usage_recorder=usage_recorder,
+            embedding_model=config.embedding_model,
+            reranker_model=config.reranker_model or None,
+        )
+        return retriever, ai_adapter.compressor, usage_recorder, httpx_client, es_client
+    except Exception:
+        if es_client is not None:
+            await es_client.close()
+        await httpx_client.aclose()
+        raise
 
 
 @asynccontextmanager
@@ -205,20 +143,12 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     """
     config: AppConfig = app.state.config
     pool: asyncpg.Pool | None = None
-    _grpc_manager = None
     _httpx_client = None
     _es_client = None
 
-    try:
-        import importlib.metadata as _meta
-
-        _sdk_version = _meta.version("chat-platform-grpc-python")
-    except Exception:
-        _sdk_version = "unknown"
     LOGGER.info(
-        "AgentOS 启动，chat-platform-grpc-python SDK 版本：%s",
-        _sdk_version,
-        extra={"sdk_version": _sdk_version, "environment": config.environment},
+        "AgentOS 启动",
+        extra={"environment": config.environment},
     )
 
     if config.database_url:
@@ -242,7 +172,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         (
             context_retriever,
             context_compressor,
-            _grpc_manager,
+            usage_recorder,
             _httpx_client,
             _es_client,
         ) = await _build_production_context_adapters(config, pool)
@@ -252,6 +182,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 event_store=event_store,
                 retriever=context_retriever,
                 compressor=context_compressor,
+                usage_recorder=usage_recorder,
+                compressor_model=config.compressor_model,
             )
 
         app.state.container = replace(
@@ -288,9 +220,6 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         if _httpx_client is not None:
             await _httpx_client.aclose()
             LOGGER.info("httpx 客户端已关闭")
-        if _grpc_manager is not None:
-            await _grpc_manager.shutdown()
-            LOGGER.info("gRPC ChannelManager 已关闭")
 
 
 def create_app(

@@ -5,10 +5,21 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
+from pathlib import Path
+
+# 在读取环境变量之前加载 .env 文件（本地开发专用，不覆盖已有环境变量）
+try:
+    from dotenv import load_dotenv
+
+    _env_file = Path(__file__).resolve().parents[2] / ".env"
+    if _env_file.exists():
+        load_dotenv(_env_file, override=False)
+except ImportError:
+    pass
 
 from agentos.bootstrap.config import AppConfig
 from agentos.bootstrap.container import build_container
-from agentos.bootstrap.process import configure_logging, wait_for_shutdown
+from agentos.bootstrap.process import configure_logging
 
 
 def _parser() -> argparse.ArgumentParser:

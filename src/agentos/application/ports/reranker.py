@@ -9,6 +9,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
+from agentos.domain.loop import UsageMetrics
+
 
 class RerankerError(Exception):
     """重排服务失败时抛出的应用层错误。"""
@@ -18,8 +20,8 @@ class RerankerError(Exception):
 class RankedCandidate:
     """重排后的单个候选结果。"""
 
-    index: int        # 对应输入 candidates 列表中的原始下标
-    score: float      # 相关性分数，越高越相关
+    index: int  # 对应输入 candidates 列表中的原始下标
+    score: float  # 相关性分数，越高越相关
 
 
 @runtime_checkable
@@ -39,4 +41,19 @@ class RerankerPort(Protocol):
         - 服务不可用时抛出 RerankerError。
         - top_k 大于 candidates 长度时返回全部候选。
         """
+        ...
+
+
+@runtime_checkable
+class UsageAwareRerankerPort(Protocol):
+    """可选的 usage-aware 扩展，不改变 RerankerPort 返回类型。"""
+
+    async def rerank_with_usage(
+        self,
+        query: str,
+        candidates: list[str],
+        *,
+        top_k: int,
+    ) -> tuple[list[RankedCandidate], UsageMetrics | None]:
+        """重排候选并返回同一次请求的标准化 usage。"""
         ...

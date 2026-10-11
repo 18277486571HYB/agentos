@@ -13,14 +13,57 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
+from agentos.domain.loop import UsageMetrics
 from agentos.domain.usage import UsageCategory, UsageRecord
 
 if TYPE_CHECKING:
     from agentos.domain.ports import UnitOfWork
 
 LOGGER = logging.getLogger(__name__)
+
+
+async def save_usage_metrics(
+    uow: UnitOfWork,
+    *,
+    usage: UsageMetrics,
+    tenant_id: str,
+    agent_id: str,
+    session_id: uuid.UUID | None = None,
+    task_id: uuid.UUID | None = None,
+    run_id: uuid.UUID | None = None,
+    model_id: str | None = None,
+    correlation_id: str | None = None,
+    metadata: dict[str, object] | None = None,
+) -> int:
+    """在现有 UoW 中把标准 usage 写成真实 Token UsageRecord。"""
+    record_metadata: dict[str, object] = dict(metadata or {})
+    record_metadata.update(usage.as_dict())
+    records = (
+        (UsageCategory.LLM_INPUT_TOKENS, usage.input_tokens),
+        (UsageCategory.LLM_OUTPUT_TOKENS, usage.output_tokens),
+    )
+    saved = 0
+    for category, quantity in records:
+        if quantity is None:
+            continue
+        await uow.usage.save(
+            UsageRecord.create(
+                tenant_id=tenant_id,
+                agent_id=agent_id,
+                category=category,
+                quantity=quantity,
+                session_id=session_id,
+                task_id=task_id,
+                run_id=run_id,
+                model_id=model_id,
+                correlation_id=correlation_id,
+                metadata=record_metadata,
+            )
+        )
+        saved += 1
+    return saved
 
 
 class UsageLedger:
@@ -39,8 +82,38 @@ class UsageLedger:
         await ledger.release(...)
     """
 
-    def __init__(self, uow_factory: "UoWFactory") -> None:
+    def __init__(self, uow_factory: UoWFactory) -> None:
         self._uow_factory = uow_factory
+
+    async def record_metrics(
+        self,
+        *,
+        usage: UsageMetrics,
+        tenant_id: str,
+        agent_id: str,
+        session_id: uuid.UUID | None = None,
+        task_id: uuid.UUID | None = None,
+        run_id: uuid.UUID | None = None,
+        model_id: str | None = None,
+        correlation_id: str | None = None,
+        metadata: dict[str, object] | None = None,
+    ) -> None:
+        """将任意 operation 的标准 usage 写入 AgentOS 用量账本。"""
+        uow = self._uow_factory()
+        async with uow as active_uow:
+            await save_usage_metrics(
+                active_uow,
+                usage=usage,
+                tenant_id=tenant_id,
+                agent_id=agent_id,
+                session_id=session_id,
+                task_id=task_id,
+                run_id=run_id,
+                model_id=model_id,
+                correlation_id=correlation_id,
+                metadata=metadata,
+            )
+            await active_uow.commit()
 
     async def record_llm_usage(
         self,
@@ -138,11 +211,9 @@ class UsageLedger:
         *,
         tenant_id: str,
         window_hours: int = 24,
-    ) -> dict[str, int]:
+    ) -> dict[str, int | str]:
         """返回租户在指定时间窗口内的用量汇总（供配额检查和账单预览使用）。"""
-        since = datetime.fromtimestamp(
-            datetime.now(UTC).timestamp() - window_hours * 3600, tz=UTC
-        )
+        since = datetime.fromtimestamp(datetime.now(UTC).timestamp() - window_hours * 3600, tz=UTC)
         uow = self._uow_factory()
         async with uow as u:
             total_tokens = await u.usage.sum_tokens_by_tenant(tenant_id, since=since)
@@ -154,6 +225,5 @@ class UsageLedger:
         }
 
 
-class UoWFactory:
-    def __call__(self) -> "UnitOfWork":  # type: ignore[return]
-        ...
+class UoWFactory(Protocol):
+    def __call__(self) -> UnitOfWork: ...

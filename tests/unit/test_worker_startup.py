@@ -46,7 +46,6 @@ async def test_worker_requires_database_before_opening_resources(
         await runner.run_worker(AppConfig(database_url=""))
 
 
-
 @pytest.mark.asyncio
 async def test_worker_degrades_when_embedding_dependency_is_unavailable() -> None:
     event_indexer = SimpleNamespace(
@@ -62,9 +61,7 @@ async def test_worker_degrades_when_embedding_dependency_is_unavailable() -> Non
 @pytest.mark.asyncio
 async def test_worker_keeps_failing_on_embedding_dimension_mismatch() -> None:
     event_indexer = SimpleNamespace(
-        validate_embedding_dimensions=AsyncMock(
-            side_effect=EventIndexerError("ES 向量维度不匹配")
-        )
+        validate_embedding_dimensions=AsyncMock(side_effect=EventIndexerError("ES 向量维度不匹配"))
     )
 
     with pytest.raises(EventIndexerError, match="维度不匹配"):

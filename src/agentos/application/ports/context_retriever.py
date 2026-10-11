@@ -1,7 +1,7 @@
 """ContextRetrieverPort：从历史事件流中检索语义相关事件的抽象接口。
 
 规则：只依赖 stdlib 和 Domain 类型；禁止引入任何搜索引擎客户端或框架依赖。
-Infrastructure 层负责提供具体实现（Elasticsearch 混合检索 + 重排）。
+Infrastructure 层负责提供具体实现（Elasticsearch 混合检索 + BM25 降级 + 重排）。
 """
 
 from __future__ import annotations
@@ -20,8 +20,8 @@ class ContextRetrieverError(Exception):
 class ContextRetrieverPort(Protocol):
     """从 session 历史事件中按语义相关性检索事件的 Port 接口。
 
-    实现方负责向量检索 + BM25 + 重排的全部细节；
-    调用方只关心：给定 query 和 session，返回最相关的 top_k 条事件。
+    实现方负责向量检索 + BM25 + 重排的全部细节；Embedding 不可用时可降级为
+    BM25-only 检索。调用方只关心：给定 query 和 session，返回最相关的 top_k 条事件。
     """
 
     async def retrieve(

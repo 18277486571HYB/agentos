@@ -15,7 +15,7 @@ import asyncpg  # type: ignore[import-untyped]
 from agentos.application.context_engine import ContextEngine
 from agentos.application.ports.context_retriever import ContextRetrieverPort
 from agentos.application.ports.event_indexer import EventIndexerUnavailableError
-from agentos.application.ports.reranker import RankedCandidate, RerankerPort
+from agentos.application.ports.reranker import RerankerPort
 from agentos.bootstrap.config import AppConfig
 from agentos.domain.event import AgentEvent
 from agentos.domain.ports import UnitOfWork
@@ -60,29 +60,13 @@ class _PoolEventReader:
             )
 
 
-class _NoopReranker:
-    """未配置独立 Reranker 时保留 RRF 顺序，不禁用向量检索。"""
-
-    async def rerank(
-        self,
-        query: str,
-        candidates: list[str],
-        *,
-        top_k: int,
-    ) -> list[RankedCandidate]:
-        return [
-            RankedCandidate(index=index, score=float(len(candidates) - index))
-            for index in range(min(top_k, len(candidates)))
-        ]
-
-
 async def _validate_embedding_for_worker(event_indexer: Any) -> bool:
-    """Embedding 依赖不可用时保留任务链路，暂停派生索引消费者。"""
+    """探测 Embedding；不可用时记录降级状态，但不阻止关键词索引消费者。"""
     try:
         await event_indexer.validate_embedding_dimensions()
     except EventIndexerUnavailableError as exc:
         LOGGER.warning(
-            "Embedding 服务不可用，降级为 PostgreSQL 最近窗口上下文；事件索引消费者暂不启动：%s",
+            "Embedding 服务不可用，事件索引将写入 content-only 文档并使用 BM25：%s",
             exc,
         )
         return False
@@ -96,7 +80,6 @@ async def run_worker(config: AppConfig) -> None:
 
     pool: asyncpg.Pool | None = None
     queue_producer: QueueProducer | None = None
-    grpc_manager: Any = None
     http_client: Any = None
     es_client: Any = None
     task_consumer: Any = None
@@ -125,24 +108,17 @@ async def run_worker(config: AppConfig) -> None:
         LOGGER.info("Worker 启动，worker_id=%s", worker_id)
 
         queue_producer = _build_queue_producer(config)
-        grpc_manager = _build_grpc_channel_manager(config)
-        platform_token = _resolve_platform_token(config)
-
         import httpx
 
         http_client = httpx.AsyncClient()
-        model_gateway = _build_model_gateway(
-            config,
-            channel_manager=grpc_manager,
-            http_client=http_client,
-            platform_token=platform_token,
-        )
+        from agentos.infrastructure.ai.factory import build_ai_adapter
+
+        ai_adapter = build_ai_adapter(config, http_client=http_client)
+        model_gateway = _build_model_gateway(ai_adapter)
         context_engine_factory, event_indexer, es_client = _build_context_adapters(
             config,
             pool=pool,
-            channel_manager=grpc_manager,
-            http_client=http_client,
-            platform_token=platform_token,
+            ai_adapter=ai_adapter,
         )
 
         # 启动前校验真实 Embedding 维度与 ES mapping；不一致直接拒绝接收任务。
@@ -150,7 +126,8 @@ async def run_worker(config: AppConfig) -> None:
             read_alias=config.es_index_name,
             write_index=config.es_write_index_name,
         )
-        embedding_available = await _validate_embedding_for_worker(event_indexer)
+        # Embedding 探测仅用于记录能力状态；事件索引器可在不可用时写入 content-only 文档。
+        await _validate_embedding_for_worker(event_indexer)
 
         tool_executor = _build_tool_executor(config)
         loop_runner = _build_task_loop_runner(
@@ -196,16 +173,13 @@ async def run_worker(config: AppConfig) -> None:
             queue_name="agentos.tasks.v1",
             routing_key="agentos.tasks",
         )
-        if embedding_available:
-            index_consumer = EventIndexConsumer(
-                url=config.rabbitmq_url,
-                handler=index_handler,
-                exchange_name=config.rabbitmq_exchange,
-                queue_name=INDEX_QUEUE_NAME,
-                routing_key=INDEX_ROUTING_KEY,
-            )
-        else:
-            LOGGER.warning("Embedding 不可用，事件索引消息保留在队列中等待后续恢复")
+        index_consumer = EventIndexConsumer(
+            url=config.rabbitmq_url,
+            handler=index_handler,
+            exchange_name=config.rabbitmq_exchange,
+            queue_name=INDEX_QUEUE_NAME,
+            routing_key=INDEX_ROUTING_KEY,
+        )
 
         background_tasks.extend(
             [
@@ -270,11 +244,6 @@ async def run_worker(config: AppConfig) -> None:
                 await http_client.aclose()
             except Exception:
                 LOGGER.exception("关闭 HTTP 客户端失败")
-        if grpc_manager is not None:
-            try:
-                await grpc_manager.shutdown()
-            except Exception:
-                LOGGER.exception("关闭 gRPC ChannelManager 失败")
         if queue_producer is not None:
             try:
                 await queue_producer.shutdown()
@@ -295,41 +264,6 @@ def _build_queue_producer(config: AppConfig) -> QueueProducer:
         url=config.rabbitmq_url,
         exchange_name=config.rabbitmq_exchange,
     )  # type: ignore[return-value]
-
-
-def _build_grpc_channel_manager(config: AppConfig) -> Any:
-    """创建并注册 Worker 全局复用的 gRPC ChannelManager。"""
-    if not config.ai_platform_grpc_endpoint:
-        raise RuntimeError("Worker 需要配置 AGENTOS_AI_PLATFORM_GRPC_ENDPOINT")
-    if config.ai_platform_grpc_endpoint.startswith(("http://", "https://")):
-        raise RuntimeError("Worker 的 Embedding 适配器需要 host:port 格式的 gRPC endpoint")
-
-    from agentos.infrastructure.grpc.channel_manager import ChannelConfig, GrpcChannelManager
-
-    manager = GrpcChannelManager()
-    manager.register(
-        ChannelConfig(
-            endpoint=config.ai_platform_grpc_endpoint,
-            use_tls=config.ai_platform_use_tls,
-        )
-    )
-    return manager
-
-
-def _resolve_platform_token(config: AppConfig) -> str:
-    """从配置指定的 Secret 引用解析 AI 中台凭证，不把凭证写入日志。"""
-    from agentos.domain.secret import CredentialBroker, SecretProvider, SecretRef
-
-    broker = CredentialBroker()
-    secret_ref = SecretRef(
-        ref_id="ai_platform_token",
-        tenant_id="__platform__",
-        provider=SecretProvider.ENV,
-        path=config.ai_platform_token_secret_ref,
-        description="AI 中台内部服务 Token",
-        scope="ai_platform:call",
-    )
-    return broker.resolve(secret_ref)
 
 
 def _build_task_loop_runner(
@@ -370,9 +304,7 @@ def _build_context_adapters(
     config: AppConfig,
     *,
     pool: asyncpg.Pool,
-    channel_manager: Any,
-    http_client: Any,
-    platform_token: str,
+    ai_adapter: Any,
 ) -> tuple[Callable[[Any], ContextEngine], Any, Any]:
     """构建正式 Application ContextEngine、ES Indexer 和 Retriever。"""
     if not config.es_url:
@@ -383,52 +315,39 @@ def _build_context_adapters(
     except ImportError as exc:
         raise RuntimeError("Worker 需要安装 elasticsearch[async]") from exc
 
+    from agentos.application.usage_ledger import UoWFactory, UsageLedger
     from agentos.infrastructure.elasticsearch.context_retriever import (
         ElasticsearchContextRetriever,
     )
     from agentos.infrastructure.elasticsearch.event_indexer import ElasticsearchEventIndexer
-    from agentos.infrastructure.grpc.context_compressor import AIPlatformContextCompressor
-    from agentos.infrastructure.grpc.embedding_adapter import AIPlatformEmbeddingAdapter
-    from agentos.infrastructure.http.reranker_adapter import HttpRerankerAdapter
 
-    embedding = AIPlatformEmbeddingAdapter(
-        channel_manager=channel_manager,
-        endpoint=config.ai_platform_grpc_endpoint,
-        platform_token=platform_token,
-        model=config.embedding_model,
-    )
-    compressor = AIPlatformContextCompressor(
-        channel_manager=channel_manager,
-        endpoint=config.ai_platform_grpc_endpoint,
-        platform_token=platform_token,
-        model=config.compressor_model,
-    )
-    if config.reranker_url:
-        reranker: RerankerPort = HttpRerankerAdapter(
-            base_url=config.reranker_url,
-            http_client=http_client,
-            timeout_seconds=config.reranker_timeout_seconds,
-        )
-    else:
-        reranker = _NoopReranker()
+    embedding = ai_adapter.embedding
+    compressor = ai_adapter.compressor
+    reranker: RerankerPort = ai_adapter.reranker
 
     es_client = AsyncElasticsearch(
         hosts=[config.es_url],
         api_key=config.es_api_key or None,
     )
     pg_reader = _PoolEventReader(pool)
+    usage_recorder = UsageLedger(cast(UoWFactory, lambda: PostgresUnitOfWork(pool)))
     retriever: ContextRetrieverPort = ElasticsearchContextRetriever(
         es_client=es_client,
         embedding_port=embedding,
         reranker_port=reranker,
         pg_event_store=pg_reader,
         index_name=config.es_index_name,
+        usage_recorder=usage_recorder,
+        embedding_model=config.embedding_model,
+        reranker_model=config.reranker_model or None,
     )
     indexer = ElasticsearchEventIndexer(
         es_client=es_client,
         embedding_port=embedding,
         index_name=config.es_write_index_name,
         embedding_dims=config.embedding_dims,
+        usage_recorder=usage_recorder,
+        embedding_model=config.embedding_model,
     )
 
     def context_engine_factory(event_store: Any) -> ContextEngine:
@@ -436,6 +355,8 @@ def _build_context_adapters(
             event_store=event_store,
             retriever=retriever,
             compressor=compressor,
+            usage_recorder=usage_recorder,
+            compressor_model=config.compressor_model,
         )
 
     LOGGER.info(
@@ -445,40 +366,14 @@ def _build_context_adapters(
             "es_write_index": config.es_write_index_name,
             "embedding_model": config.embedding_model,
             "embedding_dims": config.embedding_dims,
-            "reranker_enabled": bool(config.reranker_url),
+            "reranker_enabled": bool(config.reranker_model),
         },
     )
     return context_engine_factory, indexer, es_client
 
 
-def _build_model_gateway(
-    config: AppConfig,
-    *,
-    channel_manager: Any,
-    http_client: Any,
-    platform_token: str,
-) -> object:
-    """构建复用共享 ChannelManager/HTTP 客户端的模型网关。"""
+def _build_model_gateway(ai_adapter: Any) -> object:
+    """Build the ModelGateway from the configured unified AI adapter."""
     from agentos.runtime.model_gateway import ModelGateway
 
-    if config.ai_platform_grpc_endpoint.startswith(("http://", "https://")):
-        from agentos.infrastructure.http.ai_platform_adapter import (
-            AIPlatformHttpProviderAdapter,
-        )
-
-        return ModelGateway(
-            adapter=AIPlatformHttpProviderAdapter(
-                base_url=config.ai_platform_grpc_endpoint,
-                platform_token=platform_token,
-                http_client=http_client,
-            )
-        )
-
-    from agentos.infrastructure.grpc.ai_platform_adapter import AIPlatformProviderAdapter
-
-    adapter = AIPlatformProviderAdapter(
-        channel_manager=channel_manager,
-        endpoint=config.ai_platform_grpc_endpoint,
-        platform_token=platform_token,
-    )
-    return ModelGateway(adapter=adapter)
+    return ModelGateway(adapter=ai_adapter.model)

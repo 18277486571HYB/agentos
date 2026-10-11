@@ -34,8 +34,9 @@ INDEXABLE_EVENT_TYPES = frozenset(
 class EventIndexerPort(Protocol):
     """将 AgentEvent 写入搜索索引的 Port 接口。
 
-    调用方通过 EventIndexMessage 和 Outbox 保证可靠投递；该 Port 本身只负责
-    生成向量并幂等写入搜索索引。
+    调用方通过 EventIndexMessage 和 Outbox 保证可靠投递；该 Port 负责将事件的文本字段和
+    可用的向量幂等写入搜索索引。Embedding 暂时不可用时，允许写入 content-only 文档，
+    供 BM25 关键词检索。
     """
 
     async def index(self, event: AgentEvent) -> None:

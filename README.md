@@ -56,7 +56,7 @@ uv run mypy src
 
 `pre-commit` 钩子会执行锁定版本的格式化、Lint、类型、单元测试和契约检查。使用 `uv run pre-commit install` 安装。覆盖率通过 `./scripts/check.ps1 -Task coverage` 输出；当前阶段尚未设置发布阈值。
 
-当前运行时依赖 FastAPI、asyncpg、HTTP/gRPC 适配器，以及按部署模式安装的 Elasticsearch 与 RabbitMQ 客户端。`elasticsearch` 和 `aio-pika` 保持为可选依赖；没有启用对应基础设施时，Worker 不能声称已完成真实检索、索引或消息验收。Embedding 服务临时不可用时，Worker 会保留正式任务执行，停用事件索引消费者并由 ContextEngine 使用 PostgreSQL 最近窗口降级；Embedding 恢复后重启 Worker 才会继续处理积压的索引消息。向量维度与 ES mapping 不匹配仍会阻止 Worker 启动，避免写入不可检索的数据。
+当前运行时依赖 FastAPI、asyncpg、New API HTTP 适配器，以及按部署模式安装的 Elasticsearch 与 RabbitMQ 客户端。通用 gRPC 仅用于 Tool Worker capability，不参与文本模型、Embedding、压缩或重排调用；`elasticsearch` 和 `aio-pika` 保持为可选依赖。没有启用对应基础设施时，Worker 不能声称已完成真实检索、索引或消息验收。Embedding 服务临时不可用时，Worker 会保留正式任务执行，事件索引继续写入 content-only 文档，查询侧降级为 BM25 关键词检索；Embedding 恢复后，新事件和后续查询可重新使用向量分支。向量维度与 ES mapping 不匹配仍会阻止 Worker 启动，避免写入不可检索的数据。
 
 ## 统一启动入口
 
@@ -75,10 +75,9 @@ uv run mypy src
 | RabbitMQ | `127.0.0.1:5672` | 用户 `guest`，密码 `guest`，vhost `/` | Task 和事件索引消息 |
 | Elasticsearch | `http://127.0.0.1:9200` | 本地无认证 | 事件向量/检索派生索引 |
 | chat-auth | `http://127.0.0.1:9100` | 由认证中心提供 | JWKS 和平台权限 |
-| AI 中台 HTTP | `http://127.0.0.1:8100` | Bearer Token：`dev-console-static-token` | Embedding、压缩和 HTTP 调试 |
-| AI 中台 gRPC | `127.0.0.1:8110` | Bearer Token：`dev-console-static-token` | Worker 调用模型/能力协议 |
+| New API | `http://127.0.0.1:3000/v1` | 本地可写入 `.env`；同名进程环境变量或 Secret 优先 | Chat Completions、Embedding、可选 Rerank 与上下文压缩 |
 
-AgentOS 不负责启动 PostgreSQL、RabbitMQ、Elasticsearch、chat-auth 或 AI 中台；这些是外部服务。AI 中台自身可用 [`chatmov-backend/start.py`](../chatmov-backend/start.py) 统一启动。
+AgentOS 不负责启动 PostgreSQL、RabbitMQ、Elasticsearch、chat-auth 或 New API；这些是外部服务。只启动 AgentOS API/Worker，不启动 chat-console；New API 按其自身项目的启动方式运行。
 
 ### 启动 AgentOS
 
@@ -104,9 +103,9 @@ uv run python start.py --worker-only
 
 ### 依赖启动顺序
 
-1. 启动本机 PostgreSQL、RabbitMQ、Elasticsearch 和 chat-auth。
-2. 启动 AI 中台：`cd D:\ChatMov\chatmov-backend; .\.venv\Scripts\python.exe start.py`。
-3. 确认 `8100` 和 `8110` 已监听后，启动 AgentOS：`uv run python start.py`。
+1. 启动本机 PostgreSQL、RabbitMQ、Elasticsearch、chat-auth 和已配置好的 New API。
+2. 确认 New API `http://127.0.0.1:3000/v1` 可访问，并通过进程环境变量注入 `AGENTOS_NEW_API_API_KEY`。
+3. 启动 AgentOS：`uv run python start.py`。
 
 AgentOS 内部的 API/Worker 模块入口仍保留用于测试和底层排障，但不再作为项目日常启动说明。
 
@@ -114,7 +113,7 @@ AgentOS 内部的 API/Worker 模块入口仍保留用于测试和底层排障，
 
 Console 只允许在 `AGENTOS_ENVIRONMENT=local` 或 `test` 下运行，且要求显式提供租户和 Session UUID。它复用正式的 TaskApplicationService、PostgreSQL EventStore、Elasticsearch 检索和 Application ContextEngine，不绕过 Outbox/Worker 执行链路，也不会在 `context` 检查中写入事件或触发压缩。
 
-先确保已配置 `AGENTOS_DATABASE_URL`、Elasticsearch、AI 中台 Embedding/压缩服务和对应 Token，再执行：
+先确保已配置 `AGENTOS_DATABASE_URL`、Elasticsearch、New API 的 `AGENTOS_NEW_API_API_KEY`，以及需要使用的 Embedding/Rerank/压缩模型名称，再执行：
 
 ```powershell
 $env:AGENTOS_ENVIRONMENT = "local"
@@ -146,7 +145,7 @@ psql -U agentos -h 127.0.0.1 -p 55432 -d agentos -f scripts/schema.sql
 - Outbox Relay 以消息行为单位使用 `FOR UPDATE SKIP LOCKED` 领取，写入 lease、退避和失败终态。RabbitMQ 发布确认成功后才标记 delivered；数据库 `failed_at` 是 Outbox 的失败终态，不等同于 RabbitMQ DLQ。
 - 任务交换机使用 `agentos.tasks`，固定任务队列为 `agentos.tasks.v1`，对应 DLX/DLQ 为 `agentos.tasks.v1.dlx` / `agentos.tasks.v1.dlq`。事件索引固定队列为 `agentos.events.index.v1`，对应 DLX/DLQ 为 `agentos.events.index.dlx` / `agentos.events.index.dlq`。索引链路为 PostgreSQL 事件和 Outbox → RabbitMQ → EventIndexConsumer → Elasticsearch；Elasticsearch 是可重建派生索引。
 - 取消会传播到活动模型/工具协程；工具超时、断连或结果不确定进入 Operation `UNKNOWN`，不得盲目重试。`FAILED` 表示已确认没有副作用，可以使用新的 operation_id 重试。
-- Backfill 从 PostgreSQL 分批读取可索引事件，支持 dry-run、batch-size、checkpoint 和幂等文档 ID；不能把 Elasticsearch 当作事实源。示例：`uv run python scripts/backfill_event_index.py --dry-run`；真实回填必须显式配置 `AGENTOS_DATABASE_URL`、`AGENTOS_ES_URL`、Embedding 服务，并使用 `--batch-size` 与 `--checkpoint-file`。
+- Backfill 从 PostgreSQL 分批读取可索引事件，支持 dry-run、batch-size、checkpoint 和幂等文档 ID；不能把 Elasticsearch 当作事实源。示例：`uv run python scripts/backfill_event_index.py --dry-run`；真实回填必须显式配置 `AGENTOS_DATABASE_URL`、`AGENTOS_ES_URL`、New API API Key 和 Embedding 模型，并使用 `--batch-size` 与 `--checkpoint-file`。
 - Operation `UNKNOWN` 只表示副作用结果无法确认，不是可自动重试的失败；必须通过外部提供商查询、人工对账或补偿流程确认后，使用新的 `operation_id` 继续，不能重放原操作。
 
 ### Elasticsearch 索引切换
@@ -159,7 +158,7 @@ RabbitMQ 队列参数不可原地修改。已有队列若没有 DLX 参数，新
 
 ### 本地与真实基础设施验收
 
-本地依赖可按 `deploy/README.md` 启停；若 Docker 不可用，不得声称 PostgreSQL、RabbitMQ、Elasticsearch 或 AI Platform 已完成真实验收。配置真实测试时使用合成数据和隔离资源：
+本地依赖可按现有本机服务方式启停；本次 AgentOS 联调不启动 chat-console，也不使用 Docker。若 Docker 不可用，不得声称 PostgreSQL、RabbitMQ、Elasticsearch 或 New API 已完成真实验收。配置真实测试时使用合成数据和隔离资源：
 
 ```powershell
 $env:AGENTOS_TEST_POSTGRES_DSN = "postgresql://..."

@@ -44,25 +44,6 @@ def _endpoint_from_url(value: str, name: str) -> tuple[str, int]:
     return parsed.hostname, parsed.port
 
 
-def _grpc_endpoint(value: str) -> tuple[str, int]:
-    """校验 AgentOS 使用的 gRPC endpoint 必须是 host:port。"""
-
-    if "://" in value:
-        raise ValueError(
-            "AGENTOS_AI_PLATFORM_GRPC_ENDPOINT 必须使用 host:port 格式，"
-            "不能包含 http:// 或 https://"
-        )
-    host, separator, port_text = value.rpartition(":")
-    if not separator or not host or not port_text.isdigit():
-        raise ValueError(
-            f"AGENTOS_AI_PLATFORM_GRPC_ENDPOINT 必须使用 host:port 格式，当前值为 {value!r}"
-        )
-    port = int(port_text)
-    if not 1 <= port <= 65535:
-        raise ValueError(f"AGENTOS_AI_PLATFORM_GRPC_ENDPOINT 端口无效：{port}")
-    return host.strip("[]"), port
-
-
 def _check_port(label: str, host: str, port: int) -> str | None:
     """检查 TCP 端口；返回脱敏后的失败原因。"""
 
@@ -80,9 +61,8 @@ def _check_dependencies() -> list[str]:
         "AGENTOS_DATABASE_URL": os.environ.get("AGENTOS_DATABASE_URL", ""),
         "AGENTOS_RABBITMQ_URL": os.environ.get("AGENTOS_RABBITMQ_URL", ""),
         "AGENTOS_ES_URL": os.environ.get("AGENTOS_ES_URL", ""),
-        "AGENTOS_AI_PLATFORM_GRPC_ENDPOINT": os.environ.get(
-            "AGENTOS_AI_PLATFORM_GRPC_ENDPOINT", ""
-        ),
+        "AGENTOS_NEW_API_BASE_URL": os.environ.get("AGENTOS_NEW_API_BASE_URL", ""),
+        "AGENTOS_NEW_API_API_KEY": os.environ.get("AGENTOS_NEW_API_API_KEY", ""),
     }
     errors: list[str] = []
     for name, value in required.items():
@@ -102,8 +82,10 @@ def _check_dependencies() -> list[str]:
         endpoints.append(("RabbitMQ", rabbit_host, rabbit_port))
         es_host, es_port = _endpoint_from_url(required["AGENTOS_ES_URL"], "Elasticsearch 地址")
         endpoints.append(("Elasticsearch", es_host, es_port))
-        grpc_host, grpc_port = _grpc_endpoint(required["AGENTOS_AI_PLATFORM_GRPC_ENDPOINT"])
-        endpoints.append(("AI 中台 gRPC", grpc_host, grpc_port))
+        new_api_host, new_api_port = _endpoint_from_url(
+            required["AGENTOS_NEW_API_BASE_URL"], "New API 地址"
+        )
+        endpoints.append(("New API", new_api_host, new_api_port))
     except ValueError as exc:
         errors.append(str(exc))
         return errors

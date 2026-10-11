@@ -20,7 +20,7 @@ import uuid
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import asyncpg  # type: ignore[import-untyped]
 
@@ -133,7 +133,7 @@ async def _run(args: argparse.Namespace) -> int:
         command_timeout=30,
     )
     es_client: Any = None
-    grpc_manager: Any = None
+    http_client: Any = None
     try:
         cursor_time, cursor_id = _load_checkpoint(args.checkpoint_file)
         total = 0
@@ -157,25 +157,21 @@ async def _run(args: argparse.Namespace) -> int:
                         from elasticsearch import AsyncElasticsearch
                     except ImportError as exc:
                         raise RuntimeError("回填需要安装 elasticsearch[async]") from exc
+                    import httpx
+
+                    from agentos.application.ports.event_indexer import (
+                        EventIndexerUnavailableError,
+                    )
+                    from agentos.application.usage_ledger import UoWFactory, UsageLedger
+                    from agentos.infrastructure.ai.factory import build_ai_adapter
                     from agentos.infrastructure.elasticsearch.event_indexer import (
                         ElasticsearchEventIndexer,
                     )
-                    from agentos.infrastructure.grpc.embedding_adapter import (
-                        AIPlatformEmbeddingAdapter,
-                    )
-                    from agentos.worker.runner import (
-                        _build_grpc_channel_manager,
-                        _resolve_platform_token,
-                    )
+                    from agentos.infrastructure.postgres.unit_of_work import PostgresUnitOfWork
 
-                    grpc_manager = _build_grpc_channel_manager(config)
-                    token = _resolve_platform_token(config)
-                    embedding = AIPlatformEmbeddingAdapter(
-                        channel_manager=grpc_manager,
-                        endpoint=config.ai_platform_grpc_endpoint,
-                        platform_token=token,
-                        model=config.embedding_model,
-                    )
+                    http_client = httpx.AsyncClient()
+                    ai_adapter = build_ai_adapter(config, http_client=http_client)
+                    embedding = ai_adapter.embedding
                     es_client = AsyncElasticsearch(
                         hosts=[config.es_url],
                         api_key=config.es_api_key or None,
@@ -185,12 +181,22 @@ async def _run(args: argparse.Namespace) -> int:
                         embedding_port=embedding,
                         index_name=config.es_write_index_name,
                         embedding_dims=config.embedding_dims,
+                        usage_recorder=UsageLedger(
+                            cast(UoWFactory, lambda: PostgresUnitOfWork(pool))
+                        ),
+                        embedding_model=config.embedding_model,
                     )
                     await indexer.ensure_index(
                         read_alias=config.es_index_name,
                         write_index=config.es_write_index_name,
                     )
-                    await indexer.validate_embedding_dimensions()
+                    try:
+                        await indexer.validate_embedding_dimensions()
+                    except EventIndexerUnavailableError as exc:
+                        LOGGER.warning(
+                            "Embedding 不可用，回填将使用 content-only 文档保留 BM25：%s",
+                            exc,
+                        )
                 await indexer.index_batch(events)
 
             total += len(events)
@@ -213,8 +219,8 @@ async def _run(args: argparse.Namespace) -> int:
     finally:
         if es_client is not None:
             await es_client.close()
-        if grpc_manager is not None:
-            await grpc_manager.shutdown()
+        if http_client is not None:
+            await http_client.aclose()
         await pool.close()
 
 

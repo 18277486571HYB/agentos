@@ -1,8 +1,8 @@
 """ElasticsearchContextRetriever: vector + BM25 hybrid search with RRF + reranking.
 
 Rules:
-- Query vector generated via EmbeddingPort; no direct SDK dependency.
-- Reranking via RerankerPort; degrades gracefully to RRF order on failure.
+- Query vector generated via EmbeddingPort when available; BM25-only fallback when unavailable.
+- Reranking via RerankerPort; degrades gracefully to RRF/BM25 order on failure.
 - Only retrieves events with sequence <= max_sequence (pre-compaction window).
 - Returns results sorted by sequence ascending for ContextEngine to splice in order.
 - max_sequence=0 returns empty list immediately without hitting ES.
@@ -16,8 +16,17 @@ from datetime import UTC, datetime
 from typing import Any
 
 from agentos.application.ports.context_retriever import ContextRetrieverError
-from agentos.application.ports.embedding import EmbeddingError, EmbeddingPort
-from agentos.application.ports.reranker import RerankerError, RerankerPort
+from agentos.application.ports.embedding import (
+    EmbeddingError,
+    EmbeddingPort,
+    UsageAwareEmbeddingPort,
+)
+from agentos.application.ports.reranker import (
+    RerankerError,
+    RerankerPort,
+    UsageAwareRerankerPort,
+)
+from agentos.application.ports.usage import UsageRecorder
 from agentos.domain.event import AgentEvent, EventType
 
 LOGGER = logging.getLogger(__name__)
@@ -60,10 +69,10 @@ class ElasticsearchContextRetriever:
     """Hybrid ES retriever: knn + BM25 + built-in RRF score fusion + rerank.
 
     Retrieval pipeline:
-    1. Embed query via EmbeddingPort.
-    2. Send a single ES query using the RRF retriever (knn branch + standard/BM25 branch).
+    1. Try to embed the query; use BM25-only when Embedding is unavailable.
+    2. Send an ES query using RRF (knn + standard/BM25) or standard/BM25 alone.
     3. Collect up to _RECALL_SIZE candidates with their content text.
-    4. Rerank via RerankerPort; degrade to RRF order on RerankerError.
+    4. Rerank via RerankerPort; degrade to ES order on RerankerError.
     5. Hydrate the top_k winners from PG to restore full payload.
     6. Return sorted by sequence ascending.
 
@@ -79,6 +88,9 @@ class ElasticsearchContextRetriever:
         pg_event_store: Any,
         index_name: str = _INDEX_NAME,
         recall_size: int = _RECALL_SIZE,
+        usage_recorder: UsageRecorder | None = None,
+        embedding_model: str | None = None,
+        reranker_model: str | None = None,
     ) -> None:
         self._es = es_client
         self._embedding = embedding_port
@@ -86,6 +98,9 @@ class ElasticsearchContextRetriever:
         self._pg_store = pg_event_store
         self._index = index_name
         self._recall_size = recall_size
+        self._usage_recorder = usage_recorder
+        self._embedding_model = embedding_model
+        self._reranker_model = reranker_model
 
     async def retrieve(
         self,
@@ -100,57 +115,87 @@ class ElasticsearchContextRetriever:
         if max_sequence <= 0:
             return []
 
-        # 1. Embed query
+        # 1. Build the best available retrieval query.  Embedding is optional:
+        #    BM25 still provides useful keyword retrieval when the provider is down.
+        query_vector: list[float] | None = None
         try:
-            query_vector = await self._embedding.embed(query)
+            if isinstance(self._embedding, UsageAwareEmbeddingPort):
+                query_vector, embedding_usage = await self._embedding.embed_with_usage(query)
+                await self._record_usage(
+                    embedding_usage,
+                    tenant_id=tenant_id,
+                    session_id=session_id,
+                    model_id=self._embedding_model,
+                    correlation_id=f"embedding:query:{session_id}:{max_sequence}",
+                )
+            else:
+                query_vector = await self._embedding.embed(query)
         except EmbeddingError as exc:
-            raise ContextRetrieverError(f"query embedding failed: {exc}") from exc
+            LOGGER.warning("Embedding unavailable, falling back to BM25-only retrieval: %s", exc)
 
-        # 2. ES hybrid query: knn + BM25 merged with RRF
         shared_filters = [
             {"term": {"session_id": str(session_id)}},
             {"term": {"tenant_id": tenant_id}},
             {"range": {"sequence": {"lte": max_sequence}}},
         ]
-        es_query = {
-            "retriever": {
-                "rrf": {
-                    "retrievers": [
-                        {
-                            "knn": {
-                                "field": "content_vector",
-                                "query_vector": query_vector,
-                                "num_candidates": self._recall_size,
-                                "filter": shared_filters,
-                            }
-                        },
-                        {
-                            "standard": {
-                                "query": {
-                                    "bool": {
-                                        "must": {"match": {"content": query}},
-                                        "filter": shared_filters,
-                                    }
-                                }
-                            }
-                        },
-                    ],
-                    "rank_window_size": self._recall_size,
+        standard_retriever = {
+            "standard": {
+                "query": {
+                    "bool": {
+                        "must": {"match": {"content": query}},
+                        "filter": shared_filters,
+                    }
                 }
-            },
-            "size": self._recall_size,
-            "_source": [
-                "event_id",
-                "session_id",
-                "tenant_id",
-                "sequence",
-                "event_type",
-                "step_index",
-                "correlation_id",
-                "occurred_at",
-                "content",
-            ],
+            }
         }
+        if query_vector is None:
+            es_query = {
+                "query": standard_retriever["standard"]["query"],
+                "size": self._recall_size,
+                "_source": [
+                    "event_id",
+                    "session_id",
+                    "tenant_id",
+                    "sequence",
+                    "event_type",
+                    "step_index",
+                    "correlation_id",
+                    "occurred_at",
+                    "content",
+                ],
+            }
+        else:
+            # 2. ES hybrid query: knn + BM25 merged with RRF
+            es_query = {
+                "retriever": {
+                    "rrf": {
+                        "retrievers": [
+                            {
+                                "knn": {
+                                    "field": "content_vector",
+                                    "query_vector": query_vector,
+                                    "num_candidates": self._recall_size,
+                                    "filter": shared_filters,
+                                }
+                            },
+                            standard_retriever,
+                        ],
+                        "rank_window_size": self._recall_size,
+                    }
+                },
+                "size": self._recall_size,
+                "_source": [
+                    "event_id",
+                    "session_id",
+                    "tenant_id",
+                    "sequence",
+                    "event_type",
+                    "step_index",
+                    "correlation_id",
+                    "occurred_at",
+                    "content",
+                ],
+            }
 
         try:
             resp = await self._es.search(index=self._index, body=es_query)
@@ -175,7 +220,19 @@ class ElasticsearchContextRetriever:
         # 4. Rerank; degrade gracefully to RRF order on failure
         candidate_texts = [text for _, text in candidates]
         try:
-            ranked = await self._reranker.rerank(query, candidate_texts, top_k=top_k)
+            if isinstance(self._reranker, UsageAwareRerankerPort):
+                ranked, rerank_usage = await self._reranker.rerank_with_usage(
+                    query, candidate_texts, top_k=top_k
+                )
+                await self._record_usage(
+                    rerank_usage,
+                    tenant_id=tenant_id,
+                    session_id=session_id,
+                    model_id=self._reranker_model,
+                    correlation_id=f"rerank:{session_id}:{max_sequence}",
+                )
+            else:
+                ranked = await self._reranker.rerank(query, candidate_texts, top_k=top_k)
             top_events = [candidates[r.index][0] for r in ranked]
         except RerankerError as exc:
             LOGGER.warning("reranker failed, falling back to RRF order: %s", exc)
@@ -191,6 +248,29 @@ class ElasticsearchContextRetriever:
         # 6. Sort by sequence so ContextEngine receives events in chronological order
         top_events.sort(key=lambda e: e.sequence or 0)
         return top_events
+
+    async def _record_usage(
+        self,
+        usage: object,
+        *,
+        tenant_id: str,
+        session_id: uuid.UUID,
+        model_id: str | None,
+        correlation_id: str,
+    ) -> None:
+        if usage is None or self._usage_recorder is None:
+            return
+        try:
+            await self._usage_recorder.record_metrics(
+                usage=usage,  # type: ignore[arg-type]
+                tenant_id=tenant_id,
+                agent_id="context-retriever",
+                session_id=session_id,
+                model_id=model_id,
+                correlation_id=correlation_id,
+            )
+        except Exception:
+            LOGGER.warning("上下文检索用量落账失败", exc_info=True)
 
     async def _hydrate_from_pg(
         self,

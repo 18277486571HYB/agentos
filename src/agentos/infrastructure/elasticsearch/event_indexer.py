@@ -2,7 +2,7 @@
 
 规则：
 - 只在 PG commit 之后被调用，允许与 PG 存在短暂不一致。
-- 生成 embedding 通过 EmbeddingPort 注入，不直接持有模型 SDK。
+- 生成 embedding 通过 EmbeddingPort 注入，不直接持有模型 SDK；Embedding 不可用时保留文本索引。
 - 只索引 INDEXABLE_EVENT_TYPES 中的事件类型，其余静默跳过。
 - event.sequence 必须已赋值（已由 EventStore 写入），否则拒绝索引。
 """
@@ -12,13 +12,19 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from agentos.application.ports.embedding import EmbeddingError, EmbeddingPort
+from agentos.application.ports.embedding import (
+    EmbeddingError,
+    EmbeddingPort,
+    UsageAwareEmbeddingPort,
+)
 from agentos.application.ports.event_indexer import (
     INDEXABLE_EVENT_TYPES,
     EventIndexerError,
     EventIndexerUnavailableError,
 )
+from agentos.application.ports.usage import UsageRecorder
 from agentos.domain.event import AgentEvent
+from agentos.domain.loop import UsageMetrics
 
 LOGGER = logging.getLogger(__name__)
 
@@ -54,9 +60,9 @@ def _event_role(event: AgentEvent) -> str:
     return "tool"
 
 
-def _build_doc(event: AgentEvent, vector: list[float]) -> dict[str, Any]:
-    """构造 ES 文档体。"""
-    return {
+def _build_doc(event: AgentEvent, vector: list[float] | None) -> dict[str, Any]:
+    """构造 ES 文档体；Embedding 不可用时保留文本字段供 BM25 检索。"""
+    document: dict[str, Any] = {
         "event_id": str(event.id),
         "session_id": str(event.session_id),
         "tenant_id": event.tenant_id,
@@ -68,9 +74,11 @@ def _build_doc(event: AgentEvent, vector: list[float]) -> dict[str, Any]:
         "occurred_at": event.occurred_at.isoformat(),
         # BM25 全文检索字段
         "content": _event_to_content(event),
-        # 向量检索字段
-        "content_vector": vector,
     }
+    if vector is not None:
+        # 向量检索字段；content-only 文档省略该字段即可使用 BM25。
+        document["content_vector"] = vector
+    return document
 
 
 def _mapping_dims(mapping_response: dict[str, Any], index_name: str) -> int | None:
@@ -89,7 +97,7 @@ def _mapping_dims(mapping_response: dict[str, Any], index_name: str) -> int | No
 
 
 class ElasticsearchEventIndexer:
-    """使用 elasticsearch-py 异步客户端将事件写入 ES 索引。
+    """使用 elasticsearch-py 异步客户端将事件文本和可用向量写入 ES。
 
     es_client 应为 elasticsearch.AsyncElasticsearch 实例，
     由 DI 容器在启动时注入，此类不负责连接管理。
@@ -101,11 +109,15 @@ class ElasticsearchEventIndexer:
         embedding_port: EmbeddingPort,
         index_name: str = _INDEX_NAME,
         embedding_dims: int | None = None,
+        usage_recorder: UsageRecorder | None = None,
+        embedding_model: str | None = None,
     ) -> None:
         self._es = es_client
         self._embedding = embedding_port
         self._index = index_name
         self._embedding_dims = embedding_dims
+        self._usage_recorder = usage_recorder
+        self._embedding_model = embedding_model
 
     async def ensure_index(
         self,
@@ -196,9 +208,7 @@ class ElasticsearchEventIndexer:
         try:
             vector = await self._embedding.embed(probe_text)
         except EmbeddingError as exc:
-            raise EventIndexerUnavailableError(
-                f"Embedding 维度探测依赖不可用：{exc}"
-            ) from exc
+            raise EventIndexerUnavailableError(f"Embedding 维度探测依赖不可用：{exc}") from exc
         if len(vector) != self._embedding_dims:
             raise EventIndexerError(
                 f"Embedding 实际维度不匹配：实际={len(vector)}，配置={self._embedding_dims}"
@@ -217,11 +227,28 @@ class ElasticsearchEventIndexer:
         if not content:
             return  # 内容为空，无需索引
 
+        vector: list[float] | None = None
         try:
-            vector = await self._embedding.embed(content)
+            if isinstance(self._embedding, UsageAwareEmbeddingPort):
+                vector, usage = await self._embedding.embed_with_usage(content)
+                await self._record_usage(
+                    usage,
+                    event=event,
+                    correlation_id=f"embedding:event:{event.id}",
+                )
+            else:
+                vector = await self._embedding.embed(content)
         except EmbeddingError as exc:
-            raise EventIndexerError(f"生成 embedding 失败：{exc}") from exc
-        if self._embedding_dims is not None and len(vector) != self._embedding_dims:
+            LOGGER.warning(
+                "事件 %s 的 Embedding 不可用，写入 content-only 文档以保留 BM25 检索：%s",
+                event.id,
+                exc,
+            )
+        if (
+            vector is not None
+            and self._embedding_dims is not None
+            and len(vector) != self._embedding_dims
+        ):
             raise EventIndexerError(
                 f"Embedding 维度不匹配：实际={len(vector)}，配置={self._embedding_dims}"
             )
@@ -255,14 +282,35 @@ class ElasticsearchEventIndexer:
             return
 
         contents = [_event_to_content(e) for e in indexable]
+        vectors: list[list[float] | None]
         try:
-            vectors = await self._embedding.embed_batch(contents)
+            if isinstance(self._embedding, UsageAwareEmbeddingPort):
+                embedded_vectors, usage = await self._embedding.embed_batch_with_usage(contents)
+                first = indexable[0]
+                await self._record_usage(
+                    usage,
+                    event=first,
+                    correlation_id=f"embedding:batch:{first.id}:{len(indexable)}",
+                    metadata={"event_count": len(indexable)},
+                )
+            else:
+                embedded_vectors = await self._embedding.embed_batch(contents)
+            vectors = list(embedded_vectors)
         except EmbeddingError as exc:
-            raise EventIndexerError(f"批量生成 embedding 失败：{exc}") from exc
+            LOGGER.warning(
+                "批量事件的 Embedding 不可用，写入 %d 条 content-only 文档以保留 BM25 检索：%s",
+                len(indexable),
+                exc,
+            )
+            vectors = [None] * len(indexable)
 
         operations: list[dict[str, Any]] = []
         for event, vector in zip(indexable, vectors, strict=True):
-            if self._embedding_dims is not None and len(vector) != self._embedding_dims:
+            if (
+                vector is not None
+                and self._embedding_dims is not None
+                and len(vector) != self._embedding_dims
+            ):
                 raise EventIndexerError(
                     f"Embedding 维度不匹配：实际={len(vector)}，配置={self._embedding_dims}"
                 )
@@ -278,3 +326,27 @@ class ElasticsearchEventIndexer:
         errors = [item for item in resp.get("items", []) if "error" in item.get("index", {})]
         if errors:
             raise EventIndexerError(f"ES bulk 部分失败，{len(errors)} 条记录写入错误")
+
+    async def _record_usage(
+        self,
+        usage: UsageMetrics | None,
+        *,
+        event: AgentEvent,
+        correlation_id: str,
+        metadata: dict[str, object] | None = None,
+    ) -> None:
+        if usage is None or self._usage_recorder is None:
+            return
+        try:
+            await self._usage_recorder.record_metrics(
+                usage=usage,
+                tenant_id=event.tenant_id,
+                agent_id="event-indexer",
+                session_id=event.session_id,
+                task_id=event.task_id,
+                model_id=self._embedding_model,
+                correlation_id=correlation_id,
+                metadata=metadata,
+            )
+        except Exception:
+            LOGGER.warning("事件索引 embedding 用量落账失败", exc_info=True)

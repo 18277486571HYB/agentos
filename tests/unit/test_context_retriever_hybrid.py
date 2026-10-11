@@ -5,6 +5,7 @@ from typing import Any
 
 import pytest
 
+from agentos.application.ports.embedding import EmbeddingError
 from agentos.application.ports.reranker import RankedCandidate
 from agentos.domain.event import AgentEvent, EventType
 from agentos.infrastructure.elasticsearch.context_retriever import ElasticsearchContextRetriever
@@ -28,6 +29,11 @@ class _Embedding:
     async def embed(self, text: str) -> list[float]:
         self.queries.append(text)
         return [0.1, 0.2]
+
+
+class _UnavailableEmbedding:
+    async def embed(self, text: str) -> list[float]:
+        raise EmbeddingError("embedding provider unavailable")
 
 
 class _Reranker:
@@ -125,7 +131,40 @@ async def test_retriever_filters_tenant_session_and_sequence_before_hydrating() 
 
 
 @pytest.mark.asyncio
-async def test_retriever_skips_external_dependencies_for_empty_sequence_window() -> None:
+async def test_retriever_falls_back_to_bm25_when_embedding_is_unavailable() -> None:
+    first = _event(1, "first keyword")
+    second = _event(2, "second keyword")
+    es = _EsClient([_hit(second, "second keyword"), _hit(first, "first keyword")])
+    pg = _PgStore([first, second])
+    retriever = ElasticsearchContextRetriever(
+        es_client=es,
+        embedding_port=_UnavailableEmbedding(),
+        reranker_port=_Reranker(),
+        pg_event_store=pg,
+    )
+
+    events = await retriever.retrieve(
+        query="keyword",
+        session_id=SESSION_ID,
+        tenant_id="tenant-a",
+        max_sequence=2,
+        top_k=2,
+    )
+
+    assert [event.sequence for event in events] == [1, 2]
+    assert es.search_body is not None
+    assert "retriever" not in es.search_body
+    assert es.search_body["query"] == {
+        "bool": {
+            "must": {"match": {"content": "keyword"}},
+            "filter": [
+                {"term": {"session_id": str(SESSION_ID)}},
+                {"term": {"tenant_id": "tenant-a"}},
+                {"range": {"sequence": {"lte": 2}}},
+            ],
+        }
+    }
+
     embedding = _Embedding()
     es = _EsClient([])
     pg = _PgStore([])
