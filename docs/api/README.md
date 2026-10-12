@@ -404,7 +404,27 @@ active → archived
 
 订阅 Session 的事件流。使用 `Last-Event-ID` 请求头断线重连，服务端补发丢失事件。
 
-**响应（200）**：`text/event-stream`，每条事件携带 `id`（sequence）和 `data`（JSON）。
+**响应（200）**：`text/event-stream`。
+
+- `event: agent_event` 是可重放的 EventStore 事实事件，携带 `id`（session sequence）和 `data`（JSON），可通过 `Last-Event-ID` 续传。
+- `event: delta` 是实时模型增量，不带 `id`，通过 Redis 尽力推送，不参与重放。其 `data` 结构为：
+
+```json
+{
+  "event": "delta",
+  "tenant_id": "tenant-1",
+  "session_id": "...",
+  "task_id": "...",
+  "run_id": "...",
+  "step_index": 0,
+  "stream_id": "...",
+  "delta_sequence": 3,
+  "kind": "reasoning",
+  "text": "..."
+}
+```
+
+`kind` 为 `reasoning` 或 `content`。`stream_start`、`stream_end` 和 `delta_reset` 也使用 `event: delta`，客户端应按 `data.event` 处理：流式失败收到 `delta_reset` 后清除当前未完成文本，最终完整回答仍以 `agent_event` 的 `model_response` 为准。Redis 不可用时，接口自动退化为 EventStore 轮询，任务和最终响应不受影响。
 
 ---
 

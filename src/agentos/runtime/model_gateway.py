@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from agentos.domain.errors import DeadlineExceededError, ExternalDependencyError
-from agentos.domain.loop import LoopConfig, ModelMessage, ModelResponse
+from agentos.domain.loop import DeltaCallback, LoopConfig, ModelMessage, ModelResponse
 
 LOGGER = logging.getLogger(__name__)
 
@@ -128,6 +128,7 @@ class ModelGateway:
         model_config: dict[str, Any],
         loop_config: LoopConfig,
         timeout_seconds: float = 120.0,
+        on_delta: DeltaCallback | None = None,
     ) -> ModelResponse:
         """聚合结构化流式响应，保留 assistant tool calls。"""
         method = getattr(self._adapter, "stream_complete_response", None)
@@ -140,10 +141,17 @@ class ModelGateway:
                 timeout_seconds=timeout_seconds,
             ):
                 content_parts.append(delta)
+                if on_delta is not None:
+                    await on_delta("content", delta)
             return ModelResponse(content="".join(content_parts))
         try:
             return await asyncio.wait_for(
-                method(messages=messages, tools=tools, model_config=model_config),
+                method(
+                    messages=messages,
+                    tools=tools,
+                    model_config=model_config,
+                    on_delta=on_delta,
+                ),
                 timeout=timeout_seconds,
             )
         except TimeoutError as exc:

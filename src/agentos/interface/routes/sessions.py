@@ -12,7 +12,8 @@ import asyncio
 import json
 import logging
 import uuid
-from typing import Annotated, AsyncIterator
+from collections.abc import AsyncIterator
+from typing import Annotated, Any, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -232,20 +233,34 @@ async def _event_stream(
     session_id: uuid.UUID,
     after_sequence: int | None,
     task_svc: object,
+    stream_subscriber: object | None,
 ) -> AsyncIterator[str]:
-    """生成 SSE 事件流。
-
-    从 EventStore 拉取历史事件补发丢失部分，然后以轮询方式推送增量事件。
-    SSE 连接不持有任何 Task 租约；慢客户端仅影响自己的补发进度，不阻塞 Worker。
-
-    轮询间隔 1 秒，步骤六 Worker 实现后可替换为订阅通知推送。
-    """
+    """Generate replayable EventStore frames and best-effort live delta frames."""
+    from agentos.application.ports.token_stream import TokenStreamSubscriber
     from agentos.application.task_service import TaskApplicationService
 
     svc: TaskApplicationService = task_svc  # type: ignore[assignment]
     current_seq = after_sequence
 
-    # 先补发历史事件
+    def event_frame(event: Any) -> str:
+        data = json.dumps(
+            {
+                "id": str(event.id),
+                "event_type": event.event_type,
+                "session_id": str(event.session_id),
+                "task_id": str(event.task_id) if event.task_id else None,
+                "sequence": event.sequence,
+                "step_index": event.step_index,
+                "payload": event.payload,
+                "occurred_at": event.occurred_at.isoformat(),
+            },
+            ensure_ascii=False,
+        )
+        return f"id: {event.sequence}\nevent: agent_event\ndata: {data}\n\n"
+
+    def delta_frame(frame: dict[str, Any]) -> str:
+        return f"event: delta\ndata: {json.dumps(frame, ensure_ascii=False)}\n\n"
+
     try:
         events = await svc.load_session_events(
             tenant_id=tenant_id,
@@ -256,58 +271,100 @@ async def _event_stream(
         yield "event: error\ndata: {\"code\": \"NOT_FOUND\", \"message\": \"Session 不存在\"}\n\n"
         return
 
-    for ev in events:
-        if ev.sequence is not None:
-            current_seq = ev.sequence
-        data = json.dumps(
-            {
-                "id": str(ev.id),
-                "event_type": ev.event_type,
-                "session_id": str(ev.session_id),
-                "task_id": str(ev.task_id) if ev.task_id else None,
-                "sequence": ev.sequence,
-                "step_index": ev.step_index,
-                "payload": ev.payload,
-                "occurred_at": ev.occurred_at.isoformat(),
-            },
-            ensure_ascii=False,
-        )
-        yield f"id: {ev.sequence}\nevent: agent_event\ndata: {data}\n\n"
+    for event in events:
+        if event.sequence is not None:
+            current_seq = event.sequence
+        yield event_frame(event)
 
-    # 轮询增量事件；客户端断开时 asyncio.CancelledError 自然终止循环
-    while True:
-        await asyncio.sleep(1)
+    subscriber = cast(TokenStreamSubscriber | None, stream_subscriber)
+    if subscriber is None:
+        while True:
+            await asyncio.sleep(1)
+            try:
+                new_events = await svc.load_session_events(
+                    tenant_id=tenant_id,
+                    session_id=session_id,
+                    after_sequence=current_seq,
+                )
+            except Exception:
+                LOGGER.warning(
+                    "SSE 轮询失败，跳过本轮",
+                    extra={"session_id": str(session_id), "tenant_id": tenant_id},
+                )
+                continue
+            for event in new_events:
+                if event.sequence is not None:
+                    current_seq = event.sequence
+                yield event_frame(event)
+        return
+
+    delta_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
+
+    async def forward_deltas() -> None:
         try:
-            new_events = await svc.load_session_events(
+            async for frame in subscriber.subscribe(
                 tenant_id=tenant_id,
                 session_id=session_id,
-                after_sequence=current_seq,
-            )
+            ):
+                try:
+                    delta_queue.put_nowait(dict(frame))
+                except asyncio.QueueFull:
+                    LOGGER.warning(
+                        "SSE delta 队列已满，丢弃瞬时流片段",
+                        extra={"session_id": str(session_id)},
+                    )
+        except asyncio.CancelledError:
+            raise
         except Exception:
-            # 查询失败时静默跳过本轮，不断开连接；下一轮继续尝试
             LOGGER.warning(
-                "SSE 轮询失败，跳过本轮",
-                extra={"session_id": str(session_id), "tenant_id": tenant_id},
+                "SSE Redis delta 订阅结束，继续使用 EventStore 轮询",
+                extra={"session_id": str(session_id)},
             )
-            continue
 
-        for ev in new_events:
-            if ev.sequence is not None:
-                current_seq = ev.sequence
-            data = json.dumps(
-                {
-                    "id": str(ev.id),
-                    "event_type": ev.event_type,
-                    "session_id": str(ev.session_id),
-                    "task_id": str(ev.task_id) if ev.task_id else None,
-                    "sequence": ev.sequence,
-                    "step_index": ev.step_index,
-                    "payload": ev.payload,
-                    "occurred_at": ev.occurred_at.isoformat(),
-                },
-                ensure_ascii=False,
+    async def poll_events() -> list[Any]:
+        return await svc.load_session_events(
+            tenant_id=tenant_id,
+            session_id=session_id,
+            after_sequence=current_seq,
+        )
+
+    subscriber_task = asyncio.create_task(forward_deltas(), name="sse-delta-subscriber")
+    poll_task = asyncio.create_task(poll_events(), name="sse-event-poll")
+    delta_task = asyncio.create_task(delta_queue.get(), name="sse-delta-read")
+    try:
+        while True:
+            done, _ = await asyncio.wait(
+                {poll_task, delta_task},
+                timeout=15.0,
+                return_when=asyncio.FIRST_COMPLETED,
             )
-            yield f"id: {ev.sequence}\nevent: agent_event\ndata: {data}\n\n"
+            if not done:
+                yield ": ping\n\n"
+                continue
+
+            if delta_task in done:
+                yield delta_frame(delta_task.result())
+                delta_task = asyncio.create_task(delta_queue.get(), name="sse-delta-read")
+
+            if poll_task in done:
+                try:
+                    new_events = poll_task.result()
+                except Exception:
+                    LOGGER.warning(
+                        "SSE 轮询失败，跳过本轮",
+                        extra={"session_id": str(session_id), "tenant_id": tenant_id},
+                    )
+                else:
+                    for event in new_events:
+                        if event.sequence is not None:
+                            current_seq = event.sequence
+                        yield event_frame(event)
+                poll_task = asyncio.create_task(poll_events(), name="sse-event-poll")
+    finally:
+        for task in (subscriber_task, poll_task, delta_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(subscriber_task, poll_task, delta_task, return_exceptions=True)
 
 
 @router.get(
@@ -342,6 +399,7 @@ async def stream_session_events(
             session_id=session_id,
             after_sequence=after_sequence,
             task_svc=task_svc,
+            stream_subscriber=request.app.state.container.token_stream_subscriber,
         ),
         media_type="text/event-stream",
         headers={

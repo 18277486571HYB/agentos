@@ -9,7 +9,14 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from agentos.domain.errors import ExternalDependencyError
-from agentos.domain.loop import ModelMessage, ModelResponse, ToolCall, UsageMetrics, UsageOperation
+from agentos.domain.loop import (
+    DeltaCallback,
+    ModelMessage,
+    ModelResponse,
+    ToolCall,
+    UsageMetrics,
+    UsageOperation,
+)
 from agentos.infrastructure.ai.adapter import AIUsageAdapter
 from agentos.infrastructure.http.new_api_client import NewApiClient, NewApiError
 from agentos.infrastructure.http.new_api_usage_adapter import NewApiUsageAdapter
@@ -103,6 +110,7 @@ class NewApiModelAdapter(ProviderAdapter):
         messages: list[ModelMessage],
         tools: list[Any],
         model_config: dict[str, Any],
+        on_delta: DeltaCallback | None = None,
     ) -> ModelResponse:
         """聚合流式文本和 tool-call delta，直到得到完整 ModelResponse。"""
         operation_id = str(uuid.uuid4())
@@ -137,9 +145,13 @@ class NewApiModelAdapter(ProviderAdapter):
                     text = delta.get("content")
                     if isinstance(text, str):
                         content_parts.append(text)
+                        if text and on_delta is not None:
+                            await on_delta("content", text)
                     reasoning = delta.get("reasoning_content")
                     if isinstance(reasoning, str):
                         reasoning_parts.append(reasoning)
+                        if reasoning and on_delta is not None:
+                            await on_delta("reasoning", reasoning)
                     raw_calls = delta.get("tool_calls")
                     if isinstance(raw_calls, list):
                         for raw_call in raw_calls:

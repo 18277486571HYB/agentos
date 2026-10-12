@@ -14,7 +14,7 @@ import asyncio
 import logging
 import uuid
 from collections.abc import Awaitable, Callable, Collection
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from agentos.application.ports.event_index_message import EventIndexMessage
 from agentos.application.ports.tool_executor import (
@@ -27,6 +27,7 @@ from agentos.application.usage_ledger import save_usage_metrics
 from agentos.domain.errors import DeadlineExceededError, ExternalDependencyError
 from agentos.domain.event import AgentEvent, EventType
 from agentos.domain.loop import (
+    DeltaKind,
     LoopConfig,
     ModelResponse,
     ToolCall,
@@ -39,10 +40,13 @@ from agentos.runtime.context import AgentContext
 
 if TYPE_CHECKING:
     from agentos.application.context_engine import ContextEngine as AppContextEngine
+    from agentos.application.ports.token_stream import StreamEvent, TokenStreamPublisher
     from agentos.domain.ports import EventStore, UnitOfWork
     from agentos.runtime.model_gateway import ModelGateway
 
 LOGGER = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 # 单步最大 token 预算（防止单步失控）
 _MAX_TOKENS_PER_STEP = 4096
@@ -107,6 +111,7 @@ class TaskLoopRunner:
         context_recent_turns: int = 10,
         context_retrieval_top_k: int = 10,
         context_max_tokens: int = 6000,
+        token_stream_publisher: TokenStreamPublisher | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._model_gateway = model_gateway
@@ -115,6 +120,7 @@ class TaskLoopRunner:
         self._context_recent_turns = context_recent_turns
         self._context_retrieval_top_k = context_retrieval_top_k
         self._context_max_tokens = context_max_tokens
+        self._token_stream_publisher = token_stream_publisher
         self._context_engine_factory: Callable[[EventStore], AppContextEngine] | None = None
 
     def set_context_engine_factory(
@@ -132,11 +138,94 @@ class TaskLoopRunner:
         """兼容旧装配入口，但索引已由 EventIndex Outbox 负责。"""
         self.set_context_engine_factory(context_engine_factory)
 
+    async def _stream_response(
+        self,
+        *,
+        tenant_id: str,
+        session_id: uuid.UUID,
+        task_id: uuid.UUID,
+        run_id: uuid.UUID,
+        step_index: int,
+        messages: list[Any],
+        tools: list[Any],
+        model_config: dict[str, Any],
+        loop_config: LoopConfig,
+        cancel_event: asyncio.Event,
+    ) -> ModelResponse:
+        """流式推理并把瞬时 delta 推送到 Redis；失败时发 delta_reset 帧。
+
+        返回值仍是完整 ModelResponse，由调用方经 `_persist_step` 写入
+        EventStore；delta 只是尽力而为的旁路，不落库、不可重放。
+        """
+        publisher = self._token_stream_publisher
+        if publisher is None:
+            return await self._await_with_cancel(
+                self._model_gateway.stream_complete_response(
+                    messages=messages,
+                    tools=tools,
+                    model_config=model_config,
+                    loop_config=loop_config,
+                    timeout_seconds=120.0,
+                ),
+                cancel_event,
+            )
+
+        stream_id = uuid.uuid4().hex
+        sequence = 0
+
+        async def publish_frame(
+            event: StreamEvent,
+            *,
+            kind: DeltaKind = "content",
+            text: str = "",
+            delta_sequence: int = 0,
+        ) -> None:
+            await publisher.publish(
+                {
+                    "event": event,
+                    "tenant_id": tenant_id,
+                    "session_id": str(session_id),
+                    "task_id": str(task_id),
+                    "run_id": str(run_id),
+                    "step_index": step_index,
+                    "stream_id": stream_id,
+                    "delta_sequence": delta_sequence,
+                    "kind": kind,
+                    "text": text,
+                }
+            )
+
+        async def on_delta(kind: DeltaKind, text: str) -> None:
+            nonlocal sequence
+            sequence += 1
+            await publish_frame("delta", kind=kind, text=text, delta_sequence=sequence)
+
+        await publish_frame("stream_start")
+        try:
+            response = await self._await_with_cancel(
+                self._model_gateway.stream_complete_response(
+                    messages=messages,
+                    tools=tools,
+                    model_config=model_config,
+                    loop_config=loop_config,
+                    timeout_seconds=120.0,
+                    on_delta=on_delta,
+                ),
+                cancel_event,
+            )
+        except (DeadlineExceededError, ExternalDependencyError):
+            # 让客户端丢弃半截缓冲；真正的最终答案仍由非流式回退经
+            # MODEL_RESPONSE 事件交付。
+            await publish_frame("delta_reset", delta_sequence=sequence)
+            raise
+        await publish_frame("stream_end", delta_sequence=sequence)
+        return response
+
     async def _await_with_cancel(
         self,
-        awaitable: Awaitable[Any],
+        awaitable: Awaitable[_T],
         cancel_event: asyncio.Event,
-    ) -> Any:
+    ) -> _T:
         """等待外部协程；取消信号到达时取消底层调用并停止 Loop。"""
         operation = asyncio.ensure_future(awaitable)
         cancellation = asyncio.create_task(cancel_event.wait())
@@ -263,29 +352,78 @@ class TaskLoopRunner:
                 # 推理
                 if lease_check is not None:
                     await lease_check()
-                try:
-                    response = await self._await_with_cancel(
-                        self._model_gateway.complete(
+                if self._token_stream_publisher is None:
+                    try:
+                        response = await self._await_with_cancel(
+                            self._model_gateway.complete(
+                                messages=ctx.message_list,
+                                tools=tools,
+                                model_config=dict(agent_config["model_config"]),
+                                loop_config=loop_config,
+                                timeout_seconds=120.0,
+                            ),
+                            cancel_event,
+                        )
+                    except _LoopCancelled:
+                        finish_reason = "cancelled"
+                        break
+                    except DeadlineExceededError:
+                        error_message = "模型推理超时"
+                        finish_reason = "error"
+                        LOGGER.warning("模型推理超时", extra={"task_id": str(task_id)})
+                        break
+                    except ExternalDependencyError:
+                        error_message = "模型服务不可用"
+                        finish_reason = "error"
+                        break
+                else:
+                    try:
+                        response = await self._stream_response(
+                            tenant_id=tenant_id,
+                            session_id=session_id,
+                            task_id=task_id,
+                            run_id=run.id,
+                            step_index=steps_executed,
                             messages=ctx.message_list,
                             tools=tools,
                             model_config=dict(agent_config["model_config"]),
                             loop_config=loop_config,
-                            timeout_seconds=120.0,
-                        ),
-                        cancel_event,
-                    )
-                except _LoopCancelled:
-                    finish_reason = "cancelled"
-                    break
-                except DeadlineExceededError:
-                    error_message = "模型推理超时"
-                    finish_reason = "error"
-                    LOGGER.warning("模型推理超时", extra={"task_id": str(task_id)})
-                    break
-                except ExternalDependencyError:
-                    error_message = "模型服务不可用"
-                    finish_reason = "error"
-                    break
+                            cancel_event=cancel_event,
+                        )
+                    except _LoopCancelled:
+                        finish_reason = "cancelled"
+                        break
+                    except (DeadlineExceededError, ExternalDependencyError) as stream_exc:
+                        LOGGER.warning(
+                            "流式模型调用失败，回退到非流式调用",
+                            extra={
+                                "task_id": str(task_id),
+                                "error_type": type(stream_exc).__name__,
+                            },
+                        )
+                        try:
+                            response = await self._await_with_cancel(
+                                self._model_gateway.complete(
+                                    messages=ctx.message_list,
+                                    tools=tools,
+                                    model_config=dict(agent_config["model_config"]),
+                                    loop_config=loop_config,
+                                    timeout_seconds=120.0,
+                                ),
+                                cancel_event,
+                            )
+                        except _LoopCancelled:
+                            finish_reason = "cancelled"
+                            break
+                        except DeadlineExceededError:
+                            error_message = "模型推理超时"
+                            finish_reason = "error"
+                            LOGGER.warning("模型推理超时", extra={"task_id": str(task_id)})
+                            break
+                        except ExternalDependencyError:
+                            error_message = "模型服务不可用"
+                            finish_reason = "error"
+                            break
 
                 steps_executed += 1
 

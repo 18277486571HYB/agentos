@@ -15,13 +15,14 @@ from agentos.bootstrap.config import AppConfig
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from agentos.application.context_engine import ContextEngine
+    from agentos.application.ports.context_compressor import ContextCompressorPort
+    from agentos.application.ports.context_retriever import ContextRetrieverPort
+    from agentos.application.ports.token_stream import TokenStreamSubscriber
     from agentos.application.run_repository import RunRepository
     from agentos.application.run_service import RunApplicationService
-    from agentos.application.context_engine import ContextEngine
-    from agentos.infrastructure.postgres.unit_of_work import PostgresUnitOfWork
-    from agentos.application.ports.context_retriever import ContextRetrieverPort
-    from agentos.application.ports.context_compressor import ContextCompressorPort
     from agentos.domain.ports import EventStore
+    from agentos.infrastructure.postgres.unit_of_work import PostgresUnitOfWork
     from agentos.security.ports import PermissionChecker, TokenVerifier
     from agentos.security.resource_authorization import ResourceAuthorizationService
 
@@ -53,6 +54,7 @@ class ApplicationContainer:
     # context_engine_factory(event_store) -> ContextEngine；由 AgentLoop/Worker 每次调用时传入
     # 当前 UoW 事务内的 EventStore，使 ContextEngine 与事务共享连接。
     context_engine_factory: Callable[[EventStore], ContextEngine] | None = None
+    token_stream_subscriber: TokenStreamSubscriber | None = None
 
 
 def build_container(config: AppConfig) -> ApplicationContainer:

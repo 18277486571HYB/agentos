@@ -7,9 +7,13 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
+
+DeltaKind = Literal["content", "reasoning"]
+DeltaCallback = Callable[[DeltaKind, str], Awaitable[None]]
 
 
 class MessageRole(StrEnum):

@@ -145,11 +145,22 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     pool: asyncpg.Pool | None = None
     _httpx_client = None
     _es_client = None
+    stream_bus = None
 
     LOGGER.info(
         "AgentOS 启动",
         extra={"environment": config.environment},
     )
+
+    if config.enable_token_streaming and config.redis_url:
+        from agentos.infrastructure.redis_stream_bus import RedisTokenStreamBus
+
+        stream_bus = RedisTokenStreamBus(config.redis_url)
+        app.state.container = replace(
+            app.state.container,
+            token_stream_subscriber=stream_bus,
+        )
+        LOGGER.info("Redis 实时流订阅器已就绪")
 
     if config.database_url:
         LOGGER.info("正在初始化数据库连接池", extra={"environment": config.environment})
@@ -210,6 +221,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        if stream_bus is not None:
+            await stream_bus.aclose()
         if pool is not None:
             LOGGER.info("正在关闭数据库连接池")
             await pool.close()

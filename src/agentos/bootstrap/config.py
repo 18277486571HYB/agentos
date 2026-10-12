@@ -23,6 +23,7 @@ _DEFAULT_CONTEXT_RECENT_TURNS = 10
 _DEFAULT_CONTEXT_MAX_TOKENS = 6000
 _DEFAULT_NEW_API_BASE_URL = "http://127.0.0.1:3000/v1"
 _DEFAULT_NEW_API_TIMEOUT_SECONDS = 120.0
+_DEFAULT_REDIS_URL = ""
 
 
 class ConfigurationError(ValueError):
@@ -38,6 +39,7 @@ class AppConfig:
     host: str = "127.0.0.1"
     api_port: int = 8080
     worker_poll_interval_seconds: float = 1.0
+    enable_token_streaming: bool = True
     log_level: str = "INFO"
     database_url: str = ""
     database_pool_min: int = _DEFAULT_DATABASE_POOL_MIN
@@ -57,6 +59,7 @@ class AppConfig:
     # RabbitMQ
     rabbitmq_url: str = ""
     rabbitmq_exchange: str = "agentos.tasks"
+    redis_url: str = _DEFAULT_REDIS_URL
     # Elasticsearch：读别名与版本化写索引分开配置
     es_url: str = ""
     es_api_key: str = ""
@@ -88,6 +91,9 @@ class AppConfig:
                 "AGENTOS_WORKER_POLL_INTERVAL_SECONDS",
                 _DEFAULT_WORKER_POLL_INTERVAL_SECONDS,
                 minimum=0.01,
+            ),
+            enable_token_streaming=_read_bool(
+                source, "AGENTOS_ENABLE_TOKEN_STREAMING", True
             ),
             log_level=source.get("AGENTOS_LOG_LEVEL", _DEFAULT_LOG_LEVEL).upper(),
             database_url=source.get("AGENTOS_DATABASE_URL", ""),
@@ -126,6 +132,7 @@ class AppConfig:
             ),
             rabbitmq_url=source.get("AGENTOS_RABBITMQ_URL", ""),
             rabbitmq_exchange=source.get("AGENTOS_RABBITMQ_EXCHANGE", "agentos.tasks"),
+            redis_url=source.get("AGENTOS_REDIS_URL", _DEFAULT_REDIS_URL),
             es_url=source.get("AGENTOS_ES_URL", ""),
             es_api_key=source.get("AGENTOS_ES_API_KEY", ""),
             es_index_name=source.get("AGENTOS_ES_INDEX_NAME", _DEFAULT_ES_INDEX_NAME),
@@ -213,6 +220,18 @@ class AppConfig:
         if self.chat_auth_url:
             return self.chat_auth_url.rstrip("/") + "/.well-known/jwks.json"
         return ""
+
+
+def _read_bool(source: Mapping[str, str], name: str, default: bool) -> bool:
+    value = source.get(name)
+    if value is None:
+        return default
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise ConfigurationError(f"{name} must be a boolean")
 
 
 def _read_int(

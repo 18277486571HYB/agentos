@@ -16,7 +16,7 @@ from typing import Protocol, runtime_checkable
 from agentos.domain.approval import Approval
 from agentos.domain.artifact import Artifact
 from agentos.domain.event import AgentEvent
-from agentos.domain.loop import LoopConfig, ModelResponse, ToolCall, ToolResult
+from agentos.domain.loop import DeltaCallback, LoopConfig, ModelResponse, ToolCall, ToolResult
 from agentos.domain.operation import Operation
 from agentos.domain.plugin import Plugin, PluginStatus
 from agentos.domain.run import AgentRun, AgentStep
@@ -423,6 +423,18 @@ class ModelGateway(Protocol):
         loop_config: LoopConfig,
     ) -> AsyncIterator[str]:
         """流式推理，返回 AsyncIterator[str]（token 级 delta）。"""
+        ...
+    async def stream_complete_response(
+        self,
+        *,
+        messages: list[dict[str, object]],
+        tools: list[object],
+        model_config: dict[str, object],
+        loop_config: LoopConfig,
+        timeout_seconds: float = 120.0,
+        on_delta: DeltaCallback | None = None,
+    ) -> ModelResponse:
+        """结构化流式推理；返回完整响应并可发出增量 delta。"""
         ...
 
 

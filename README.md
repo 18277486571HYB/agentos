@@ -75,9 +75,12 @@ uv run mypy src
 | RabbitMQ | `127.0.0.1:5672` | 用户 `guest`，密码 `guest`，vhost `/` | Task 和事件索引消息 |
 | Elasticsearch | `http://127.0.0.1:9200` | 本地无认证 | 事件向量/检索派生索引 |
 | chat-auth | `http://127.0.0.1:9100` | 由认证中心提供 | JWKS 和平台权限 |
+| Redis | `redis://127.0.0.1:56379/0` | 本地无认证 | 模型 token 实时增量中继（可选，见下） |
 | New API | `http://127.0.0.1:3000/v1` | 本地可写入 `.env`；同名进程环境变量或 Secret 优先 | Chat Completions、Embedding、可选 Rerank 与上下文压缩 |
 
 AgentOS 不负责启动 PostgreSQL、RabbitMQ、Elasticsearch、chat-auth 或 New API；这些是外部服务。只启动 AgentOS API/Worker，不启动 chat-console；New API 按其自身项目的启动方式运行。
+
+Redis 只承载 SSE 的 `event: delta` 瞬时增量（reasoning / content token），**不是事实源**：最终回答始终以 PostgreSQL EventStore 的 `model_response` 为准。未配置 `AGENTOS_REDIS_URL` 或 `AGENTOS_ENABLE_TOKEN_STREAMING=false` 时，SSE 自动退化为 EventStore 轮询，任务执行与最终结果不受影响。
 
 ### 启动 AgentOS
 

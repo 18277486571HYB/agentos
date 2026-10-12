@@ -16,6 +16,7 @@ from agentos.application.context_engine import ContextEngine
 from agentos.application.ports.context_retriever import ContextRetrieverPort
 from agentos.application.ports.event_indexer import EventIndexerUnavailableError
 from agentos.application.ports.reranker import RerankerPort
+from agentos.application.ports.token_stream import TokenStreamPublisher
 from agentos.bootstrap.config import AppConfig
 from agentos.domain.event import AgentEvent
 from agentos.domain.ports import UnitOfWork
@@ -80,6 +81,7 @@ async def run_worker(config: AppConfig) -> None:
 
     pool: asyncpg.Pool | None = None
     queue_producer: QueueProducer | None = None
+    stream_bus: Any = None
     http_client: Any = None
     es_client: Any = None
     task_consumer: Any = None
@@ -115,6 +117,11 @@ async def run_worker(config: AppConfig) -> None:
 
         ai_adapter = build_ai_adapter(config, http_client=http_client)
         model_gateway = _build_model_gateway(ai_adapter)
+        if config.enable_token_streaming and config.redis_url:
+            from agentos.infrastructure.redis_stream_bus import RedisTokenStreamBus
+
+            stream_bus = RedisTokenStreamBus(config.redis_url)
+            LOGGER.info("Redis 实时流发布器已就绪")
         context_engine_factory, event_indexer, es_client = _build_context_adapters(
             config,
             pool=pool,
@@ -139,6 +146,7 @@ async def run_worker(config: AppConfig) -> None:
             context_recent_turns=config.context_recent_turns,
             context_retrieval_top_k=config.context_retrieval_top_k,
             context_max_tokens=config.context_max_tokens,
+            token_stream_publisher=stream_bus,
         )
 
         lease_repo = LeaseRepository(pool)
@@ -249,6 +257,8 @@ async def run_worker(config: AppConfig) -> None:
                 await queue_producer.shutdown()
             except Exception:
                 LOGGER.exception("关闭 RabbitMQ 发布器失败")
+        if stream_bus is not None:
+            await stream_bus.aclose()
         if pool is not None:
             await pool.close()
         LOGGER.info("Worker 进程已停止")
@@ -276,7 +286,9 @@ def _build_task_loop_runner(
     context_recent_turns: int,
     context_retrieval_top_k: int,
     context_max_tokens: int,
+    token_stream_publisher: TokenStreamPublisher | None = None,
 ) -> Any:
+    """组装 TaskLoopRunner；publisher 为 None 时走非流式路径。"""
     from agentos.runtime.task_loop_runner import TaskLoopRunner
 
     runner = TaskLoopRunner(
@@ -287,6 +299,7 @@ def _build_task_loop_runner(
         context_recent_turns=context_recent_turns,
         context_retrieval_top_k=context_retrieval_top_k,
         context_max_tokens=context_max_tokens,
+        token_stream_publisher=token_stream_publisher,
     )
     runner.set_context_engine_factory(context_engine_factory)
     return runner
