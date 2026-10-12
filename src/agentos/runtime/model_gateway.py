@@ -11,11 +11,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator
+from typing import Any
 
 from agentos.domain.errors import DeadlineExceededError, ExternalDependencyError
-from agentos.domain.loop import LoopConfig, ModelMessage, ModelResponse, ToolCall
+from agentos.domain.loop import LoopConfig, ModelMessage, ModelResponse
 
 LOGGER = logging.getLogger(__name__)
 
@@ -43,7 +44,7 @@ class ModelGateway:
     _MAX_RETRIES = 3
     _BASE_DELAY_SECONDS = 1.0
 
-    def __init__(self, adapter: "ProviderAdapter") -> None:
+    def __init__(self, adapter: ProviderAdapter) -> None:
         self._adapter = adapter
 
     async def complete(
@@ -69,7 +70,7 @@ class ModelGateway:
                     timeout=timeout_seconds,
                 )
                 return response
-            except asyncio.TimeoutError as exc:
+            except TimeoutError as exc:
                 raise DeadlineExceededError(
                     "model_complete", timeout_seconds=timeout_seconds
                 ) from exc
@@ -104,11 +105,12 @@ class ModelGateway:
     ) -> AsyncIterator[str]:
         """流式推理，逐 token 返回 delta 字符串。"""
         try:
-            async for delta in self._adapter.stream_complete(
-                messages=messages, model_config=model_config
-            ):
-                yield delta
-        except asyncio.TimeoutError as exc:
+            async with asyncio.timeout(timeout_seconds):
+                async for delta in self._adapter.stream_complete(
+                    messages=messages, model_config=model_config
+                ):
+                    yield delta
+        except TimeoutError as exc:
             raise DeadlineExceededError(
                 "model_stream_complete", timeout_seconds=timeout_seconds
             ) from exc
@@ -116,6 +118,43 @@ class ModelGateway:
             raise ExternalDependencyError(
                 service_name="model_provider_stream",
                 retryable=False,
+            ) from exc
+
+    async def stream_complete_response(
+        self,
+        *,
+        messages: list[ModelMessage],
+        tools: list[Any],
+        model_config: dict[str, Any],
+        loop_config: LoopConfig,
+        timeout_seconds: float = 120.0,
+    ) -> ModelResponse:
+        """聚合结构化流式响应，保留 assistant tool calls。"""
+        method = getattr(self._adapter, "stream_complete_response", None)
+        if method is None:
+            content_parts: list[str] = []
+            async for delta in self.stream_complete(
+                messages=messages,
+                model_config=model_config,
+                loop_config=loop_config,
+                timeout_seconds=timeout_seconds,
+            ):
+                content_parts.append(delta)
+            return ModelResponse(content="".join(content_parts))
+        try:
+            return await asyncio.wait_for(
+                method(messages=messages, tools=tools, model_config=model_config),
+                timeout=timeout_seconds,
+            )
+        except TimeoutError as exc:
+            raise DeadlineExceededError(
+                "model_stream_complete", timeout_seconds=timeout_seconds
+            ) from exc
+        except ExternalDependencyError:
+            raise
+        except Exception as exc:
+            raise ExternalDependencyError(
+                service_name="model_provider_stream", retryable=False
             ) from exc
 
 
@@ -137,7 +176,7 @@ class ProviderAdapter:
         *,
         messages: list[ModelMessage],
         model_config: dict[str, Any],
-    ) -> AsyncIterator[str]:  # type: ignore[return]
+    ) -> AsyncIterator[str]:
         """流式推理接口，逐 token yield delta。"""
         raise NotImplementedError("ProviderAdapter.stream_complete 未实现")
         yield  # 使方法成为 AsyncGenerator（类型检查用）

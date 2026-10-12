@@ -15,6 +15,7 @@ def _event(
     *,
     payload: dict[str, object],
     task_id: uuid.UUID | None = None,
+    correlation_id: str | None = None,
 ) -> AgentEvent:
     return AgentEvent.create(
         tenant_id="tenant-a",
@@ -22,6 +23,7 @@ def _event(
         task_id=task_id,
         event_type=event_type,
         payload=payload,
+        correlation_id=correlation_id,
     ).with_sequence(sequence)
 
 
@@ -107,7 +109,74 @@ async def test_build_context_merges_retrieval_and_recent_events_by_sequence() ->
 
 
 @pytest.mark.asyncio
-async def test_old_task_created_is_one_compatible_user_message() -> None:
+async def test_build_context_replays_assistant_tool_calls_before_results() -> None:
+    task_id = uuid.uuid4()
+    events = [
+        _event(
+            1,
+            EventType.USER_MESSAGE,
+            task_id=task_id,
+            payload={"content": "find the city"},
+        ),
+        _event(
+            2,
+            EventType.MODEL_RESPONSE,
+            task_id=task_id,
+            payload={
+                "content": "",
+                "finish_reason": "tool_calls",
+                "tool_calls": [
+                    {
+                        "id": "call-b",
+                        "type": "function",
+                        "name": "time",
+                        "arguments": {},
+                    },
+                    {
+                        "id": "call-a",
+                        "type": "function",
+                        "name": "lookup",
+                        "arguments": {"city": "Shanghai"},
+                    },
+                ],
+                "reasoning_content": "planning",
+            },
+        ),
+        _event(
+            3,
+            EventType.TOOL_RESULT,
+            task_id=task_id,
+            correlation_id="call-a",
+            payload={"tool_call_id": "call-a", "tool_name": "lookup", "output": "result-a"},
+        ),
+        _event(
+            4,
+            EventType.TOOL_RESULT,
+            task_id=task_id,
+            correlation_id="call-b",
+            payload={"tool_call_id": "call-b", "tool_name": "time", "output": "result-b"},
+        ),
+    ]
+    engine = ContextEngine(_Store(events), _Retriever())
+
+    messages = await engine.build_context(
+        session_id=SESSION_ID,
+        tenant_id="tenant-a",
+        query="find the city",
+        loop_config=LoopConfig(context_recent_window=4),
+    )
+
+    assert [message.role for message in messages] == [
+        MessageRole.USER,
+        MessageRole.ASSISTANT,
+        MessageRole.TOOL,
+        MessageRole.TOOL,
+    ]
+    assistant = messages[1]
+    assert [call.id for call in assistant.tool_calls] == ["call-b", "call-a"]
+    assert assistant.reasoning_content == "planning"
+    assert [message.tool_call_id for message in messages[2:]] == ["call-b", "call-a"]
+    assert [message.content for message in messages[2:]] == ["result-b", "result-a"]
     task_id = uuid.uuid4()
     events = [
         _event(

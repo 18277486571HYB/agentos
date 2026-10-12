@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from typing import TYPE_CHECKING, Any
 
 from agentos.application.ports.event_index_message import EventIndexMessage
@@ -32,6 +32,7 @@ from agentos.domain.loop import (
     ToolCall,
     ToolResult,
 )
+from agentos.domain.model_history import ToolLoopDiagnostics
 from agentos.domain.operation import Operation
 from agentos.domain.run import AgentRun, AgentStep, RunStatus
 from agentos.runtime.context import AgentContext
@@ -206,6 +207,8 @@ class TaskLoopRunner:
         finish_reason = "stop"
         error_message: str | None = None
         execution_error: BaseException | None = None
+        tool_diagnostics = ToolLoopDiagnostics()
+        repeat_detected = False
 
         try:
             # 3. 主循环：重建 Context → 推理 → 工具调用 → 持久化
@@ -224,6 +227,7 @@ class TaskLoopRunner:
                     instructions=str(agent_config.get("instructions", "")),
                     loop_config=loop_config,
                     input_message=input_message,
+                    task_id=task_id,
                 )
 
                 # 加载本次通用 Agent 配置允许的工具 schema，注入给模型
@@ -231,6 +235,30 @@ class TaskLoopRunner:
                     tenant_id=tenant_id,
                     tool_names=list(agent_config.get("tool_names", [])),
                 )
+
+                # 首轮或 Recovery：上一轮 assistant 已声明但未落账的工具先恢复执行，
+                # 避免向模型发送缺少 tool 结果的 assistant 消息。
+                if ctx.pending_tool_calls:
+                    await self._execute_tools(
+                        run_id=run.id,
+                        session_id=session_id,
+                        tenant_id=tenant_id,
+                        task_id=task_id,
+                        step_index=steps_executed,
+                        tool_calls=list(ctx.pending_tool_calls),
+                        loop_config=loop_config,
+                        cancel_event=cancel_event,
+                        # pending_tool_calls 已由 ContextEngine 按最后一条
+                        # MODEL_RESPONSE 过滤为未落账调用；这里不能再拿全局
+                        # 历史 call ID 过滤，否则重复 ID 会让恢复分支无进展。
+                        completed_tool_call_ids=None,
+                        lease_check=lease_check,
+                        lease_worker_id=lease_worker_id,
+                        fencing_token=fencing_token,
+                    )
+                    # 工具恢复不是一次新的模型推理，不消耗 max_steps。
+                    # 下一轮必须重新构建上下文，确认 assistant/tool 配对已完整。
+                    continue
 
                 # 推理
                 if lease_check is not None:
@@ -285,6 +313,26 @@ class TaskLoopRunner:
                 if response.content:
                     final_output = response.content
 
+                if response.has_tool_calls:
+                    repeat_count = tool_diagnostics.observe(response)
+                    if repeat_count >= loop_config.repeat_tool_call_threshold:
+                        repeat_detected = True
+                        LOGGER.warning(
+                            "检测到重复工具调用，继续执行但记录非收敛诊断",
+                            extra={
+                                "task_id": str(task_id),
+                                "repeat_count": repeat_count,
+                                "tool_calls": [
+                                    {
+                                        "id": call.id,
+                                        "tool_name": call.tool_name,
+                                        "arguments": call.args,
+                                    }
+                                    for call in response.tool_calls
+                                ],
+                            },
+                        )
+
                 # 判断是否终止
                 if not response.has_tool_calls:
                     finish_reason = "stop"
@@ -302,6 +350,9 @@ class TaskLoopRunner:
                     task_id=task_id,
                     step_index=steps_executed - 1,
                     tool_calls=list(response.tool_calls),
+                    # 新响应的 call 不应被更早轮次的同名 ID 抑制；
+                    # 历史结果只用于 Recovery 的 pending_tool_calls 过滤。
+                    completed_tool_call_ids=None,
                     loop_config=loop_config,
                     cancel_event=cancel_event,
                     lease_check=lease_check,
@@ -311,7 +362,11 @@ class TaskLoopRunner:
 
             else:
                 finish_reason = "max_steps"
-                error_message = f"已达到最大步骤数 {loop_config.max_steps}"
+                error_message = (
+                    f"已达到最大步骤数 {loop_config.max_steps}；检测到重复工具调用，模型未收敛"
+                    if repeat_detected
+                    else f"已达到最大步骤数 {loop_config.max_steps}"
+                )
                 LOGGER.warning(
                     "AgentLoop 达到最大步骤数限制",
                     extra={"task_id": str(task_id), "max_steps": loop_config.max_steps},
@@ -407,6 +462,7 @@ class TaskLoopRunner:
             context_recent_window=int(
                 runtime.get("context_recent_turns", self._context_recent_turns)
             ),
+            repeat_tool_call_threshold=int(runtime.get("repeat_tool_call_threshold", 3)),
         )
         return config, loop_config
 
@@ -492,6 +548,7 @@ class TaskLoopRunner:
         tenant_id: str,
         instructions: str,
         loop_config: LoopConfig,
+        task_id: uuid.UUID,
         input_message: str | None,
     ) -> AgentContext:
         """在有效 UoW 内使用正式 Application ContextEngine 重建上下文。
@@ -520,6 +577,7 @@ class TaskLoopRunner:
                     session_id=session_id,
                     query=input_message or "",
                     current_input=input_message,
+                    task_id=task_id,
                 )
 
         # 没有正式适配器时，仍使用 Application ContextEngine 从 PostgreSQL
@@ -538,6 +596,7 @@ class TaskLoopRunner:
                 session_id=session_id,
                 query=input_message or "",
                 current_input=input_message,
+                task_id=task_id,
             )
 
     async def _persist_step(
@@ -589,7 +648,11 @@ class TaskLoopRunner:
                 payload={
                     "content": response.content,
                     "finish_reason": response.finish_reason,
+                    "native_finish_reason": response.native_finish_reason,
                     "has_tool_calls": response.has_tool_calls,
+                    "tool_calls": [call.to_payload() for call in response.tool_calls],
+                    "reasoning_content": response.reasoning_content,
+                    "metadata": response.metadata,
                 },
             )
             persisted_model_event = await u.events.append(model_event)
@@ -644,11 +707,19 @@ class TaskLoopRunner:
         tool_calls: list[ToolCall],
         loop_config: LoopConfig,
         cancel_event: asyncio.Event,
+        completed_tool_call_ids: Collection[str] | None = None,
         lease_check: Callable[[], Awaitable[None]] | None = None,
         lease_worker_id: str | None = None,
         fencing_token: int | None = None,
     ) -> None:
         """并发执行所有工具调用，每次调用前写 Operation PENDING，完成后更新终态。"""
+        completed_ids = completed_tool_call_ids or set()
+        skipped_ids = {call.id for call in tool_calls if call.id in completed_ids}
+        if skipped_ids:
+            LOGGER.warning(
+                "恢复时跳过已有工具结果，避免重复副作用",
+                extra={"task_id": str(task_id), "tool_call_ids": sorted(skipped_ids)},
+            )
         tasks = [
             self._execute_one_tool(
                 run_id=run_id,
@@ -656,6 +727,7 @@ class TaskLoopRunner:
                 tenant_id=tenant_id,
                 task_id=task_id,
                 step_index=step_index,
+                tool_call_index=index,
                 tool_call=tc,
                 timeout_seconds=loop_config.tool_timeout_seconds,
                 cancel_event=cancel_event,
@@ -663,8 +735,11 @@ class TaskLoopRunner:
                 lease_worker_id=lease_worker_id,
                 fencing_token=fencing_token,
             )
-            for tc in tool_calls
+            for index, tc in enumerate(tool_calls)
+            if tc.id not in completed_ids
         ]
+        if not tasks:
+            return
         await asyncio.gather(*tasks)
 
     async def _execute_one_tool(
@@ -675,6 +750,7 @@ class TaskLoopRunner:
         tenant_id: str,
         task_id: uuid.UUID,
         step_index: int,
+        tool_call_index: int = 0,
         tool_call: ToolCall,
         timeout_seconds: float,
         cancel_event: asyncio.Event,
@@ -735,6 +811,7 @@ class TaskLoopRunner:
                 event_type = EventType.TOOL_ERROR
                 event_payload = {
                     "tool_call_id": tool_call.id,
+                    "tool_call_index": tool_call_index,
                     "tool_name": tool_call.tool_name,
                     "error": "tool_result_error",
                     "operation_id": operation_id,
@@ -744,6 +821,7 @@ class TaskLoopRunner:
                 event_type = EventType.TOOL_RESULT
                 event_payload = {
                     "tool_call_id": tool_call.id,
+                    "tool_call_index": tool_call_index,
                     "tool_name": tool_call.tool_name,
                     "output": result.output,
                     "operation_id": operation_id,
@@ -755,6 +833,7 @@ class TaskLoopRunner:
             event_type = EventType.TOOL_ERROR
             event_payload = {
                 "tool_call_id": tool_call.id,
+                "tool_call_index": tool_call_index,
                 "tool_name": tool_call.tool_name,
                 "error": "tool_cancelled",
                 "operation_id": operation_id,
@@ -765,6 +844,7 @@ class TaskLoopRunner:
             event_type = EventType.TOOL_ERROR
             event_payload = {
                 "tool_call_id": tool_call.id,
+                "tool_call_index": tool_call_index,
                 "tool_name": tool_call.tool_name,
                 "error": type(exc).__name__,
                 "operation_id": operation_id,
@@ -775,6 +855,7 @@ class TaskLoopRunner:
             event_type = EventType.TOOL_ERROR
             event_payload = {
                 "tool_call_id": tool_call.id,
+                "tool_call_index": tool_call_index,
                 "tool_name": tool_call.tool_name,
                 "error": type(exc).__name__,
                 "operation_id": operation_id,
@@ -793,6 +874,7 @@ class TaskLoopRunner:
             event_type = EventType.TOOL_ERROR
             event_payload = {
                 "tool_call_id": tool_call.id,
+                "tool_call_index": tool_call_index,
                 "tool_name": tool_call.tool_name,
                 "error": type(exc).__name__,
                 "operation_id": operation_id,

@@ -11,7 +11,7 @@ from agentos.application.ports.embedding import EmbeddingError
 from agentos.application.ports.reranker import RerankerError
 from agentos.bootstrap.config import AppConfig
 from agentos.domain.errors import ExternalDependencyError
-from agentos.domain.loop import MessageRole, ModelMessage, UsageOperation
+from agentos.domain.loop import MessageRole, ModelMessage, ToolCall, UsageOperation
 from agentos.infrastructure.ai.factory import (
     AIAdapterFactory,
     DefaultReranker,
@@ -120,7 +120,169 @@ async def test_new_api_model_adapter_translates_chat_and_tool_calls() -> None:
     assert response.usage.total_tokens == 9
 
 
-def test_new_api_usage_adapter_does_not_invent_split_tokens() -> None:
+@pytest.mark.asyncio
+async def test_new_api_model_adapter_replays_assistant_tool_calls_losslessly() -> None:
+    captured: dict[str, Any] = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        captured.update(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "id": "resp-1",
+                "model": "deepseek-flash",
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "reasoning_content": "selecting lookup",
+                            "tool_calls": [
+                                {
+                                    "id": "call-1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "lookup",
+                                        "arguments": '{"city":"Shanghai"}',
+                                    },
+                                }
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                        "native_finish_reason": "tool_calls",
+                    }
+                ],
+            },
+            request=request,
+        )
+
+    http_client, client = _client(httpx.MockTransport(handler))
+    try:
+        response = await NewApiModelAdapter(client).complete(
+            messages=[
+                ModelMessage(
+                    role=MessageRole.ASSISTANT,
+                    content="",
+                    tool_calls=(
+                        ToolCall(
+                            id="call-0",
+                            tool_name="lookup",
+                            args={"city": "Beijing"},
+                        ),
+                    ),
+                ),
+                ModelMessage(
+                    role=MessageRole.TOOL,
+                    content="Beijing result",
+                    tool_call_id="call-0",
+                ),
+            ],
+            tools=[],
+            model_config={"model": "codex/deepseek-flash"},
+        )
+    finally:
+        await http_client.aclose()
+
+    assert captured["messages"][0]["tool_calls"][0] == {
+        "id": "call-0",
+        "type": "function",
+        "function": {"name": "lookup", "arguments": '{"city":"Beijing"}'},
+    }
+    assert captured["messages"][1] == {
+        "role": "tool",
+        "content": "Beijing result",
+        "tool_call_id": "call-0",
+    }
+    assert response.tool_calls[0].arguments_json == '{"city":"Shanghai"}'
+    assert response.reasoning_content == "selecting lookup"
+    assert response.native_finish_reason == "tool_calls"
+    assert response.metadata == {"id": "resp-1", "model": "deepseek-flash"}
+
+
+@pytest.mark.asyncio
+async def test_new_api_model_adapter_aggregates_streamed_parallel_tool_calls() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        chunks = (
+            b"".join(
+                b"data: " + json.dumps(chunk).encode() + b"\n\n"
+                for chunk in [
+                    {
+                        "choices": [
+                            {
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "call-a",
+                                            "function": {
+                                                "name": "lookup",
+                                                "arguments": '{"city":',
+                                            },
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    },
+                    {
+                        "choices": [
+                            {
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 1,
+                                            "id": "call-b",
+                                            "function": {
+                                                "name": "time",
+                                                "arguments": "{}",
+                                            },
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    },
+                    {
+                        "choices": [
+                            {
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "function": {"arguments": '"Shanghai"}'},
+                                        }
+                                    ]
+                                },
+                                "finish_reason": "tool_calls",
+                            }
+                        ]
+                    },
+                ]
+            )
+            + b"data: [DONE]\n\n"
+        )
+        return httpx.Response(
+            200,
+            content=chunks,
+            headers={"content-type": "text/event-stream"},
+        )
+
+    http_client, client = _client(httpx.MockTransport(handler))
+    try:
+        response = await NewApiModelAdapter(client).stream_complete_response(
+            messages=[ModelMessage(role=MessageRole.USER, content="lookup")],
+            tools=[{"name": "lookup"}, {"name": "time"}],
+            model_config={"model": "codex/deepseek-flash"},
+        )
+    finally:
+        await http_client.aclose()
+
+    assert [call.id for call in response.tool_calls] == ["call-a", "call-b"]
+    assert response.tool_calls[0].tool_name == "lookup"
+    assert response.tool_calls[0].args == {"city": "Shanghai"}
+    assert response.tool_calls[1].tool_name == "time"
+    assert response.tool_calls[1].args == {}
+    assert response.finish_reason == "tool_calls"
     usage = NewApiUsageAdapter().extract_usage(
         {"usage": {"total_tokens": 9}},
         operation=UsageOperation.CHAT,

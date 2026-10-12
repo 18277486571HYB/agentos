@@ -12,7 +12,8 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from agentos.domain.event import AgentEvent, EventType
-from agentos.domain.loop import LoopConfig, MessageRole, ModelMessage, UsageMetrics
+from agentos.domain.loop import LoopConfig, MessageRole, ModelMessage, ToolCall, UsageMetrics
+from agentos.domain.model_history import message_groups, message_size
 from agentos.runtime.context import AgentContext
 
 if TYPE_CHECKING:
@@ -67,7 +68,29 @@ def _event_to_message(event: AgentEvent, *, legacy_user: bool = False) -> ModelM
     if event.event_type == EventType.USER_MESSAGE:
         return ModelMessage(role=MessageRole.USER, content=str(payload.get("content", "")))
     if event.event_type == EventType.MODEL_RESPONSE:
-        return ModelMessage(role=MessageRole.ASSISTANT, content=str(payload.get("content", "")))
+        raw_tool_calls = payload.get("tool_calls", [])
+        tool_calls: list[ToolCall] = []
+        if isinstance(raw_tool_calls, list):
+            for raw_call in raw_tool_calls:
+                if isinstance(raw_call, dict):
+                    call = ToolCall.from_payload(raw_call)
+                    if call is not None:
+                        tool_calls.append(call)
+        metadata: dict[str, Any] = {}
+        raw_metadata = payload.get("metadata")
+        if isinstance(raw_metadata, dict):
+            metadata.update(raw_metadata)
+        for key in ("finish_reason", "native_finish_reason", "model", "response_id"):
+            if key in payload and payload[key] is not None:
+                metadata[key] = payload[key]
+        reasoning_content = payload.get("reasoning_content")
+        return ModelMessage(
+            role=MessageRole.ASSISTANT,
+            content=str(payload.get("content", "")),
+            tool_calls=tuple(tool_calls),
+            reasoning_content=(reasoning_content if isinstance(reasoning_content, str) else None),
+            metadata=metadata,
+        )
     if event.event_type == EventType.TOOL_RESULT:
         tool_call_id = event.correlation_id or payload.get("tool_call_id", "")
         return ModelMessage(
@@ -124,14 +147,20 @@ class ContextEngine:
         query: str,
         current_input: str | None = None,
         events: list[AgentEvent] | None = None,
+        task_id: uuid.UUID | None = None,
     ) -> AgentContext:
         """构造正式运行时上下文；事件缺省时从当前 UoW 的 PG 读取。"""
+        event_history = (
+            list(events)
+            if events is not None
+            else await self._store.load_session_events(session_id, tenant_id)
+        )
         messages = await self.build_context(
             session_id=session_id,
             tenant_id=tenant_id,
             query=query,
             loop_config=loop_config,
-            events=events,
+            events=event_history,
             current_input=current_input,
         )
         context = AgentContext.create(
@@ -140,7 +169,12 @@ class ContextEngine:
             config=loop_config,
             system_prompt=instructions,
         )
-        return replace(context, messages=tuple(messages))
+        return replace(
+            context,
+            messages=tuple(messages),
+            completed_tool_call_ids=frozenset(self._completed_tool_call_ids(event_history)),
+            pending_tool_calls=self._pending_tool_calls(event_history, task_id=task_id),
+        )
 
     async def build_context(
         self,
@@ -306,6 +340,71 @@ class ContextEngine:
             LOGGER.warning("上下文压缩用量落账失败", exc_info=True)
 
     @staticmethod
+    def _completed_tool_call_ids(events: list[AgentEvent]) -> set[str]:
+        """收集已持久化的工具终态，供恢复时跳过重复副作用。"""
+        completed: set[str] = set()
+        for event in events:
+            if event.event_type not in {EventType.TOOL_RESULT, EventType.TOOL_ERROR}:
+                continue
+            tool_call_id = event.correlation_id or event.payload.get("tool_call_id")
+            if isinstance(tool_call_id, str) and tool_call_id:
+                completed.add(tool_call_id)
+        return completed
+
+    @staticmethod
+    def _pending_tool_calls(
+        events: list[AgentEvent],
+        *,
+        task_id: uuid.UUID | None = None,
+    ) -> tuple[ToolCall, ...]:
+        """找到最后一条 assistant 响应中尚未有结果的工具调用。"""
+        ordered_events = sorted(
+            enumerate(events),
+            key=lambda item: (
+                item[1].sequence is None,
+                item[1].sequence if item[1].sequence is not None else item[0],
+            ),
+        )
+        last_model_position: int | None = None
+        last_model_event: AgentEvent | None = None
+        for position, (_original_index, event) in enumerate(ordered_events):
+            if event.event_type == EventType.MODEL_RESPONSE and (
+                task_id is None or event.task_id == task_id
+            ):
+                last_model_position = position
+                last_model_event = event
+        if last_model_position is None or last_model_event is None:
+            return ()
+
+        raw_calls = last_model_event.payload.get("tool_calls", [])
+        if not isinstance(raw_calls, list):
+            return ()
+        calls: list[ToolCall] = []
+        for raw_call in raw_calls:
+            if not isinstance(raw_call, dict):
+                continue
+            call = ToolCall.from_payload(raw_call)
+            if call is not None:
+                calls.append(call)
+        if not calls:
+            return ()
+
+        call_ids = {call.id for call in calls}
+        completed: set[str] = set()
+        for _position, (_original_index, result) in enumerate(
+            ordered_events[last_model_position + 1 :],
+            start=last_model_position + 1,
+        ):
+            if result.event_type not in {EventType.TOOL_RESULT, EventType.TOOL_ERROR}:
+                continue
+            if task_id is not None and result.task_id != task_id:
+                continue
+            tool_call_id = result.correlation_id or result.payload.get("tool_call_id")
+            if isinstance(tool_call_id, str) and tool_call_id in call_ids:
+                completed.add(tool_call_id)
+        return tuple(call for call in calls if call.id not in completed)
+
+    @staticmethod
     def _fallback_current_input(current_input: str | None) -> list[ModelMessage]:
         if not current_input:
             return []
@@ -382,17 +481,57 @@ class ContextEngine:
         for event in retrieved + tail:
             if event.sequence is not None:
                 by_sequence[event.sequence] = event
-        return [by_sequence[sequence] for sequence in sorted(by_sequence)]
+        merged = [by_sequence[sequence] for sequence in sorted(by_sequence)]
+        return ContextEngine._order_tool_result_events(merged)
+
+    @staticmethod
+    def _order_tool_result_events(events: list[AgentEvent]) -> list[AgentEvent]:
+        """按 assistant 声明的顺序重排同一响应后的并行工具结果。"""
+        ordered: list[AgentEvent] = []
+        index = 0
+        while index < len(events):
+            event = events[index]
+            if event.event_type != EventType.MODEL_RESPONSE:
+                ordered.append(event)
+                index += 1
+                continue
+            ordered.append(event)
+            raw_calls = event.payload.get("tool_calls", [])
+            call_order: dict[str, int] = {}
+            if isinstance(raw_calls, list):
+                for position, raw_call in enumerate(raw_calls):
+                    if isinstance(raw_call, dict):
+                        call_id = raw_call.get("id") or raw_call.get("tool_call_id")
+                        if isinstance(call_id, str):
+                            call_order[call_id] = position
+            index += 1
+            result_events: list[AgentEvent] = []
+            while index < len(events) and events[index].event_type in {
+                EventType.TOOL_RESULT,
+                EventType.TOOL_ERROR,
+            }:
+                result_events.append(events[index])
+                index += 1
+            result_events.sort(
+                key=lambda item: (
+                    call_order.get(
+                        item.correlation_id or str(item.payload.get("tool_call_id", "")),
+                        len(call_order),
+                    ),
+                    item.sequence or 0,
+                )
+            )
+            ordered.extend(result_events)
+        return ordered
 
     @staticmethod
     def _budget_trim(messages: list[ModelMessage], loop_config: LoopConfig) -> list[ModelMessage]:
         budget = loop_config.max_context_chars
-        if _total_chars(messages) <= budget:
-            return messages
-        system = [message for message in messages if message.role == MessageRole.SYSTEM]
-        non_system = [message for message in messages if message.role != MessageRole.SYSTEM]
-        total = _total_chars(system) + _total_chars(non_system)
-        while non_system and total > budget:
-            removed = non_system.pop(0)
-            total -= len(removed.content)
-        return system + non_system
+        groups = message_groups(messages)
+        system_groups = [group for group in groups if group[0].role == MessageRole.SYSTEM]
+        non_system_groups = [group for group in groups if group[0].role != MessageRole.SYSTEM]
+        total = sum(message_size(message) for group in groups for message in group)
+        while non_system_groups and total > budget:
+            removed = non_system_groups.pop(0)
+            total -= sum(message_size(message) for message in removed)
+        return [message for group in system_groups + non_system_groups for message in group]

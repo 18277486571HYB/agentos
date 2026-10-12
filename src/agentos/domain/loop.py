@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -24,12 +25,17 @@ class MessageRole(StrEnum):
 class ModelMessage:
     """Loop 中单条消息，对应 LLM 对话历史中的一条记录。
 
-    tool_call_id 仅在 role=TOOL 时有意义，用于关联工具调用结果。
+    assistant 消息可以携带完整的 tool_calls；tool_call_id 仅在 role=TOOL
+    时有意义，用于关联工具调用结果。reasoning_content 和 metadata 用于
+    replay 必需的响应元数据，不应被当作用户可见最终答案。
     """
 
     role: MessageRole
     content: str
     tool_call_id: str | None = None
+    tool_calls: tuple[ToolCall, ...] = field(default_factory=tuple)
+    reasoning_content: str | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,12 +43,15 @@ class ToolCall:
     """模型请求执行的工具调用。
 
     id 由模型生成，在单次响应中唯一；执行结果通过相同 id 关联回 ToolResult。
-    args 为工具的 JSON 可序列化参数。
+    args 为已解析的 JSON 参数；arguments_json 在 Provider 返回时保留原始
+    JSON 字符串，确保 replay/streaming 不会因为解析再序列化而丢失信息。
     """
 
     id: str
     tool_name: str
     args: dict[str, Any] = field(default_factory=dict)
+    call_type: str = "function"
+    arguments_json: str | None = None
 
     @classmethod
     def create(cls, tool_name: str, args: dict[str, Any] | None = None) -> ToolCall:
@@ -51,6 +60,58 @@ class ToolCall:
             id=str(uuid.uuid4()),
             tool_name=tool_name,
             args=args or {},
+        )
+
+    def arguments_text(self) -> str:
+        """返回发送给兼容 API 的 JSON 参数文本。"""
+        if self.arguments_json is not None:
+            return self.arguments_json
+        return json.dumps(self.args, ensure_ascii=False, separators=(",", ":"))
+
+    def to_payload(self) -> dict[str, Any]:
+        """转换为 EventStore 可持久化的 provider-neutral payload。"""
+        return {
+            "id": self.id,
+            "type": self.call_type,
+            "name": self.tool_name,
+            "arguments": self.args,
+            "arguments_json": self.arguments_json,
+        }
+
+    @classmethod
+    def from_payload(cls, payload: dict[str, Any]) -> ToolCall | None:
+        """从新旧事件 payload 还原工具调用；非法条目安全跳过。"""
+        raw_id = payload.get("id") or payload.get("tool_call_id")
+        raw_name = payload.get("name") or payload.get("tool_name")
+        if (
+            not isinstance(raw_id, str)
+            or not raw_id
+            or not isinstance(raw_name, str)
+            or not raw_name
+        ):
+            return None
+        raw_arguments = payload.get("arguments", payload.get("args", {}))
+        arguments_json = payload.get("arguments_json")
+        if not isinstance(arguments_json, str):
+            arguments_json = raw_arguments if isinstance(raw_arguments, str) else None
+        if isinstance(raw_arguments, str):
+            import json
+
+            try:
+                parsed = json.loads(raw_arguments)
+            except json.JSONDecodeError:
+                parsed = {}
+        else:
+            parsed = raw_arguments
+        if not isinstance(parsed, dict):
+            parsed = {}
+        call_type = payload.get("type", payload.get("call_type", "function"))
+        return cls(
+            id=raw_id,
+            tool_name=raw_name,
+            args=parsed,
+            call_type=str(call_type or "function"),
+            arguments_json=arguments_json,
         )
 
 
@@ -121,7 +182,7 @@ class ModelResponse:
 
     content 为文字回复（可为空字符串）；
     tool_calls 非空时表示模型请求执行工具，Loop 应先执行工具再继续推理。
-    finish_reason 由模型提供，用于决定 Loop 是否终止。
+    finish_reason/native_finish_reason 由模型提供，用于决定 Loop 是否终止。
     usage 为子适配器标准化后的用量；未报告时保持 None。
     """
 
@@ -129,6 +190,9 @@ class ModelResponse:
     tool_calls: tuple[ToolCall, ...] = field(default_factory=tuple)
     finish_reason: str = "stop"
     usage: UsageMetrics | None = None
+    reasoning_content: str | None = None
+    native_finish_reason: str | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
 
     @property
     def has_tool_calls(self) -> bool:
@@ -153,6 +217,7 @@ class LoopConfig:
     compression_threshold: float = 0.8
     context_retrieval_top_k: int = 10
     context_recent_window: int = 20
+    repeat_tool_call_threshold: int = 3
 
     def __post_init__(self) -> None:
         """校验配置合法性。"""
@@ -175,4 +240,8 @@ class LoopConfig:
         if self.context_recent_window < 1:
             raise ValueError(
                 f"context_recent_window 必须 >= 1，当前值：{self.context_recent_window}"
+            )
+        if self.repeat_tool_call_threshold < 1:
+            raise ValueError(
+                f"repeat_tool_call_threshold 必须 >= 1，当前值：{self.repeat_tool_call_threshold}"
             )

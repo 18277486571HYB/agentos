@@ -6,7 +6,7 @@ import pytest
 
 from agentos.application.usage_ledger import save_usage_metrics
 from agentos.domain.event import AgentEvent
-from agentos.domain.loop import ModelResponse, UsageMetrics, UsageOperation
+from agentos.domain.loop import ModelResponse, ToolCall, UsageMetrics, UsageOperation
 from agentos.domain.run import AgentStep
 from agentos.domain.usage import UsageCategory, UsageRecord
 from agentos.runtime.task_loop_runner import TaskLoopRunner
@@ -90,7 +90,19 @@ async def test_persist_step_writes_provider_token_usage_in_same_transaction() ->
         task_id=task_id,
         step_index=0,
         response=ModelResponse(
-            content="done",
+            content="",
+            tool_calls=(
+                ToolCall(
+                    id="call-1",
+                    tool_name="lookup",
+                    args={"city": "Shanghai"},
+                    arguments_json='{"city":"Shanghai"}',
+                ),
+            ),
+            finish_reason="tool_calls",
+            native_finish_reason="tool_calls",
+            reasoning_content="planning",
+            metadata={"response_id": "resp-1"},
             usage=UsageMetrics(
                 provider="new_api",
                 input_tokens=11,
@@ -111,6 +123,19 @@ async def test_persist_step_writes_provider_token_usage_in_same_transaction() ->
     assert {record.correlation_id for record in uow.usage.records} == {f"model:{run_id}:step:0"}
     assert all(record.metadata["provider"] == "new_api" for record in uow.usage.records)
     assert all(record.metadata["total_tokens"] == 15 for record in uow.usage.records)
+    event_payload = uow.events.events[0].payload
+    assert event_payload["tool_calls"] == [
+        {
+            "id": "call-1",
+            "type": "function",
+            "name": "lookup",
+            "arguments": {"city": "Shanghai"},
+            "arguments_json": '{"city":"Shanghai"}',
+        }
+    ]
+    assert event_payload["reasoning_content"] == "planning"
+    assert event_payload["native_finish_reason"] == "tool_calls"
+    assert event_payload["metadata"] == {"response_id": "resp-1"}
 
 
 @pytest.mark.asyncio

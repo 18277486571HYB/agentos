@@ -52,14 +52,7 @@ class NewApiContextCompressor:
             "model": self._model,
             "messages": [
                 {"role": "system", "content": _COMPRESS_SYSTEM_PROMPT},
-                *[
-                    {
-                        "role": message.role.value,
-                        "content": message.content,
-                        **({"tool_call_id": message.tool_call_id} if message.tool_call_id else {}),
-                    }
-                    for message in messages
-                ],
+                *[NewApiModelAdapter._message_to_payload(message) for message in messages],
             ],
             "temperature": 0,
         }

@@ -14,6 +14,7 @@ import asyncio
 import logging
 import uuid
 from dataclasses import dataclass
+from typing import Any
 
 from agentos.application.ports.model_provider import ModelProviderError, ModelProviderPort
 from agentos.application.ports.tool_executor import (
@@ -21,6 +22,7 @@ from agentos.application.ports.tool_executor import (
     ToolExecutorPort,
 )
 from agentos.domain.loop import LoopConfig, ModelResponse, ToolResult
+from agentos.domain.model_history import ToolLoopDiagnostics
 from agentos.runtime.context import AgentContext
 
 LOGGER = logging.getLogger(__name__)
@@ -68,6 +70,8 @@ class AgentLoop:
         ctx = context
         steps_executed = 0
         final_output = ""
+        diagnostics = ToolLoopDiagnostics()
+        repeat_detected = False
 
         LOGGER.info(
             "AgentLoop 开始",
@@ -101,10 +105,10 @@ class AgentLoop:
                     final_context=ctx,
                 )
 
-            # 记录助手回复到上下文
+            # 记录助手回复到上下文；空 content 的 tool call 也必须保留。
+            ctx = ctx.with_assistant_response(response)
             if response.content:
                 final_output = response.content
-                ctx = ctx.with_assistant_message(response.content)
 
             # ── 2. 判断是否终止 ───────────────────────────────────────────────
             if not response.has_tool_calls:
@@ -126,6 +130,13 @@ class AgentLoop:
                 )
 
             # ── 3. 并发执行工具调用 ──────────────────────────────────────────
+            repeat_count = diagnostics.observe(response)
+            if repeat_count >= ctx.config.repeat_tool_call_threshold:
+                repeat_detected = True
+                LOGGER.warning(
+                    "AgentLoop 检测到重复工具调用",
+                    extra={"run_id": str(ctx.run_id), "repeat_count": repeat_count},
+                )
             tool_results = await self._execute_tools(
                 response=response,
                 run_id=ctx.run_id,
@@ -133,9 +144,14 @@ class AgentLoop:
                 config=ctx.config,
             )
 
-            # 将工具结果追加到上下文
+            # 将工具结果追加到上下文；失败信息也必须传回模型，便于模型给出恢复性回答。
             for result in tool_results:
-                ctx = ctx.with_tool_result(result.tool_call_id, result.output)
+                output = (
+                    result.output
+                    if not result.is_error
+                    else f"[error] {result.error or 'tool execution failed'}"
+                )
+                ctx = ctx.with_tool_result(result.tool_call_id, output)
 
             ctx = ctx.advance_step()
 
@@ -152,7 +168,11 @@ class AgentLoop:
             final_output=final_output,
             steps_executed=steps_executed,
             finish_reason="max_steps",
-            error_message=f"已达到最大步骤数限制 {ctx.config.max_steps}",
+            error_message=(
+                f"已达到最大步骤数限制 {ctx.config.max_steps}；模型重复请求工具未收敛"
+                if repeat_detected
+                else f"已达到最大步骤数限制 {ctx.config.max_steps}"
+            ),
             final_context=ctx,
         )
 
@@ -165,7 +185,11 @@ class AgentLoop:
     ) -> list[ToolResult]:
         """并发执行所有工具调用，单个工具失败时记录错误结果并继续其他调用。"""
 
-        async def _one(tool_call_id: str, tool_name: str, call_args: dict) -> ToolResult:  # type: ignore[type-arg]
+        async def _one(
+            tool_call_id: str,
+            tool_name: str,
+            call_args: dict[str, Any],
+        ) -> ToolResult:
             from agentos.domain.loop import ToolCall
 
             call = ToolCall(id=tool_call_id, tool_name=tool_name, args=call_args)
@@ -192,7 +216,5 @@ class AgentLoop:
                     error=str(exc),
                 )
 
-        tasks = [
-            _one(tc.id, tc.tool_name, tc.args) for tc in response.tool_calls
-        ]
+        tasks = [_one(tc.id, tc.tool_name, tc.args) for tc in response.tool_calls]
         return list(await asyncio.gather(*tasks))

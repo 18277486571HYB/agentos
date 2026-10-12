@@ -11,7 +11,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass, field
 
-from agentos.domain.loop import LoopConfig, ModelMessage, MessageRole
+from agentos.domain.loop import LoopConfig, MessageRole, ModelMessage, ModelResponse, ToolCall
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +30,10 @@ class AgentContext:
     config: LoopConfig
     messages: tuple[ModelMessage, ...] = field(default_factory=tuple)
     next_step_index: int = 0
+    # EventStore 中已经落账的工具结果；用于 Recovery 避免重复外部副作用。
+    completed_tool_call_ids: frozenset[str] = field(default_factory=frozenset)
+    # 最近一次未完成 assistant tool call；Recovery 先补执行，再请求模型。
+    pending_tool_calls: tuple[ToolCall, ...] = field(default_factory=tuple)
 
     @classmethod
     def create(
@@ -43,9 +47,7 @@ class AgentContext:
         """工厂方法：创建初始上下文，可选注入系统提示词。"""
         initial_messages: tuple[ModelMessage, ...] = ()
         if system_prompt:
-            initial_messages = (
-                ModelMessage(role=MessageRole.SYSTEM, content=system_prompt),
-            )
+            initial_messages = (ModelMessage(role=MessageRole.SYSTEM, content=system_prompt),)
         return cls(
             run_id=run_id,
             tenant_id=tenant_id,
@@ -62,17 +64,41 @@ class AgentContext:
             config=self.config,
             messages=self.messages + (ModelMessage(role=MessageRole.USER, content=content),),
             next_step_index=self.next_step_index,
+            completed_tool_call_ids=self.completed_tool_call_ids,
+            pending_tool_calls=self.pending_tool_calls,
         )
 
     def with_assistant_message(self, content: str) -> AgentContext:
-        """追加助手消息，返回新上下文。"""
+        """追加纯文本助手消息，返回新上下文。"""
+        return self.with_assistant_response(ModelResponse(content=content))
+
+    def with_assistant_response(self, response: ModelResponse) -> AgentContext:
+        """追加完整助手响应，保留 tool calls 和 replay 元数据。"""
         return AgentContext(
             run_id=self.run_id,
             tenant_id=self.tenant_id,
             config=self.config,
             messages=self.messages
-            + (ModelMessage(role=MessageRole.ASSISTANT, content=content),),
+            + (
+                ModelMessage(
+                    role=MessageRole.ASSISTANT,
+                    content=response.content,
+                    tool_calls=response.tool_calls,
+                    reasoning_content=response.reasoning_content,
+                    metadata={
+                        **response.metadata,
+                        "finish_reason": response.finish_reason,
+                        **(
+                            {"native_finish_reason": response.native_finish_reason}
+                            if response.native_finish_reason is not None
+                            else {}
+                        ),
+                    },
+                ),
+            ),
             next_step_index=self.next_step_index,
+            completed_tool_call_ids=self.completed_tool_call_ids,
+            pending_tool_calls=response.tool_calls,
         )
 
     def with_tool_result(self, tool_call_id: str, output: str) -> AgentContext:
@@ -90,6 +116,10 @@ class AgentContext:
                 ),
             ),
             next_step_index=self.next_step_index,
+            completed_tool_call_ids=self.completed_tool_call_ids | {tool_call_id},
+            pending_tool_calls=tuple(
+                call for call in self.pending_tool_calls if call.id != tool_call_id
+            ),
         )
 
     def advance_step(self) -> AgentContext:
@@ -100,6 +130,8 @@ class AgentContext:
             config=self.config,
             messages=self.messages,
             next_step_index=self.next_step_index + 1,
+            completed_tool_call_ids=self.completed_tool_call_ids,
+            pending_tool_calls=self.pending_tool_calls,
         )
 
     @property
