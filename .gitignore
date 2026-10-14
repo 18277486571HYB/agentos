@@ -25,6 +25,23 @@ htmlcov/
 .env.*
 !.env.example
 *.secret
+# 本地测试签发的凭据与令牌，绝不入库
+.agentos-test-credentials
+token.txt
+login.json
+
+# 本地调试产物（SSE/任务探针的临时输出）
+sse_probe.py
+session.json
+session_body.json
+task_id.txt
+frames.json
+
+# 本地运行时日志
+logs/
+
+# 本地 Claude Code 工具配置与工作树
+.claude/
 
 # IDE / OS
 .idea/
