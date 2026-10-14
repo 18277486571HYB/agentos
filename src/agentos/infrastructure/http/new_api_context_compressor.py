@@ -57,7 +57,7 @@ class NewApiContextCompressor:
             "temperature": 0,
         }
         try:
-            body = await self._client.post_json(
+            body, _ = await self._client.post_json(
                 "/chat/completions", payload, operation_id=operation_id
             )
         except NewApiError as exc:

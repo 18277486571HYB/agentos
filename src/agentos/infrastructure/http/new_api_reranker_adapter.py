@@ -58,7 +58,7 @@ class NewApiRerankerAdapter:
             "top_n": effective_top_k,
         }
         try:
-            body = await self._client.post_json("/rerank", payload, operation_id=operation_id)
+            body, _ = await self._client.post_json("/rerank", payload, operation_id=operation_id)
         except NewApiError as exc:
             LOGGER.warning("New API rerank request failed", extra={"operation_id": operation_id})
             raise RerankerError("New API rerank request failed") from exc

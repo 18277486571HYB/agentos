@@ -4,8 +4,9 @@
 - 只依赖 Domain 类型和 UnitOfWork Port；不直接访问数据库。
 - reserve/commit/release/refund 保证账单变更可追溯、可补偿。
 - 未知成本标记 unit_cost_micro_usd=0 待对账，不阻塞执行流程。
-- 重复事件（相同 correlation_id）通过 usage_records 的 PK 天然幂等。
-- 供应商对账：cost_estimate_micro_usd 是平台估算，actual_cost_micro_usd 由对账任务填写。
+- 幂等由 usage_records 上的 UNIQUE(tenant_id, correlation_id, category) 保证，
+  INSERT ... ON CONFLICT DO NOTHING；任务重试/恢复时不会重复计数。
+- 供应商对账：模型调用的权威费用由 cost_reconciler 事后写入类别 llm_cost 的记录。
 """
 
 from __future__ import annotations

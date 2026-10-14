@@ -212,6 +212,12 @@ CREATE TABLE IF NOT EXISTS usage_records (
 CREATE INDEX IF NOT EXISTS idx_usage_records_tenant_occurred
     ON usage_records (tenant_id, occurred_at);
 
+-- 幂等约束：同一 (tenant_id, correlation_id, category) 只允许一条。
+-- 任务重试/恢复时 usage_insert.sql 的 ON CONFLICT 依赖本约束避免重复计数。
+-- correlation_id 为 NULL 的记录不参与唯一性（Postgres 语义），保留其 append-only 事实性。
+CREATE UNIQUE INDEX IF NOT EXISTS uq_usage_records_tenant_correlation_category
+    ON usage_records (tenant_id, correlation_id, category);
+
 -- ── operations ───────────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS operations (
     operation_id    TEXT         NOT NULL,

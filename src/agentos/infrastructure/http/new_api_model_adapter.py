@@ -53,7 +53,7 @@ class NewApiModelAdapter(ProviderAdapter):
             stream=False,
         )
         try:
-            body = await self._client.post_json(
+            body, request_id = await self._client.post_json(
                 "/chat/completions", payload, operation_id=operation_id
             )
         except NewApiError as exc:
@@ -68,6 +68,7 @@ class NewApiModelAdapter(ProviderAdapter):
             body,
             operation_id=operation_id,
             usage=self._usage_adapter.extract_usage(body, operation=UsageOperation.CHAT),
+            request_id=request_id,
         )
 
     async def stream_complete(
@@ -132,9 +133,21 @@ class NewApiModelAdapter(ProviderAdapter):
         native_finish_reason: str | None = None
         usage_body: dict[str, Any] | None = None
         metadata: dict[str, Any] = {}
+        captured_request_id: str | None = None
+
+        def _capture_headers(headers: dict[str, str]) -> None:
+            nonlocal captured_request_id
+            for key, value in headers.items():
+                if key.lower() == "x-oneapi-request-id" and value.strip():
+                    captured_request_id = value.strip()
+                    break
+
         try:
             async for chunk in self._client.stream_sse(
-                "/chat/completions", payload, operation_id=operation_id
+                "/chat/completions",
+                payload,
+                operation_id=operation_id,
+                on_response_headers=_capture_headers,
             ):
                 for key in ("id", "model", "system_fingerprint"):
                     if chunk.get(key) is not None:
@@ -186,6 +199,8 @@ class NewApiModelAdapter(ProviderAdapter):
             if usage_body is not None
             else None
         )
+        if captured_request_id is not None:
+            metadata["request_id"] = captured_request_id
         return ModelResponse(
             content="".join(content_parts),
             tool_calls=parsed_calls,
@@ -322,6 +337,7 @@ class NewApiModelAdapter(ProviderAdapter):
         *,
         operation_id: str,
         usage: UsageMetrics | None = None,
+        request_id: str | None = None,
     ) -> ModelResponse:
         choices = body.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
@@ -341,6 +357,8 @@ class NewApiModelAdapter(ProviderAdapter):
         for key in ("id", "model", "system_fingerprint"):
             if key in body and body[key] is not None:
                 metadata[key] = body[key]
+        if request_id is not None:
+            metadata["request_id"] = request_id
         return ModelResponse(
             content=cls._content_text(message.get("content")),
             tool_calls=tool_calls,

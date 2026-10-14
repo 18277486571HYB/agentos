@@ -112,6 +112,25 @@ AgentOS 不负责启动 PostgreSQL、RabbitMQ、Elasticsearch、chat-auth 或 Ne
 
 Redis 只承载 SSE 的 `event: delta` 瞬时增量（reasoning / content token），**不是事实源**：最终回答始终以 PostgreSQL EventStore 的 `model_response` 为准。未配置 `AGENTOS_REDIS_URL` 或 `AGENTOS_ENABLE_TOKEN_STREAMING=false` 时，SSE 自动退化为 EventStore 轮询，任务执行与最终结果不受影响。
 
+### 用量与计费上报
+
+基座**只上报用掉了多少钱，不关心计费策略与配额**（那是业务侧的事）。对**每次模型调用**，基座通过 SSE 的 `usage_recorded` 事件向客户端（如 console）下发：
+
+1. **token 计数**：推理返回时立即下发（`cost_status: "pending"`）。
+2. **权威费用**：由 Worker 的 `CostReconciler` 异步回查 New API 计费日志补齐（`cost_status: "final"`），单位为微美元。费用取自 New API 日志行 `quota`（已含分组折扣），按 `micro_usd = round(quota / quota_per_unit × 1_000_000)` 换算。
+
+设计要点：模型调用路径**绝不因费用回查而增加延迟**；候选来自 `usage_records` 中「已结算 token、尚未写 `llm_cost`」的行（**DB 即队列**，无需额外表）；回查依赖 New API 的 `X-Oneapi-Request-Id` 响应头，与日志行 `request_id` 同值。查不到费用或未配置 PAT 时只下发 token，费用保持未知而**不伪造**。用量记录以 `(tenant_id, correlation_id, category)` 唯一约束保证幂等——任务重试/恢复不会重复计数。
+
+相关环境变量：
+
+| 环境变量 | 说明 |
+|---|---|
+| `AGENTOS_NEW_API_PAT` | 回查单请求费用的 New API Personal Access Token（`nap_` 前缀）。**留空则关闭成本对账**，只下发 token |
+| `AGENTOS_NEW_API_QUOTA_PER_UNIT` | quota→USD 换算比例，对应 New API 的 `QuotaPerUnit`，缺省 `500000`（即 500000 quota = $1） |
+| `AGENTOS_COST_RECONCILIATION_INTERVAL_SECONDS` | 成本对账轮询间隔（秒），缺省 `5` |
+
+为什么需要 PAT：经典 `sk-` key 是**token 级**凭据，访问用户级日志 `GET /api/log/self` 会返回 401；只有 PAT（或后台登录会话）才能按 `request_id` 回查权威费用。PAT 需在 New API 后台创建，scope 至少包含 `usage:read`。
+
 ### 启动 AgentOS
 
 ```powershell

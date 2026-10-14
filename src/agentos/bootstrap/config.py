@@ -25,6 +25,10 @@ _DEFAULT_CONTEXT_RECENT_TURNS = 10
 _DEFAULT_CONTEXT_MAX_TOKENS = 6000
 _DEFAULT_NEW_API_BASE_URL = "http://127.0.0.1:3000/v1"
 _DEFAULT_NEW_API_TIMEOUT_SECONDS = 120.0
+# New API 计费单位：QuotaPerUnit=500000 表示 500000 quota == 1 USD。
+_DEFAULT_NEW_API_QUOTA_PER_UNIT = 500_000
+# 成本对账任务：模型调用完成后异步回查 New API 日志，补齐权威费用。
+_DEFAULT_COST_RECONCILIATION_INTERVAL_SECONDS = 5.0
 _DEFAULT_REDIS_URL = ""
 _DEFAULT_ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024
 
@@ -59,6 +63,13 @@ class AppConfig:
     new_api_base_url: str = _DEFAULT_NEW_API_BASE_URL
     new_api_api_key: str = ""
     new_api_timeout_seconds: float = _DEFAULT_NEW_API_TIMEOUT_SECONDS
+    # 用于回查单请求权威费用的 New API Personal Access Token（nap_ 前缀）。
+    # 经典 sk- key 属「token 级」凭据，无法访问用户级日志 /api/log/self；留空则关闭成本对账。
+    new_api_pat: str = ""
+    # quota→USD 换算：micro_usd = quota / quota_per_unit * 1_000_000。
+    new_api_quota_per_unit: int = _DEFAULT_NEW_API_QUOTA_PER_UNIT
+    # 成本对账轮询间隔（秒）。
+    cost_reconciliation_interval_seconds: float = _DEFAULT_COST_RECONCILIATION_INTERVAL_SECONDS
     # RabbitMQ
     rabbitmq_url: str = ""
     rabbitmq_exchange: str = "agentos.tasks"
@@ -103,9 +114,7 @@ class AppConfig:
                 _DEFAULT_WORKER_POLL_INTERVAL_SECONDS,
                 minimum=0.01,
             ),
-            enable_token_streaming=_read_bool(
-                source, "AGENTOS_ENABLE_TOKEN_STREAMING", True
-            ),
+            enable_token_streaming=_read_bool(source, "AGENTOS_ENABLE_TOKEN_STREAMING", True),
             log_level=source.get("AGENTOS_LOG_LEVEL", _DEFAULT_LOG_LEVEL).upper(),
             database_url=source.get("AGENTOS_DATABASE_URL", ""),
             database_pool_min=_read_int(
@@ -140,6 +149,20 @@ class AppConfig:
                 "AGENTOS_NEW_API_TIMEOUT_SECONDS",
                 _DEFAULT_NEW_API_TIMEOUT_SECONDS,
                 minimum=0.1,
+            ),
+            new_api_pat=source.get("AGENTOS_NEW_API_PAT", ""),
+            new_api_quota_per_unit=_read_int(
+                source,
+                "AGENTOS_NEW_API_QUOTA_PER_UNIT",
+                _DEFAULT_NEW_API_QUOTA_PER_UNIT,
+                minimum=1,
+                maximum=10**12,
+            ),
+            cost_reconciliation_interval_seconds=_read_float(
+                source,
+                "AGENTOS_COST_RECONCILIATION_INTERVAL_SECONDS",
+                _DEFAULT_COST_RECONCILIATION_INTERVAL_SECONDS,
+                minimum=0.5,
             ),
             rabbitmq_url=source.get("AGENTOS_RABBITMQ_URL", ""),
             rabbitmq_exchange=source.get("AGENTOS_RABBITMQ_EXCHANGE", "agentos.tasks"),
@@ -251,6 +274,17 @@ class AppConfig:
         if self.chat_auth_url:
             return self.chat_auth_url.rstrip("/") + "/.well-known/jwks.json"
         return ""
+
+    @property
+    def new_api_site_base_url(self) -> str:
+        """New API 站点根地址：去掉推理用的 `/v1` 后缀。
+
+        管理/日志接口（/api/log/self 等）挂在站点根，不在 `/v1` 下。
+        """
+        url = self.new_api_base_url.rstrip("/")
+        if url.endswith("/v1"):
+            url = url[: -len("/v1")]
+        return url
 
 
 def _read_bool(source: Mapping[str, str], name: str, default: bool) -> bool:

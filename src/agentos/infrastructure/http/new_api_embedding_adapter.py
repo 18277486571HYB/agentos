@@ -47,7 +47,7 @@ class NewApiEmbeddingAdapter:
             return [], None
         operation_id = str(uuid.uuid4())
         try:
-            body = await self._client.post_json(
+            body, _ = await self._client.post_json(
                 "/embeddings",
                 {"model": self._model, "input": texts},
                 operation_id=operation_id,

@@ -501,10 +501,31 @@ active → archived
 | `model_response` | `content`、`reasoning_content`、`tool_calls[]` | 模型一轮完整回复。`tool_calls` 每项为 `{id, type, name, arguments, arguments_json}`；**工具调用的名称与参数只在这里出现** |
 | `tool_result` | `tool_call_id`、`tool_call_index`、`tool_name`、`output` | 内置/远程工具执行成功 |
 | `tool_error` | `tool_call_id`、`tool_call_index`、`tool_name`、`error` | 工具执行失败（含解析失败、附件缺失/已过期、缺依赖） |
+| `usage_recorded` | `cost_status`、`model_id`、`input_tokens`、`output_tokens`、`total_tokens`、`cost_micro_usd`、`currency`、`new_api_request_id` | 单次模型调用的用量与费用（见下节） |
 | `task_completed` | `output_message` | 任务终态，最终回答 |
 | `task_failed` | `error` | 任务失败 |
 
 约定：**不存在独立的 `tool_call` SSE 事件**。`EventType.TOOL_CALL` 虽在领域层定义，但运行时不发出。客户端要展示工具调用卡片（名称 + 参数），必须在 `model_response` 的 `tool_calls[]` 里取，并用 `id` 与后续 `tool_result`/`tool_error` 的 `tool_call_id` 配对；`tool_result`/`tool_error` 只携带 `tool_name`，不含参数。
+
+#### `usage_recorded`：每次模型调用的 token 与费用
+
+基座对**每次模型调用**（AgentLoop 的每个 step，含工具往返）都通过 `usage_recorded` 事件上报，粒度是「一次调用」而非「一次任务」。客户端按 `task_id` + `step_index` 归并即可得到整个任务的合计。
+
+一次调用下发**两条** `usage_recorded`，用 `cost_status` 区分：
+
+1. `cost_status: "pending"` —— 推理返回时立即下发，携带 `input_tokens` / `output_tokens` / `total_tokens`，`cost_micro_usd` 为 `null`。
+2. `cost_status: "final"` —— 基座随后异步回查 New API 日志拿到权威费用后补发，`cost_micro_usd` 为该次调用的费用（整秒级延迟，同一条 `correlation_id`）。
+
+| 字段 | 说明 |
+|---|---|
+| `cost_status` | `pending`（仅 token）或 `final`（token + 费用） |
+| `model_id` | 本次调用使用的模型标识 |
+| `input_tokens` / `output_tokens` / `total_tokens` | 该次调用的 token 计数；供应商未报告时为 `null` |
+| `cost_micro_usd` | 该次调用的费用，单位为**微美元**（1 USD = 1,000,000）。`pending` 时为 `null` |
+| `currency` | 固定为 `USD` |
+| `new_api_request_id` | New API 的请求 ID（`X-Oneapi-Request-Id`），用于与上游日志核对；缺失时为 `null` |
+
+说明：费用是 New API 计费日志的**权威值**（已含分组折扣），由基座异步对账写入；对账失败或未配置 `AGENTOS_NEW_API_PAT` 时只下发 `pending`（token 照给，费用恒为 `null`），**不伪造费用**。`usage_recorded` 是计费事实事件，不写入检索索引。
 
 ---
 
@@ -517,5 +538,6 @@ active → archived
 | 0.3.0 | 2026-09-27 | 步骤五：Agent 管理、AgentVersion 发布、Session、Task、SSE 事件流 |
 | 0.4.0 | 2026-10-12 | 会话附件：`POST /v1/sessions/{id}/attachments` 上传、Task `attachment_ids` 绑定、`AttachmentResponse`、SSE 工具事件 payload 说明 |
 | 0.5.0 | 2026-10-13 | **破坏性变更**：附件改为「随任务内联传递、不做存储」。`POST /v1/sessions/{id}/tasks` 变为 `multipart/form-data`（`input_message` + 可重复 `files`）；移除 `POST /v1/sessions/{id}/attachments` 与全部附件 CRUD 端点、`attachment_ids` 字段与 `AttachmentResponse`；附件不再落库/落盘，`AGENTOS_ATTACHMENT_STORAGE_DIR` 失效，`AGENTOS_ATTACHMENT_MAX_BYTES` 改为提交期单文件校验上限 |
+| 0.6.0 | 2026-10-14 | 计费上报：新增 `usage_recorded` 事件（每次模型调用的 token + 权威费用，`cost_status` 区分 pending/final）；用量记录改为按 `(tenant_id, correlation_id, category)` 幂等，修复任务重试时的重复计数 |
 | 0.6.0 | 2026-10-13 | 新增平台设置接口：`GET/PUT /v1/settings`、`GET /v1/settings/{key}`，`If-Match` 乐观并发（409），写入含审计与跨进程失效广播；提交期附件准入由本租户设置决定（扩展名/大小），`attachment.max_bytes`、`attachment.allowed_extensions`、`attachment.native_images_enabled` 可运行期修改（值域为 Catalog 子集） |
 | 0.7.0 | 2026-10-13 | 设置默认值下沉到配置文件：`GET /v1/settings` 的 `source` 由 `catalog` 改为 `default`，值来自 `.env`（`AGENTOS_ATTACHMENT_MAX_BYTES` / `AGENTOS_ATTACHMENT_ALLOWED_EXTENSIONS` / `AGENTOS_ATTACHMENT_NATIVE_IMAGES_ENABLED`）；数据库无对应行时以文件默认为有效值，DB 丢失也可兜底；`.env` 越界（Catalog 之外扩展名）在进程启动即失败 |

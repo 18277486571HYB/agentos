@@ -70,6 +70,12 @@ def _catalog_image_mime(extension: str) -> str | None:
     return None
 
 
+def _metadata_request_id(metadata: dict[str, Any]) -> str | None:
+    """从模型响应 metadata 中取出 New API 请求 ID；缺失或非字符串时返回 None。"""
+    value = metadata.get("request_id")
+    return value if isinstance(value, str) and value else None
+
+
 class _EmptyContextRetriever:
     """没有正式检索适配器时的安全降级实现。"""
 
@@ -1011,7 +1017,7 @@ class TaskLoopRunner:
         lease_worker_id: str | None = None,
         fencing_token: int | None = None,
     ) -> None:
-        """持久化一轮推理步骤：AgentStep + MODEL_RESPONSE 事件 + UsageRecord。"""
+        """持久化一轮推理步骤：AgentStep + MODEL_RESPONSE 事件 + UsageRecord + usage_recorded 事件。"""
         step = AgentStep.create(
             run_id=run_id,
             tenant_id=tenant_id,
@@ -1059,6 +1065,7 @@ class TaskLoopRunner:
             usage_metrics = response.usage
             if usage_metrics is not None:
                 correlation_id = f"model:{run_id}:step:{step_index}"
+                request_id = _metadata_request_id(response.metadata)
                 saved_records = await save_usage_metrics(
                     u,
                     usage=usage_metrics,
@@ -1069,12 +1076,35 @@ class TaskLoopRunner:
                     run_id=run_id,
                     model_id=str(model_config.get("model", "unknown")),
                     correlation_id=correlation_id,
+                    metadata={"new_api_request_id": request_id} if request_id else None,
                 )
                 if saved_records == 0:
                     LOGGER.warning(
                         "Provider 返回了无法拆分的模型用量，跳过 UsageRecord",
                         extra={"provider": usage_metrics.provider, "run_id": str(run_id)},
                     )
+                # 立即向客户端上报本步 token 计数；费用由 CostReconciler 异步补齐后
+                # 再发一条 cost_status=final 的 usage_recorded 事件。
+                # 计费事件只走事件流，不写检索索引（非会话内容）。
+                usage_event = AgentEvent.create(
+                    tenant_id=tenant_id,
+                    session_id=session_id,
+                    event_type=EventType.USAGE_RECORDED,
+                    task_id=task_id,
+                    step_index=step_index,
+                    correlation_id=correlation_id,
+                    payload={
+                        "cost_status": "pending",
+                        "model_id": str(model_config.get("model", "unknown")),
+                        "input_tokens": usage_metrics.input_tokens,
+                        "output_tokens": usage_metrics.output_tokens,
+                        "total_tokens": usage_metrics.total_tokens,
+                        "cost_micro_usd": None,
+                        "currency": "USD",
+                        "new_api_request_id": request_id,
+                    },
+                )
+                await u.events.append(usage_event)
             if lease_check is not None:
                 await lease_check()
             await u.commit()

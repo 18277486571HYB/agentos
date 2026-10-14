@@ -10,13 +10,12 @@
 from __future__ import annotations
 
 import json
-import uuid
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 
 import asyncpg  # type: ignore[import-untyped]
 
-from agentos.domain.usage import UsageCategory, UsageRecord
+from agentos.domain.usage import CostReconciliationItem, UsageRecord
 
 _SQL_DIR = Path(__file__).parent / "sql"
 
@@ -28,6 +27,7 @@ def _load_sql(name: str) -> str:
 _SQL_INSERT = _load_sql("usage_insert.sql")
 _SQL_SUM_TOKENS = _load_sql("usage_sum_tokens.sql")
 _SQL_SUM_TOOL_CALLS = _load_sql("usage_sum_tool_calls.sql")
+_SQL_COST_PENDING = _load_sql("usage_cost_pending.sql")
 
 
 class PostgresUsageRepository:
@@ -79,3 +79,23 @@ class PostgresUsageRepository:
             return 0
         return int(row["total_tool_calls"])
 
+    async def list_pending_cost(self, *, limit: int) -> list[CostReconciliationItem]:
+        """列出「已结算 token、尚未写入 llm_cost」的模型调用（按发生时间升序）。"""
+        rows = await self._conn.fetch(_SQL_COST_PENDING, limit)
+        return [
+            CostReconciliationItem(
+                tenant_id=row["tenant_id"],
+                agent_id=row["agent_id"],
+                session_id=row["session_id"],
+                task_id=row["task_id"],
+                run_id=row["run_id"],
+                model_id=row["model_id"],
+                correlation_id=row["correlation_id"],
+                step_index=row["step_index"],
+                input_tokens=int(row["input_tokens"]),
+                output_tokens=int(row["output_tokens"]),
+                total_tokens=int(row["total_tokens"]),
+                request_id=row["request_id"],
+            )
+            for row in rows
+        ]

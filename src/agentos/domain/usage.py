@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
@@ -18,11 +18,12 @@ from typing import Any
 class UsageCategory(StrEnum):
     """用量类别，决定计费规则和配额检查维度。"""
 
-    LLM_INPUT_TOKENS = "llm_input_tokens"      # 模型输入 token
-    LLM_OUTPUT_TOKENS = "llm_output_tokens"    # 模型输出 token
-    TOOL_CALL = "tool_call"                    # 工具调用次数
-    CAPABILITY_UNIT = "capability_unit"        # 能力单元（如图片生成张数）
-    STORAGE_BYTES = "storage_bytes"            # 存储用量（字节）
+    LLM_INPUT_TOKENS = "llm_input_tokens"  # 模型输入 token
+    LLM_OUTPUT_TOKENS = "llm_output_tokens"  # 模型输出 token
+    LLM_COST = "llm_cost"  # 一次模型调用的权威费用（微美元），quantity=1
+    TOOL_CALL = "tool_call"  # 工具调用次数
+    CAPABILITY_UNIT = "capability_unit"  # 能力单元（如图片生成张数）
+    STORAGE_BYTES = "storage_bytes"  # 存储用量（字节）
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,13 +38,13 @@ class UsageRecord:
 
     id: uuid.UUID
     tenant_id: str
-    agent_id: str            # 产生用量的 Agent slug 或 ID
+    agent_id: str  # 产生用量的 Agent slug 或 ID
     session_id: uuid.UUID | None
     task_id: uuid.UUID | None
     run_id: uuid.UUID | None
     category: UsageCategory
-    quantity: int            # 用量数值（token 数、调用次数、字节数等），必须 >= 0
-    model_id: str | None     # 产生用量的模型 ID；非模型用量时为 None
+    quantity: int  # 用量数值（token 数、调用次数、字节数等），必须 >= 0
+    model_id: str | None  # 产生用量的模型 ID；非模型用量时为 None
     unit_cost_micro_usd: int  # 单位成本（微美元），0 表示未计费；不含外部 API 密钥信息
     correlation_id: str | None
     metadata: dict[str, Any]
@@ -94,3 +95,25 @@ class UsageRecord:
     def total_cost_micro_usd(self) -> int:
         """本次记录的总成本（微美元）= quantity × unit_cost_micro_usd。"""
         return self.quantity * self.unit_cost_micro_usd
+
+
+@dataclass(frozen=True, slots=True)
+class CostReconciliationItem:
+    """一次「已结算 token、尚未结算费用」的模型调用，供成本对账任务使用。
+
+    correlation_id 为模型调用的计费事实键（形如 model:<run_id>:step:<n>）；
+    request_id 是 New API 返回的 X-Oneapi-Request-Id，用于回查权威费用。
+    """
+
+    tenant_id: str
+    agent_id: str
+    session_id: uuid.UUID | None
+    task_id: uuid.UUID | None
+    run_id: uuid.UUID | None
+    model_id: str | None
+    correlation_id: str
+    step_index: int | None
+    input_tokens: int
+    output_tokens: int
+    total_tokens: int
+    request_id: str | None

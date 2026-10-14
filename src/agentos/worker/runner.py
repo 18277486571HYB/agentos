@@ -23,6 +23,7 @@ from agentos.bootstrap.config import AppConfig
 from agentos.domain.event import AgentEvent
 from agentos.domain.ports import UnitOfWork
 from agentos.infrastructure.postgres.unit_of_work import PostgresUnitOfWork
+from agentos.worker.cost_reconciler import CostReconciler
 from agentos.worker.event_index_consumer import (
     INDEX_QUEUE_NAME,
     INDEX_ROUTING_KEY,
@@ -92,6 +93,7 @@ async def run_worker(config: AppConfig) -> None:
     index_consumer: EventIndexConsumer | None = None
     outbox_relay: OutboxRelay | None = None
     recovery_scanner: RecoveryScanner | None = None
+    cost_reconciler: CostReconciler | None = None
     background_tasks: list[asyncio.Task[Any]] = []
 
     try:
@@ -168,6 +170,12 @@ async def run_worker(config: AppConfig) -> None:
             default_settings=settings_defaults.snapshot(DEFAULT_CATALOG),
         )
 
+        cost_reconciler = _build_cost_reconciler(
+            config,
+            typed_uow_factory=typed_uow_factory,
+            http_client=http_client,
+        )
+
         lease_repo = LeaseRepository(pool)
         outbox_relay = OutboxRelay(
             pool,
@@ -215,6 +223,10 @@ async def run_worker(config: AppConfig) -> None:
                 asyncio.create_task(task_consumer.run_forever(), name="task-consumer"),
             ]
         )
+        if cost_reconciler is not None:
+            background_tasks.append(
+                asyncio.create_task(cost_reconciler.run_forever(), name="cost-reconciler")
+            )
         if index_consumer is not None:
             background_tasks.append(
                 asyncio.create_task(index_consumer.run_forever(), name="event-index-consumer")
@@ -249,6 +261,8 @@ async def run_worker(config: AppConfig) -> None:
             task_consumer.stop()
         if index_consumer is not None:
             index_consumer.stop()
+        if cost_reconciler is not None:
+            cost_reconciler.stop()
         # 失效订阅是无限循环，必须先取消再 gather，否则会占满整个关闭超时。
         if settings_listen_task is not None:
             settings_listen_task.cancel()
@@ -337,6 +351,33 @@ def _build_task_loop_runner(
     )
     runner.set_context_engine_factory(context_engine_factory)
     return runner
+
+
+def _build_cost_reconciler(
+    config: AppConfig,
+    *,
+    typed_uow_factory: Callable[[], UnitOfWork],
+    http_client: Any,
+) -> CostReconciler | None:
+    """按配置装配成本对账任务；未配置 PAT 时返回 None（关闭对账）。"""
+    if not config.new_api_pat.strip():
+        LOGGER.info("未配置 AGENTOS_NEW_API_PAT，成本对账已关闭")
+        return None
+    from agentos.infrastructure.http.new_api_client import NewApiClient
+    from agentos.infrastructure.http.new_api_log_cost_lookup import NewApiLogCostLookup
+
+    client = NewApiClient(
+        base_url=config.new_api_site_base_url,
+        api_key=config.new_api_pat,
+        http_client=http_client,
+        timeout_seconds=config.new_api_timeout_seconds,
+    )
+    lookup = NewApiLogCostLookup(client, quota_per_unit=config.new_api_quota_per_unit)
+    return CostReconciler(
+        uow_factory=typed_uow_factory,
+        cost_lookup=lookup,
+        interval_seconds=config.cost_reconciliation_interval_seconds,
+    )
 
 
 def _build_settings_resolver(pool: asyncpg.Pool, defaults: SettingsDefaults) -> Any:

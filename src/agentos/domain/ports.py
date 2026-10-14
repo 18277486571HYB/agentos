@@ -25,7 +25,7 @@ from agentos.domain.session import Session
 from agentos.domain.task import RecoveryClaim, Task, TaskStatus
 from agentos.domain.tenant import Tenant
 from agentos.domain.tool import Tool
-from agentos.domain.usage import UsageRecord
+from agentos.domain.usage import CostReconciliationItem, UsageRecord
 
 # ──────────────────────────────────────────────
 # 基础工具 Port
@@ -258,6 +258,10 @@ class UsageRepository(Protocol):
         """统计租户在给定时间之后的工具调用累计次数，用于配额检查。"""
         ...
 
+    async def list_pending_cost(self, *, limit: int) -> list[CostReconciliationItem]:
+        """列出「已结算 token、尚未写入 llm_cost」的模型调用，供成本对账。"""
+        ...
+
 
 @runtime_checkable
 class PluginRepository(Protocol):
@@ -426,6 +430,7 @@ class ModelGateway(Protocol):
     ) -> AsyncIterator[str]:
         """流式推理，返回 AsyncIterator[str]（token 级 delta）。"""
         ...
+
     async def stream_complete_response(
         self,
         *,
