@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import uuid
@@ -61,6 +62,7 @@ class NewApiModelAdapter(ProviderAdapter):
                 "new_api",
                 operation_id,
                 retryable=exc.retryable,
+                status_code=exc.status_code or None,
             ) from exc
         return self._parse_response(
             body,
@@ -101,7 +103,10 @@ class NewApiModelAdapter(ProviderAdapter):
         except NewApiError as exc:
             LOGGER.warning("New API chat stream failed", extra={"operation_id": operation_id})
             raise ExternalDependencyError(
-                "new_api_stream", operation_id, retryable=exc.retryable
+                "new_api_stream",
+                operation_id,
+                retryable=exc.retryable,
+                status_code=exc.status_code or None,
             ) from exc
 
     async def stream_complete_response(
@@ -167,7 +172,10 @@ class NewApiModelAdapter(ProviderAdapter):
         except NewApiError as exc:
             LOGGER.warning("New API chat stream failed", extra={"operation_id": operation_id})
             raise ExternalDependencyError(
-                "new_api_stream", operation_id, retryable=exc.retryable
+                "new_api_stream",
+                operation_id,
+                retryable=exc.retryable,
+                status_code=exc.status_code or None,
             ) from exc
         raw_calls = [calls[index] for index in sorted(calls)]
         parsed_calls = tuple(
@@ -254,8 +262,24 @@ class NewApiModelAdapter(ProviderAdapter):
     def _message_to_payload(message: ModelMessage) -> dict[str, Any]:
         result: dict[str, Any] = {
             "role": message.role.value,
-            "content": message.content,
         }
+        if message.images:
+            # 多模态消息：文本 + image_url 内容块。channels 不支持时会返回 4xx，
+            # 由上层去掉附件重试，并提示模型改用 document.read_attachment。
+            parts: list[dict[str, Any]] = []
+            if message.content:
+                parts.append({"type": "text", "text": message.content})
+            for image in message.images:
+                encoded = base64.b64encode(image.content).decode("ascii")
+                parts.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{image.mime_type};base64,{encoded}"},
+                    }
+                )
+            result["content"] = parts
+        else:
+            result["content"] = message.content
         if message.tool_call_id:
             result["tool_call_id"] = message.tool_call_id
         if message.tool_calls:

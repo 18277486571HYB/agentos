@@ -2,6 +2,10 @@
 
 所有函数通过 @register_tool 装饰器注册，
 bootstrap_builtin_plugins() 调用 register_all_builtin_tools() 后即可使用。
+
+工具签名统一为 ``fn(args, ctx)``：args 是模型给出的参数，ctx 是执行器注入的
+受信任上下文（租户/会话/任务 + 附件解析器）。读取用户上传文件的工具必须
+通过 ctx.attachment_resolver 解析，绝不接受模型直接给出的物理路径或 base64。
 """
 
 from __future__ import annotations
@@ -13,63 +17,119 @@ import uuid as uuid_mod
 from datetime import UTC, datetime
 from typing import Any
 
+from agentos.capability.attachment_catalog import DEFAULT_CATALOG
 from agentos.infrastructure.tools.inprocess_executor import register_tool
+from agentos.infrastructure.tools.tool_context import ToolInvocationContext
+
+_ATTACHMENT_ONLY_NOTE = (
+    "[错误] 该版本 document.read_text 不再接受 content_base64。"
+    "请在消息的附件清单中找到 attachment_id，改用 document.read_attachment 工具，"
+    "参数为 {'attachment_id': '<附件ID>', 'max_chars': 20000}。"
+)
 
 
 # ── 文档工具 ───────────────────────────────────────────────────────────────
 
+
+@register_tool("document.read_attachment")
+async def document_read_attachment(args: dict[str, Any], ctx: ToolInvocationContext) -> str:
+    """通过受信任的附件解析器读取用户上传的文档文本。
+
+    模型只提供 attachment_id；租户/会话/任务由执行器注入，解析器据此做归属校验，
+    防止读取其他租户或其他会话的附件。文件字节不经过模型。
+    """
+    return await _read_attachment_text(args, ctx)
+
+
 @register_tool("document.read_text")
-async def document_read_text(args: dict[str, Any]) -> str:
-    """从 base64 编码内容读取文档文本。"""
-    content_b64 = str(args.get("content_base64", ""))
-    file_type = str(args.get("file_type", "txt")).lower()
-    max_chars = int(args.get("max_chars", 10000))
+async def document_read_text(args: dict[str, Any], ctx: ToolInvocationContext) -> str:
+    """从已上传附件读取文档文本（兼容入口）。
 
-    raw = base64.b64decode(content_b64)
+    仅接受 attachment_id；历史 content_base64 内联模式已停用，避免大文档进入模型上下文。
+    """
+    if args.get("attachment_id"):
+        # 统一转发到按附件读取的实现（模型误用旧名时仍可工作）。
+        return await _read_attachment_text(args, ctx)
+    return _ATTACHMENT_ONLY_NOTE
 
-    if file_type == "txt" or file_type == "md":
-        text = raw.decode("utf-8", errors="replace")
-    elif file_type == "pdf":
-        text = _extract_pdf_text(raw)
-    elif file_type == "docx":
-        text = _extract_docx_text(raw)
-    else:
-        text = raw.decode("utf-8", errors="replace")
 
+async def _read_attachment_text(args: dict[str, Any], ctx: ToolInvocationContext) -> str:
+    attachment_id = str(args.get("attachment_id", "")).strip()
+    max_chars = int(args.get("max_chars", 20000))
+    if not attachment_id:
+        return "[错误] 缺少 attachment_id 参数；请使用附件清单中的附件 ID。"
+    if ctx.attachment_resolver is None:
+        return "[错误] 本次任务未携带任何附件，无法读取。请确认消息是否附带了文件。"
+    if ctx.session_id is None:
+        return "[错误] 缺少会话上下文，无法读取附件。"
+    try:
+        resolved = await ctx.attachment_resolver.read_attachment(
+            tenant_id=ctx.tenant_id,
+            session_id=ctx.session_id,
+            task_id=ctx.task_id,
+            attachment_id=attachment_id,
+        )
+    except Exception as exc:  # 解析器失败需给模型可读原因，便于修正而非静默失败
+        return f"[错误] 无法读取附件 {attachment_id}：{exc}"
+
+    text = _extract_text(resolved.content, resolved.extension)
     if len(text) > max_chars:
         text = text[:max_chars] + f"\n...(已截断，原文 {len(text)} 字符)"
     return text
 
 
+def _extract_text(raw: bytes, file_type: str) -> str:
+    file_type = (file_type or "").lstrip(".").lower()
+    if DEFAULT_CATALOG.is_image(file_type):
+        # 图片无法作为文本读取。不返回乱码，明确告知模型此工具读不了图片，
+        # 让它据此向用户说明或另作处理（图片本身已随消息原生发送）。
+        return (
+            "[错误] 该附件是图片，document.read_attachment 只能读取文档文本，无法解析图片内容。"
+            "图片已随消息原生发送；若你无法查看，请直接向用户说明当前模型无法查看该图片。"
+        )
+    if file_type in {"txt", "md", ""}:
+        return raw.decode("utf-8", errors="replace")
+    if file_type == "pdf":
+        return _extract_pdf_text(raw)
+    if file_type in {"docx", "doc"}:
+        return _extract_docx_text(raw)
+    return raw.decode("utf-8", errors="replace")
+
+
 def _extract_pdf_text(raw: bytes) -> str:
     try:
-        import pypdf  # type: ignore[import-untyped]
         import io
+
+        import pypdf  # type: ignore[import-untyped]
+
         reader = pypdf.PdfReader(io.BytesIO(raw))
         pages = [page.extract_text() or "" for page in reader.pages]
         return "\n\n".join(pages)
     except ImportError:
-        return "[PDF 文本提取需要安装 pypdf：uv add pypdf]"
+        return "[PDF 文本提取需要安装 pypdf：uv add --optional document pypdf]"
     except Exception as exc:
         return f"[PDF 解析失败：{exc}]"
 
 
 def _extract_docx_text(raw: bytes) -> str:
     try:
-        import docx  # type: ignore[import-untyped]
         import io
+
+        import docx  # type: ignore[import-untyped]
+
         doc = docx.Document(io.BytesIO(raw))
         paragraphs = [p.text for p in doc.paragraphs if p.text.strip()]
         return "\n\n".join(paragraphs)
     except ImportError:
-        return "[DOCX 文本提取需要安装 python-docx：uv add python-docx]"
+        return "[DOCX 文本提取需要安装 python-docx：uv add --optional document python-docx]"
     except Exception as exc:
         return f"[DOCX 解析失败：{exc}]"
 
 
 @register_tool("document.chunk_text")
-async def document_chunk_text(args: dict[str, Any]) -> str:
+async def document_chunk_text(args: dict[str, Any], ctx: ToolInvocationContext) -> str:
     """将文本切分为固定大小的块（含重叠）。"""
+    del ctx
     text = str(args.get("text", ""))
     chunk_size = int(args.get("chunk_size", 500))
     overlap = int(args.get("overlap", 50))
@@ -88,8 +148,9 @@ async def document_chunk_text(args: dict[str, Any]) -> str:
 
 
 @register_tool("document.extract_json")
-async def document_extract_json(args: dict[str, Any]) -> str:
+async def document_extract_json(args: dict[str, Any], ctx: ToolInvocationContext) -> str:
     """从文本中提取第一个 JSON 对象或数组。"""
+    del ctx
     text = str(args.get("text", ""))
     match = re.search(r"(\{[\s\S]*\}|\[[\s\S]*\])", text)
     if not match:
@@ -103,24 +164,29 @@ async def document_extract_json(args: dict[str, Any]) -> str:
 
 # ── 文本处理工具 ──────────────────────────────────────────────────────────
 
+
 @register_tool("text.truncate")
-async def text_truncate(args: dict[str, Any]) -> str:
+async def text_truncate(args: dict[str, Any], ctx: ToolInvocationContext) -> str:
     """截断文本到指定字符数，在句子边界处截断。"""
+    del ctx
     text = str(args.get("text", ""))
     max_chars = int(args.get("max_chars", 500))
     if len(text) <= max_chars:
         return text
     # 尝试在句子边界截断
     truncated = text[:max_chars]
-    last_period = max(truncated.rfind("。"), truncated.rfind("."), truncated.rfind("！"), truncated.rfind("!"))
+    last_period = max(
+        truncated.rfind("。"), truncated.rfind("."), truncated.rfind("！"), truncated.rfind("!")
+    )
     if last_period > max_chars * 0.7:
-        return truncated[:last_period + 1]
+        return truncated[: last_period + 1]
     return truncated + "..."
 
 
 @register_tool("text.format_json")
-async def text_format_json(args: dict[str, Any]) -> str:
+async def text_format_json(args: dict[str, Any], ctx: ToolInvocationContext) -> str:
     """美化格式化 JSON 字符串。"""
+    del ctx
     json_str = str(args.get("json_str", ""))
     try:
         parsed = json.loads(json_str)
@@ -130,8 +196,9 @@ async def text_format_json(args: dict[str, Any]) -> str:
 
 
 @register_tool("text.markdown_to_text")
-async def text_markdown_to_text(args: dict[str, Any]) -> str:
+async def text_markdown_to_text(args: dict[str, Any], ctx: ToolInvocationContext) -> str:
     """将 Markdown 转换为纯文本（去除格式符号）。"""
+    del ctx
     text = str(args.get("markdown", ""))
     # 移除标题符号
     text = re.sub(r"^#{1,6}\s+", "", text, flags=re.MULTILINE)
@@ -152,14 +219,17 @@ async def text_markdown_to_text(args: dict[str, Any]) -> str:
 
 # ── 系统工具 ──────────────────────────────────────────────────────────────
 
+
 @register_tool("system.current_time")
-async def system_current_time(args: dict[str, Any]) -> str:
+async def system_current_time(args: dict[str, Any], ctx: ToolInvocationContext) -> str:
     """返回当前时间（ISO 8601 格式）。"""
+    del ctx
     tz_name = str(args.get("timezone", "UTC"))
     now = datetime.now(UTC)
     if tz_name != "UTC":
         try:
             from zoneinfo import ZoneInfo
+
             now = now.astimezone(ZoneInfo(tz_name))
         except Exception:
             pass
@@ -167,21 +237,24 @@ async def system_current_time(args: dict[str, Any]) -> str:
 
 
 @register_tool("system.generate_uuid")
-async def system_generate_uuid(args: dict[str, Any]) -> str:
+async def system_generate_uuid(args: dict[str, Any], ctx: ToolInvocationContext) -> str:
     """生成一个新的 UUID v4。"""
+    del args, ctx
     return str(uuid_mod.uuid4())
 
 
 @register_tool("system.base64_encode")
-async def system_base64_encode(args: dict[str, Any]) -> str:
+async def system_base64_encode(args: dict[str, Any], ctx: ToolInvocationContext) -> str:
     """将文本编码为 base64。"""
+    del ctx
     text = str(args.get("text", ""))
     return base64.b64encode(text.encode("utf-8")).decode("ascii")
 
 
 @register_tool("system.base64_decode")
-async def system_base64_decode(args: dict[str, Any]) -> str:
+async def system_base64_decode(args: dict[str, Any], ctx: ToolInvocationContext) -> str:
     """将 base64 解码为 UTF-8 文本。"""
+    del ctx
     encoded = str(args.get("encoded", ""))
     try:
         return base64.b64decode(encoded).decode("utf-8")

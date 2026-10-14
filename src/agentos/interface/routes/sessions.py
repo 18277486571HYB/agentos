@@ -15,14 +15,20 @@ import uuid
 from collections.abc import AsyncIterator
 from typing import Annotated, Any, cast
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
 
-from agentos.domain.errors import ConflictError, NotFoundError
+from agentos.capability.attachment_catalog import DEFAULT_CATALOG
+from agentos.domain.errors import (
+    ConflictError,
+    InvalidArgumentError,
+    NotFoundError,
+)
+from agentos.domain.inline_attachment import InlineAttachment
+from agentos.domain.ports_settings import SettingsResolver, SettingsSnapshot
 from agentos.interface.dto import (
     CreateSessionRequest,
     SessionResponse,
-    SubmitTaskRequest,
     TaskResponse,
 )
 from agentos.security.ports import Principal
@@ -43,7 +49,7 @@ async def get_principal(request: Request) -> Principal:
     auth_header = request.headers.get("Authorization", "")
     if not auth_header.startswith("Bearer "):
         raise AuthenticationError("缺少 Authorization: Bearer <token> 请求头")
-    token = auth_header[len("Bearer "):]
+    token = auth_header[len("Bearer ") :]
     verifier = request.app.state.container.token_verifier
     return await verifier.verify(token)
 
@@ -72,6 +78,110 @@ def _get_task_svc(request: Request):  # type: ignore[return]
     if uow_factory is None:
         raise HTTPException(status_code=503, detail="数据库连接尚未就绪，请稍后重试")
     return TaskApplicationService(uow_factory())
+
+
+# 附件随任务内联传递，不落盘；是否接受某类型/大小由本租户的 Settings 决定，
+# 而 Settings 的值域上界是代码内 Catalog。路由只做准入校验，不存储。
+
+# multipart 边界、字段名与头部带来的额外字节；用于 Content-Length 粗筛时留出余量。
+_MULTIPART_OVERHEAD_BYTES = 64 * 1024
+
+
+def _attachment_extension(name: str) -> str:
+    cleaned = (name or "").strip().lower()
+    if "." not in cleaned:
+        return ""
+    return cleaned.rsplit(".", 1)[1]
+
+
+def _describe_allowed(extensions: frozenset[str]) -> str:
+    """把允许的扩展名整理成可读文案（排序后以「、」连接）。"""
+    return "、".join(sorted(extensions)) if extensions else "（无）"
+
+
+async def _build_inline_attachments(
+    request: Request,
+    tenant_id: str,
+    files: list[UploadFile] | None,
+) -> list[InlineAttachment]:
+    """读取 multipart 文件并构造内联附件；逐文件校验扩展名与大小。
+
+    准入依据是本租户解析后的设置：扩展名须在其 allowed_extensions 内，且文件
+    不超过其 max_bytes。请求体整体大小在读取前用 Content-Length 预估，避免先
+    把超大文件读进内存再判超限（OOM 风险）。
+    """
+    if not files:
+        return []
+    resolver = cast(
+        SettingsResolver | None,
+        getattr(request.app.state.container, "settings_resolver", None),
+    )
+    settings: SettingsSnapshot = (
+        await resolver.resolve(tenant_id) if resolver is not None else _fallback_settings(request)
+    )
+    max_bytes = settings.max_bytes
+    allowed = settings.allowed_extensions
+
+    # 读取前先按 Content-Length 粗筛：单请求体超过「上限 + 余量」直接拒绝。
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            declared = int(content_length)
+        except ValueError:
+            declared = 0
+        if declared > max_bytes + _MULTIPART_OVERHEAD_BYTES:
+            raise InvalidArgumentError(
+                f"请求体过大（约 {declared} 字节），单文件上限为 {max_bytes} 字节"
+            )
+
+    attachments: list[InlineAttachment] = []
+    for file in files:
+        display_name = file.filename or "attachment.bin"
+        # UploadFile.size 由 Starlette 在解析时给出；先据此拒绝，避免整块读入内存。
+        declared_size = getattr(file, "size", None)
+        if isinstance(declared_size, int) and declared_size > max_bytes:
+            raise InvalidArgumentError(f"文件 {display_name} 超过大小上限（{max_bytes} 字节）")
+        content = await file.read(max_bytes + 1)
+        if not content:
+            raise InvalidArgumentError(f"文件 {display_name} 为空")
+        if len(content) > max_bytes:
+            raise InvalidArgumentError(f"文件 {display_name} 超过大小上限（{max_bytes} 字节）")
+        extension = _attachment_extension(display_name)
+        if extension not in allowed:
+            raise InvalidArgumentError(
+                f"文件 {display_name} 类型不支持；当前允许的扩展名：{_describe_allowed(allowed)}"
+            )
+        attachments.append(
+            InlineAttachment(
+                attachment_id=uuid.uuid4().hex,
+                display_name=display_name,
+                extension=extension,
+                content=content,
+            )
+        )
+    return attachments
+
+
+def _fallback_settings(request: Request) -> SettingsSnapshot:
+    """设置系统未就绪时的兜底：优先用容器注入的文件默认（来自 .env）。
+
+    容器在启动阶段注入 settings_defaults；缺失时回落到代码默认（Catalog 全集、
+    20 MiB、开启原生图片）。这样数据库数据丢失也能由文件层兜底。
+    """
+    container = request.app.state.container
+    defaults = getattr(container, "settings_defaults", None)
+    if defaults is not None:
+        return cast(SettingsSnapshot, defaults)
+    from agentos.application.settings_registry import (
+        DEFAULT_ATTACHMENT_MAX_BYTES,
+        SettingsDefaults,
+    )
+
+    return SettingsDefaults(
+        max_bytes=DEFAULT_ATTACHMENT_MAX_BYTES,
+        allowed_extensions=None,
+        native_images_enabled=True,
+    ).snapshot(DEFAULT_CATALOG)
 
 
 # ---------------------------------------------------------------------------
@@ -128,9 +238,7 @@ async def get_session(
 ) -> SessionResponse:
     svc = _get_session_svc(request)
     try:
-        session = await svc.get_session(
-            tenant_id=principal.tenant_id, session_id=session_id
-        )
+        session = await svc.get_session(tenant_id=principal.tenant_id, session_id=session_id)
     except NotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return SessionResponse.from_domain(session)
@@ -146,7 +254,11 @@ async def get_session(
     status_code=202,
     summary="提交 Task",
     description=(
-        "向 Session 提交一条任务消息，立即返回 `pending` 状态的 Task。\n\n"
+        "向 Session 提交一条任务消息（multipart/form-data），立即返回 `pending` 状态的 Task。\n\n"
+        "- `input_message`：文本消息（可选，与文件至少提供其一）。\n"
+        "- `files`：可重复的文件字段，支持文档（docx / doc / pdf / txt / md）"
+        "与图片（png / jpg / jpeg / gif / webp）。图片随消息原生发送，文档由模型调用工具读取。\n"
+        "- 附件随任务内联传递，不在服务端存储；执行结束即释放。\n"
         "- Session 须处于 `idle` 状态，否则返回 409。\n"
         "- 使用返回的 `task.id` 通过 SSE 接口订阅执行事件。"
     ),
@@ -154,19 +266,29 @@ async def get_session(
 )
 async def submit_task(
     session_id: uuid.UUID,
-    body: SubmitTaskRequest,
     principal: PrincipalDep,
     request: Request,
+    input_message: Annotated[str, Form(description="用户输入消息内容")] = "",
+    files: Annotated[
+        list[UploadFile] | None, File(description="随任务提交的文档文件，可多个")
+    ] = None,
 ) -> TaskResponse:
     svc = _get_task_svc(request)
+    text = (input_message or "").strip()
     try:
+        attachments = await _build_inline_attachments(request, principal.tenant_id, files)
+        if not text and not attachments:
+            raise InvalidArgumentError("input_message 与文件不能同时为空")
         task = await svc.submit_task(
             tenant_id=principal.tenant_id,
             session_id=session_id,
-            input_message=body.input_message,
+            input_message=text or "请分析这些文档",
+            attachments=attachments,
         )
     except NotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except InvalidArgumentError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except ConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return TaskResponse.from_domain(task)
@@ -212,9 +334,7 @@ async def cancel_task(
 ) -> TaskResponse:
     svc = _get_task_svc(request)
     try:
-        task = await svc.cancel_task(
-            tenant_id=principal.tenant_id, task_id=task_id
-        )
+        task = await svc.cancel_task(tenant_id=principal.tenant_id, task_id=task_id)
     except NotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ConflictError as exc:
@@ -268,7 +388,7 @@ async def _event_stream(
             after_sequence=current_seq,
         )
     except NotFoundError:
-        yield "event: error\ndata: {\"code\": \"NOT_FOUND\", \"message\": \"Session 不存在\"}\n\n"
+        yield 'event: error\ndata: {"code": "NOT_FOUND", "message": "Session 不存在"}\n\n'
         return
 
     for event in events:

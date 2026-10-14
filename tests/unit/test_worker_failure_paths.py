@@ -50,6 +50,37 @@ def _new_runner(
     )
 
 
+def test_settings_snapshot_prefers_injected_file_default() -> None:
+    """设置解析器缺失时，回落组合根注入的文件默认；未注入时用代码默认。"""
+    from agentos.capability.attachment_catalog import DEFAULT_CATALOG
+    from agentos.domain.ports_settings import SettingsSnapshot
+
+    injected = SettingsSnapshot(
+        max_bytes=4096,
+        allowed_extensions=frozenset({"txt"}),
+        native_images_enabled=False,
+    )
+    runner = cast(
+        Any,
+        TaskLoopRunner(
+            uow_factory=object(),
+            model_gateway=object(),
+            tool_executor=object(),
+            worker_id="w",
+            default_settings=injected,
+        ),
+    )
+    assert runner._settings_snapshot() is injected
+
+    # 未注入时回落到代码默认：Catalog 全集、开启原生图片。
+    bare = _new_runner(
+        worker_id="w", uow_factory=object(), model_gateway=object(), tool_executor=object()
+    )
+    fallback = bare._settings_snapshot()
+    assert fallback.allowed_extensions == DEFAULT_CATALOG.extensions()
+    assert fallback.native_images_enabled is True
+
+
 class _LeaseRepository:
     def __init__(self, *, error: Exception | None = None) -> None:
         self.error = error

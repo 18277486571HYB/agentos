@@ -38,16 +38,46 @@ _BUILTIN_PLUGINS = [
         "entry_endpoint": "inprocess://document",
         "tools": [
             {
-                "name": "document.read_text",
-                "description": "读取文档文本内容（支持 PDF、DOCX、TXT、Markdown）",
+                "name": "document.read_attachment",
+                "description": (
+                    "读取本次会话已上传文档附件的文本内容。"
+                    "参数 attachment_id 来自用户消息里的附件清单；"
+                    "支持 docx / pdf / txt / md。分析文档内容前必须先调用本工具。"
+                ),
                 "input_schema": {
                     "type": "object",
                     "properties": {
-                        "content_base64": {"type": "string", "description": "文档内容 base64 编码"},
-                        "file_type": {"type": "string", "enum": ["pdf", "docx", "txt", "md"]},
-                        "max_chars": {"type": "integer", "description": "最大返回字符数，默认 10000"},
+                        "attachment_id": {
+                            "type": "string",
+                            "description": "附件清单中给出的附件 ID（UUID）",
+                        },
+                        "max_chars": {
+                            "type": "integer",
+                            "description": "最大返回字符数，默认 20000",
+                        },
                     },
-                    "required": ["content_base64", "file_type"],
+                    "required": ["attachment_id"],
+                },
+            },
+            {
+                "name": "document.read_text",
+                "description": (
+                    "读取文档文本内容（兼容入口，仅接受 attachment_id，"
+                    "与 document.read_attachment 等价）"
+                ),
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "attachment_id": {
+                            "type": "string",
+                            "description": "附件清单中给出的附件 ID（UUID）",
+                        },
+                        "max_chars": {
+                            "type": "integer",
+                            "description": "最大返回字符数，默认 20000",
+                        },
+                    },
+                    "required": ["attachment_id"],
                 },
             },
             {
@@ -158,7 +188,7 @@ _BUILTIN_PLUGINS = [
 ]
 
 
-async def bootstrap_builtin_plugins(uow_factory: Callable[[], "UnitOfWork"]) -> None:
+async def bootstrap_builtin_plugins(uow_factory: Callable[[], UnitOfWork]) -> None:
     """基座启动时自动预装内置插件（幂等，已安装时跳过）。
 
     通过 uow_factory 注入，不直接依赖基础设施实现，符合 Application 层边界规范。
@@ -175,14 +205,17 @@ async def bootstrap_builtin_plugins(uow_factory: Callable[[], "UnitOfWork"]) -> 
     LOGGER.info("内置插件预装完成，共 %d 个", len(_BUILTIN_PLUGINS))
 
 
-async def _ensure_plugin_installed(uow: "UnitOfWork", plugin_def: dict) -> None:
+async def _ensure_plugin_installed(uow: UnitOfWork, plugin_def: dict) -> None:
     """确保单个内置插件已安装（幂等：已安装时跳过）。"""
     name = plugin_def["name"]
     version = plugin_def["version"]
 
     existing = await uow.plugins.get_by_name_version(name, version, "__platform__")
     if existing is not None and existing.status == PluginStatus.INSTALLED:
-        return  # 已安装，跳过
+        # 插件已安装；但工具 schema 可能在本版本更新（如新增 document.read_attachment），
+        # 逐工具执行幂等 upsert，保证注册表与代码定义一致。
+        await _ensure_tools_registered(uow, plugin_def, version)
+        return
 
     tool_names = [t["name"] for t in plugin_def["tools"]]
     manifest_data = json.dumps(
@@ -221,10 +254,23 @@ async def _ensure_plugin_installed(uow: "UnitOfWork", plugin_def: dict) -> None:
     )
     await uow.plugins.save(plugin)
 
-    # 将 manifest 里每个工具写入 tool_registry（已存在且 ACTIVE 时跳过）
+    await _ensure_tools_registered(uow, plugin_def, version)
+
+    LOGGER.info("内置插件已安装：%s v%s，工具数量：%d", name, version, len(tool_names))
+
+
+async def _ensure_tools_registered(
+    uow: UnitOfWork, plugin_def: dict, version: str
+) -> None:
+    """将插件内每个工具写入 tool_registry（幂等 upsert，schema 变化时更新）。"""
+    now = datetime.now(UTC)
     for tool_def in plugin_def["tools"]:
         existing_tool = await uow.tools.get_by_name(tool_def["name"], "__platform__")
-        if existing_tool is not None and existing_tool.status == ToolStatus.ACTIVE:
+        if (
+            existing_tool is not None
+            and existing_tool.status == ToolStatus.ACTIVE
+            and existing_tool.schema.input_schema == tool_def.get("input_schema", {})
+        ):
             continue
         schema = ToolSchema(
             input_schema=tool_def.get("input_schema", {}),
@@ -232,7 +278,7 @@ async def _ensure_plugin_installed(uow: "UnitOfWork", plugin_def: dict) -> None:
             version=version,
         )
         tool = Tool(
-            id=uuid.uuid4(),
+            id=existing_tool.id if existing_tool is not None else uuid.uuid4(),
             tenant_id="__platform__",
             name=tool_def["name"],
             display_name=tool_def["name"],
@@ -243,141 +289,7 @@ async def _ensure_plugin_installed(uow: "UnitOfWork", plugin_def: dict) -> None:
             schema=schema,
             runtime_endpoint=plugin_def["entry_endpoint"],
             metadata={"builtin": True},
-            created_at=now,
+            created_at=existing_tool.created_at if existing_tool is not None else now,
             updated_at=now,
         )
         await uow.tools.save(tool)
-
-    LOGGER.info("内置插件已安装：%s v%s，工具数量：%d", name, version, len(tool_names))
-
-
-LOGGER = logging.getLogger(__name__)
-
-# 内置插件定义
-_BUILTIN_PLUGINS = [
-    {
-        "name": "com.chatmov.builtin.document",
-        "display_name": "文档处理插件",
-        "version": "1.0.0",
-        "description": "内置文档读取和处理工具，支持 PDF、Word、Excel、Markdown 等格式",
-        "entry_endpoint": "inprocess://document",
-        "tools": [
-            {
-                "name": "document.read_text",
-                "description": "读取文档文本内容（支持 PDF、DOCX、TXT、Markdown）",
-                "input_schema": {
-                    "type": "object",
-                    "properties": {
-                        "content_base64": {"type": "string", "description": "文档内容 base64 编码"},
-                        "file_type": {"type": "string", "enum": ["pdf", "docx", "txt", "md"], "description": "文件类型"},
-                        "max_chars": {"type": "integer", "description": "最大返回字符数，默认 10000"},
-                    },
-                    "required": ["content_base64", "file_type"],
-                },
-            },
-            {
-                "name": "document.chunk_text",
-                "description": "将文本按段落或固定长度切片",
-                "input_schema": {
-                    "type": "object",
-                    "properties": {
-                        "text": {"type": "string"},
-                        "chunk_size": {"type": "integer", "description": "每块最大字符数，默认 500"},
-                        "overlap": {"type": "integer", "description": "相邻块重叠字符数，默认 50"},
-                    },
-                    "required": ["text"],
-                },
-            },
-            {
-                "name": "document.extract_json",
-                "description": "从文本中提取 JSON 结构（正则模式匹配）",
-                "input_schema": {
-                    "type": "object",
-                    "properties": {"text": {"type": "string"}},
-                    "required": ["text"],
-                },
-            },
-        ],
-    },
-    {
-        "name": "com.chatmov.builtin.text",
-        "display_name": "文本处理插件",
-        "version": "1.0.0",
-        "description": "内置文本处理工具，包含格式转换、截断、模板渲染等",
-        "entry_endpoint": "inprocess://text",
-        "tools": [
-            {
-                "name": "text.truncate",
-                "description": "截断文本到指定长度，保留完整句子",
-                "input_schema": {
-                    "type": "object",
-                    "properties": {
-                        "text": {"type": "string"},
-                        "max_chars": {"type": "integer"},
-                    },
-                    "required": ["text", "max_chars"],
-                },
-            },
-            {
-                "name": "text.format_json",
-                "description": "格式化 JSON 字符串（美化输出）",
-                "input_schema": {
-                    "type": "object",
-                    "properties": {"json_str": {"type": "string"}},
-                    "required": ["json_str"],
-                },
-            },
-            {
-                "name": "text.markdown_to_text",
-                "description": "将 Markdown 转换为纯文本（去除格式符号）",
-                "input_schema": {
-                    "type": "object",
-                    "properties": {"markdown": {"type": "string"}},
-                    "required": ["markdown"],
-                },
-            },
-        ],
-    },
-    {
-        "name": "com.chatmov.builtin.system",
-        "display_name": "系统工具插件",
-        "version": "1.0.0",
-        "description": "内置系统工具，包含时间获取、UUID 生成、编解码等",
-        "entry_endpoint": "inprocess://system",
-        "tools": [
-            {
-                "name": "system.current_time",
-                "description": "获取当前 UTC 时间",
-                "input_schema": {
-                    "type": "object",
-                    "properties": {
-                        "timezone": {"type": "string", "description": "时区，如 Asia/Shanghai，默认 UTC"},
-                    },
-                },
-            },
-            {
-                "name": "system.generate_uuid",
-                "description": "生成一个新的 UUID v4",
-                "input_schema": {"type": "object", "properties": {}},
-            },
-            {
-                "name": "system.base64_encode",
-                "description": "将文本编码为 base64",
-                "input_schema": {
-                    "type": "object",
-                    "properties": {"text": {"type": "string"}},
-                    "required": ["text"],
-                },
-            },
-            {
-                "name": "system.base64_decode",
-                "description": "将 base64 解码为文本",
-                "input_schema": {
-                    "type": "object",
-                    "properties": {"encoded": {"type": "string"}},
-                    "required": ["encoded"],
-                },
-            },
-        ],
-    },
-]

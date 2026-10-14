@@ -24,6 +24,7 @@ from agentos.infrastructure.postgres.outbox_repository import PostgresOutboxRepo
 from agentos.infrastructure.postgres.plugin_repository import PostgresPluginRepository
 from agentos.infrastructure.postgres.run_repository import PostgresRunRepository
 from agentos.infrastructure.postgres.session_repository import PostgresSessionRepository
+from agentos.infrastructure.postgres.settings_repository import PostgresSettingsRepository
 from agentos.infrastructure.postgres.task_repository import PostgresTaskRepository
 from agentos.infrastructure.postgres.tenant_repository import PostgresTenantRepository
 from agentos.infrastructure.postgres.tool_repository import PostgresToolRepository
@@ -58,6 +59,7 @@ class PostgresUnitOfWork:
         self.outbox: PostgresOutboxRepository
         self.tools: PostgresToolRepository
         self.plugins: PostgresPluginRepository
+        self.settings: PostgresSettingsRepository
 
     async def __aenter__(self) -> PostgresUnitOfWork:
         self._conn = await self._pool.acquire()
@@ -75,6 +77,7 @@ class PostgresUnitOfWork:
         self.outbox = PostgresOutboxRepository(self._conn)
         self.tools = PostgresToolRepository(self._conn)
         self.plugins = PostgresPluginRepository(self._conn)
+        self.settings = PostgresSettingsRepository(self._conn)
         return self
 
     async def lock_task_lease(

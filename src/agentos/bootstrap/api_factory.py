@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 import uuid
 from collections.abc import AsyncIterator, Callable
@@ -44,6 +46,7 @@ from agentos.interface.routes import health as health_router
 from agentos.interface.routes import plugins as plugins_router
 from agentos.interface.routes import runs as runs_router
 from agentos.interface.routes import sessions as sessions_router
+from agentos.interface.routes import settings as settings_router
 from agentos.security.ports import (
     AuthenticationError,
     AuthorizationError,
@@ -146,6 +149,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     _httpx_client = None
     _es_client = None
     stream_bus = None
+    settings_bus = None
+    settings_listen_task = None
 
     LOGGER.info(
         "AgentOS 启动",
@@ -211,6 +216,49 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             "ContextEngine 工厂已就绪"
         )
 
+        # 可变设置：解析器（带缓存）+ 失效总线 + 应用服务
+        from agentos.application.settings_registry import SettingsDefaults
+        from agentos.application.settings_resolver import CachedSettingsResolver
+        from agentos.application.settings_service import SettingsApplicationService
+        from agentos.capability.attachment_catalog import DEFAULT_CATALOG
+        from agentos.infrastructure.redis_settings_invalidation import (
+            RedisSettingsInvalidationBus,
+        )
+
+        # 文件层默认值由 .env 决定：数据库无对应行时作为有效默认，DB 丢失也可兜底。
+        settings_defaults = SettingsDefaults.from_config(config)
+        descriptors = settings_defaults.descriptors()
+        settings_resolver = CachedSettingsResolver(
+            uow_factory=typed_uow_factory,
+            catalog=DEFAULT_CATALOG,
+            descriptors=descriptors,
+        )
+        settings_bus = None
+        if config.redis_url:
+            settings_bus = RedisSettingsInvalidationBus(config.redis_url, settings_resolver)
+        settings_service = SettingsApplicationService(
+            uow_factory=typed_uow_factory,
+            resolver=settings_resolver,
+            catalog=DEFAULT_CATALOG,
+            invalidation_bus=settings_bus,
+            descriptors=descriptors,
+        )
+        app.state.container = replace(
+            app.state.container,
+            settings_resolver=settings_resolver,
+            settings_invalidation_bus=settings_bus,
+            settings_service=settings_service,
+            settings_defaults=settings_defaults.snapshot(DEFAULT_CATALOG),
+        )
+
+        # 订阅其他进程的设置失效广播（Redis 不可用时静默降级，由 TTL 兜底收敛）
+        settings_listen_task = None
+        if settings_bus is not None:
+            settings_listen_task = asyncio.create_task(
+                settings_bus.listen(), name="settings-invalidation-listen"
+            )
+        LOGGER.info("平台设置系统已就绪")
+
         # 预装内置插件（幂等，已安装时跳过）
         from agentos.bootstrap.builtin_plugins import bootstrap_builtin_plugins
 
@@ -221,6 +269,12 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        if settings_listen_task is not None:
+            settings_listen_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await settings_listen_task
+        if settings_bus is not None:
+            await settings_bus.aclose()
         if stream_bus is not None:
             await stream_bus.aclose()
         if pool is not None:
@@ -273,6 +327,7 @@ def create_app(
     app.include_router(runs_router.router)
     app.include_router(sessions_router.router)
     app.include_router(plugins_router.router)
+    app.include_router(settings_router.router)
 
     app.add_exception_handler(AuthenticationError, handle_authentication_error)  # type: ignore[arg-type]
     app.add_exception_handler(AuthorizationError, handle_authorization_error)  # type: ignore[arg-type]

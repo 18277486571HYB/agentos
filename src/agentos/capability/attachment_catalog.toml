@@ -1,0 +1,40 @@
+# AgentOS 附件目录（Catalog）
+#
+# 这是平台「能够处理什么附件」的唯一代码事实源：随代码发布、不可在运行期修改。
+# 表中每个扩展名都是平台的上界（upper bound）；租户只能通过 Settings 在数据库里
+# 收紧（取子集），永远无法通过配置扩大——「支持某类型」是写代码，不是改配置。
+#
+# 语义：
+# - [document.*]：不进入模型消息，必须由模型调用 document.read_attachment 读取为文本。
+# - [image.*]：可作为原生图片（image_url 内容块）随消息发送，模型可直接查看像素。
+# mime 只用于原生图片的 data URI 与展示；文档 mime 仅作元数据。
+
+[document.docx]
+mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+[document.doc]
+mime = "application/msword"
+
+[document.pdf]
+mime = "application/pdf"
+
+[document.txt]
+mime = "text/plain"
+
+[document.md]
+mime = "text/markdown"
+
+[image.png]
+mime = "image/png"
+
+[image.jpg]
+mime = "image/jpeg"
+
+[image.jpeg]
+mime = "image/jpeg"
+
+[image.gif]
+mime = "image/gif"
+
+[image.webp]
+mime = "image/webp"

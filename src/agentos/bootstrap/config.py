@@ -6,6 +6,8 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+from agentos.capability.attachment_catalog import DEFAULT_CATALOG
+
 _DEFAULT_ENVIRONMENT = "local"
 _DEFAULT_SERVICE_NAME = "agentos"
 _DEFAULT_HOST = "127.0.0.1"
@@ -24,6 +26,7 @@ _DEFAULT_CONTEXT_MAX_TOKENS = 6000
 _DEFAULT_NEW_API_BASE_URL = "http://127.0.0.1:3000/v1"
 _DEFAULT_NEW_API_TIMEOUT_SECONDS = 120.0
 _DEFAULT_REDIS_URL = ""
+_DEFAULT_ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024
 
 
 class ConfigurationError(ValueError):
@@ -74,6 +77,14 @@ class AppConfig:
     context_recent_turns: int = _DEFAULT_CONTEXT_RECENT_TURNS
     context_max_tokens: int = _DEFAULT_CONTEXT_MAX_TOKENS
     compressor_model: str = "claude-sonnet-5"
+    # 附件随任务消息内联传递：以下三项是可变设置（attachment.*）的「文件层默认值」，
+    # 数据库中没有对应行时作为有效默认；Catalog 仍是不可越过的上界。
+    # 上限用于校验 multipart 单文件大小，不做存储。
+    attachment_max_bytes: int = _DEFAULT_ATTACHMENT_MAX_BYTES
+    # 允许的扩展名集合；空元组表示「未配置」，回落到 Catalog 全集。
+    attachment_allowed_extensions: tuple[str, ...] = ()
+    # 是否允许图片走原生多模态通道。
+    attachment_native_images_enabled: bool = True
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> AppConfig:
@@ -173,6 +184,19 @@ class AppConfig:
                 maximum=128000,
             ),
             compressor_model=source.get("AGENTOS_COMPRESSOR_MODEL", "claude-sonnet-5"),
+            attachment_max_bytes=_read_int(
+                source,
+                "AGENTOS_ATTACHMENT_MAX_BYTES",
+                _DEFAULT_ATTACHMENT_MAX_BYTES,
+                minimum=1024,
+                maximum=512 * 1024 * 1024,
+            ),
+            attachment_allowed_extensions=_read_string_set(
+                source, "AGENTOS_ATTACHMENT_ALLOWED_EXTENSIONS"
+            ),
+            attachment_native_images_enabled=_read_bool(
+                source, "AGENTOS_ATTACHMENT_NATIVE_IMAGES_ENABLED", True
+            ),
         )
         config.validate()
         return config
@@ -211,6 +235,13 @@ class AppConfig:
             raise ConfigurationError("AGENTOS_JWT_AUDIENCE must not be empty")
         if self.environment not in {"local", "test"} and not self.es_url.strip():
             raise ConfigurationError("AGENTOS_ES_URL 在非 local/test 环境下必须配置")
+        # 文件层默认也不能扩大平台能力：非空时必须是 Catalog 子集，越界即启动失败。
+        unknown = DEFAULT_CATALOG.unknown_extensions(set(self.attachment_allowed_extensions))
+        if unknown:
+            raise ConfigurationError(
+                "AGENTOS_ATTACHMENT_ALLOWED_EXTENSIONS 含 Catalog 之外的扩展名："
+                f"{'、'.join(unknown)}"
+            )
 
     @property
     def effective_jwks_url(self) -> str:
@@ -232,6 +263,15 @@ def _read_bool(source: Mapping[str, str], name: str, default: bool) -> bool:
     if normalized in {"0", "false", "no", "off"}:
         return False
     raise ConfigurationError(f"{name} must be a boolean")
+
+
+def _read_string_set(source: Mapping[str, str], name: str) -> tuple[str, ...]:
+    """解析逗号分隔的扩展名集合：去点、小写、去重、排序；缺省返回空元组。"""
+    value = source.get(name)
+    if value is None:
+        return ()
+    parts = (item.strip().lstrip(".").lower() for item in value.split(","))
+    return tuple(sorted({item for item in parts if item}))
 
 
 def _read_int(

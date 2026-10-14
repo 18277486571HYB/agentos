@@ -250,6 +250,8 @@ class ExternalDependencyError(AgentOSError):
     """外部服务（模型 API、工具服务、第三方接口）返回错误或不可达。
 
     不包含外部服务的内部错误信息，仅记录服务名和 operation_id。
+    status_code 为上游返回的 HTTP 状态码（无 HTTP 响应时为 None），供调用方
+    区分「请求形态错」（4xx，如模型不接受该输入）与「基础设施错」（5xx/超时）。
     """
 
     def __init__(
@@ -258,6 +260,7 @@ class ExternalDependencyError(AgentOSError):
         operation_id: str | None = None,
         *,
         retryable: bool = True,
+        status_code: int | None = None,
     ) -> None:
         detail = f"（operation_id={operation_id}）" if operation_id else ""
         super().__init__(
@@ -267,6 +270,7 @@ class ExternalDependencyError(AgentOSError):
         )
         self.service_name = service_name
         self.operation_id = operation_id
+        self.status_code = status_code
 
 
 # ──────────────────────────────────────────────

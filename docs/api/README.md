@@ -37,6 +37,7 @@
 | 409 | `RUN_ALREADY_TERMINAL` | 尝试迁移已处于终态的 Run |
 | 409 | `RUN_NOT_ACTIVE` | 向终态 Run 追加步骤 |
 | 409 | `CONFLICT` | 资源冲突（slug 重复、版本号冲突等） |
+| 422 | `INVALID_ARGUMENT` | 请求参数非法（类型错误、值越界、扩展名不被允许等） |
 | 503 | — | 数据库连接尚未就绪 |
 | 500 | `INTERNAL_ERROR` | 服务器未处理异常（详情不对外暴露） |
 
@@ -386,17 +387,82 @@ active → archived
 
 ### POST /v1/sessions/{session_id}/tasks — 提交 Task
 
-向 Session 提交一条任务消息。Session 必须处于 `idle` 状态，否则返回 409。
+向 Session 提交一条任务消息。请求为 `multipart/form-data`。Session 必须处于 `idle` 状态，否则返回 409。
+
+**表单字段**
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `input_message` | 文本，可选 | 用户输入消息。可与文件同时提供，也可只提供其一。 |
+| `files` | 文件，可重复（0..N） | 随任务一起提交的文档。 |
+
+`input_message` 与 `files` 不能同时为空，否则返回 422。文件与任务在同一次请求内提交，AgentOS **不做任何存储**：字节只随执行消息经 Outbox → RabbitMQ 传递到 Worker，在本次 Task 执行期间以内存解析器提供，任务结束即释放。恢复/重试的任务不携带文件字节，若在解析前崩溃被 Recovery 接管，本次会以“附件不可用”失败。
+
+提交期的准入（扩展名与大小）依据本租户解析后的平台设置：扩展名须在该租户的 `attachment.allowed_extensions` 内，且单文件不超过 `attachment.max_bytes`。无租户/全局覆盖时取文件默认（`.env`），租户可在 Catalog 上界之内收紧；详见下文「平台设置接口」。
+
+**响应（202）**：`TaskResponse`，`status` 为 `pending`，`id` 供后续 SSE 订阅使用。
+
+`TASK_CREATED` 事件的 `payload.attachments` 仅为展示用的清单（`[{"name", "size"}]`），不含内容，也不对外暴露附件 ID；模型读取附件时使用的 ID 只存在于执行消息中。
+
+---
+
+### POST /v1/sessions/{session_id}/attachments — 已移除
+
+附件上传接口随“不做存储”一并移除（0.5.0）。改为在提交 Task 时以 `files` 字段随任务内联传送。
+
+---
+
+## 平台设置接口（0.6.0 新增）
+
+运行期可变的平台设置，按租户存储。值域上界是代码内 Catalog（随代码发布、只读）：设置只能取 Catalog 的子集收紧，**不可能借配置扩大平台能力**。解析顺序为 **租户覆盖 → 全局默认（`tenant_id='*'`）→ 文件默认（`.env`）**。`tenant_id` 取自 JWT，与其余接口一致；写入无独立权限码，授权按令牌认证 + 租户范围，且每次写入在同一事务内追加审计记录。
+
+文件默认来自 `.env`（`AGENTOS_ATTACHMENT_MAX_BYTES` / `AGENTOS_ATTACHMENT_ALLOWED_EXTENSIONS` / `AGENTOS_ATTACHMENT_NATIVE_IMAGES_ENABLED`），是数据库数据丢失或全新环境时的兜底层；`.env` 中若出现 Catalog 之外的扩展名，进程启动即失败。
+
+当前可修改的键：
+
+| key | 类型 | 说明 |
+| --- | --- | --- |
+| `attachment.max_bytes` | 整数 | 单附件最大字节数，区间 1 KiB–512 MiB |
+| `attachment.allowed_extensions` | 字符串数组 | 允许的扩展名，须为 Catalog 的非空子集（拒绝时提示不在 Catalog 中的项） |
+| `attachment.native_images_enabled` | 布尔 | 是否允许图片走原生多模态通道 |
+
+### GET /v1/settings — 列出全部设置
+
+**响应（200）**：`SettingResponse[]`。每项标明有效值与来源。
+
+```json
+[
+  {"key": "attachment.max_bytes", "value": 20971520, "source": "default", "version": 0},
+  {"key": "attachment.allowed_extensions", "value": ["docx", "pdf", "txt"], "source": "tenant", "version": 3},
+  {"key": "attachment.native_images_enabled", "value": true, "source": "global", "version": 1}
+]
+```
+
+`source` 为该值的来源层级：`tenant`（本租户覆盖）、`global`（全局默认）、`default`（文件默认，来自 `.env`，此时 `version` 为 0）。
+
+### GET /v1/settings/{key} — 查询单个设置
+
+**响应（200）**：单个 `SettingResponse`。未知 key 返回 404。
+
+### PUT /v1/settings/{key} — 写入设置
 
 **请求体**
 
 ```json
-{
-  "input_message": "帮我生成一个30秒的视频脚本"
-}
+{"value": ["docx", "pdf", "txt"]}
 ```
 
-**响应（202）**：`TaskResponse`，`status` 为 `pending`，`id` 供后续 SSE 订阅使用。
+**请求头**：可选 `If-Match: <version>`。携带当前版本可启用乐观并发校验；版本不匹配时返回 409，客户端须重新 `GET` 后再提交。
+
+**响应（200）**：写入后的 `SettingResponse`（`source` 为 `tenant` 或 `global`，`version` 自增）。
+
+**副作用**：写入与审计在同一事务内提交；成功后失效本进程缓存，并经 Redis 频道广播其他进程失效（另有 60s TTL 兜底）。
+
+| HTTP 状态码 | 触发条件 |
+|------------|---------|
+| 404 | key 不在注册表 |
+| 409 | `If-Match` 版本不匹配（乐观并发冲突） |
+| 422 | 值类型不符、越界，或扩展名不在 Catalog 中（配置不能扩大能力） |
 
 ---
 
@@ -426,6 +492,20 @@ active → archived
 
 `kind` 为 `reasoning` 或 `content`。`stream_start`、`stream_end` 和 `delta_reset` 也使用 `event: delta`，客户端应按 `data.event` 处理：流式失败收到 `delta_reset` 后清除当前未完成文本，最终完整回答仍以 `agent_event` 的 `model_response` 为准。Redis 不可用时，接口自动退化为 EventStore 轮询，任务和最终响应不受影响。
 
+#### `agent_event` 中与工具调用相关的事件
+
+客户端展示“工具调用 → 工具结果 → 最终回答”的过程时，依赖以下事实事件的 payload：
+
+| `event_type` | payload 关键字段 | 说明 |
+|---|---|---|
+| `model_response` | `content`、`reasoning_content`、`tool_calls[]` | 模型一轮完整回复。`tool_calls` 每项为 `{id, type, name, arguments, arguments_json}`；**工具调用的名称与参数只在这里出现** |
+| `tool_result` | `tool_call_id`、`tool_call_index`、`tool_name`、`output` | 内置/远程工具执行成功 |
+| `tool_error` | `tool_call_id`、`tool_call_index`、`tool_name`、`error` | 工具执行失败（含解析失败、附件缺失/已过期、缺依赖） |
+| `task_completed` | `output_message` | 任务终态，最终回答 |
+| `task_failed` | `error` | 任务失败 |
+
+约定：**不存在独立的 `tool_call` SSE 事件**。`EventType.TOOL_CALL` 虽在领域层定义，但运行时不发出。客户端要展示工具调用卡片（名称 + 参数），必须在 `model_response` 的 `tool_calls[]` 里取，并用 `id` 与后续 `tool_result`/`tool_error` 的 `tool_call_id` 配对；`tool_result`/`tool_error` 只携带 `tool_name`，不含参数。
+
 ---
 
 ## 接口变更记录
@@ -435,3 +515,7 @@ active → archived
 | 0.1.0 | 2026-09-27 | 初始版本：健康检查、AgentRun CRUD、AgentStep 创建与列表 |
 | 0.2.0 | 2026-09-27 | 步骤四：新增数据库基础设施（无 API 变更） |
 | 0.3.0 | 2026-09-27 | 步骤五：Agent 管理、AgentVersion 发布、Session、Task、SSE 事件流 |
+| 0.4.0 | 2026-10-12 | 会话附件：`POST /v1/sessions/{id}/attachments` 上传、Task `attachment_ids` 绑定、`AttachmentResponse`、SSE 工具事件 payload 说明 |
+| 0.5.0 | 2026-10-13 | **破坏性变更**：附件改为「随任务内联传递、不做存储」。`POST /v1/sessions/{id}/tasks` 变为 `multipart/form-data`（`input_message` + 可重复 `files`）；移除 `POST /v1/sessions/{id}/attachments` 与全部附件 CRUD 端点、`attachment_ids` 字段与 `AttachmentResponse`；附件不再落库/落盘，`AGENTOS_ATTACHMENT_STORAGE_DIR` 失效，`AGENTOS_ATTACHMENT_MAX_BYTES` 改为提交期单文件校验上限 |
+| 0.6.0 | 2026-10-13 | 新增平台设置接口：`GET/PUT /v1/settings`、`GET /v1/settings/{key}`，`If-Match` 乐观并发（409），写入含审计与跨进程失效广播；提交期附件准入由本租户设置决定（扩展名/大小），`attachment.max_bytes`、`attachment.allowed_extensions`、`attachment.native_images_enabled` 可运行期修改（值域为 Catalog 子集） |
+| 0.7.0 | 2026-10-13 | 设置默认值下沉到配置文件：`GET /v1/settings` 的 `source` 由 `catalog` 改为 `default`，值来自 `.env`（`AGENTOS_ATTACHMENT_MAX_BYTES` / `AGENTOS_ATTACHMENT_ALLOWED_EXTENSIONS` / `AGENTOS_ATTACHMENT_NATIVE_IMAGES_ENABLED`）；数据库无对应行时以文件默认为有效值，DB 丢失也可兜底；`.env` 越界（Catalog 之外扩展名）在进程启动即失败 |

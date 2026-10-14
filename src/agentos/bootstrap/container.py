@@ -18,10 +18,13 @@ if TYPE_CHECKING:
     from agentos.application.context_engine import ContextEngine
     from agentos.application.ports.context_compressor import ContextCompressorPort
     from agentos.application.ports.context_retriever import ContextRetrieverPort
+    from agentos.application.ports.settings_invalidation import SettingsInvalidationBus
     from agentos.application.ports.token_stream import TokenStreamSubscriber
     from agentos.application.run_repository import RunRepository
     from agentos.application.run_service import RunApplicationService
+    from agentos.application.settings_service import SettingsApplicationService
     from agentos.domain.ports import EventStore
+    from agentos.domain.ports_settings import SettingsResolver, SettingsSnapshot
     from agentos.infrastructure.postgres.unit_of_work import PostgresUnitOfWork
     from agentos.security.ports import PermissionChecker, TokenVerifier
     from agentos.security.resource_authorization import ResourceAuthorizationService
@@ -55,6 +58,13 @@ class ApplicationContainer:
     # 当前 UoW 事务内的 EventStore，使 ContextEngine 与事务共享连接。
     context_engine_factory: Callable[[EventStore], ContextEngine] | None = None
     token_stream_subscriber: TokenStreamSubscriber | None = None
+    # 平台设置的解析器（带进程内缓存）与写入/失效总线；数据库就绪后注入。
+    settings_resolver: SettingsResolver | None = None
+    settings_invalidation_bus: SettingsInvalidationBus | None = None
+    # settings_service 是路由层访问可变设置的唯一入口，数据库就绪后注入。
+    settings_service: SettingsApplicationService | None = None
+    # 文件层默认快照：设置解析器缺失或异常时，路由层据此兜底（来自 .env）。
+    settings_defaults: SettingsSnapshot | None = None
 
 
 def build_container(config: AppConfig) -> ApplicationContainer:
@@ -81,4 +91,8 @@ def build_container(config: AppConfig) -> ApplicationContainer:
         context_retriever=None,
         context_compressor=None,
         context_engine_factory=None,
+        settings_resolver=None,
+        settings_invalidation_bus=None,
+        settings_service=None,
+        settings_defaults=None,
     )

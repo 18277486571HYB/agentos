@@ -8,12 +8,14 @@
 
 from __future__ import annotations
 
+import base64
 import uuid
 from typing import TYPE_CHECKING
 
 from agentos.application.ports.event_index_message import EventIndexMessage
 from agentos.domain.errors import ConflictError, NotFoundError
 from agentos.domain.event import AgentEvent, EventType
+from agentos.domain.inline_attachment import InlineAttachment
 from agentos.domain.session import SessionStatus
 from agentos.domain.task import Task, TaskStatus
 from agentos.worker.message import TaskMessage
@@ -34,11 +36,13 @@ class TaskApplicationService:
         tenant_id: str,
         session_id: uuid.UUID,
         input_message: str,
+        attachments: list[InlineAttachment] | None = None,
     ) -> Task:
         """向 Session 提交一条 Task；Session 须处于 IDLE 状态。
 
         创建 Task 后同步写入 TASK_CREATED 事件和 SESSION_RUNNING 状态变更，
-        三者在同一事务内提交，保证一致性。
+        三者在同一事务内提交，保证一致性。附件字节随执行消息内联传递给 Worker，
+        AgentOS 不持久化附件：事件里的附件清单只含文件名与大小，供前端展示。
         """
         async with self._uow as uow:
             session = await uow.sessions.get_for_update(session_id, tenant_id)
@@ -56,6 +60,12 @@ class TaskApplicationService:
             )
             await uow.tasks.save(task)
 
+            inline_attachments = attachments or []
+            # 展示用清单：只暴露文件名与大小，不含内容或存储引用。
+            display_attachments = [
+                {"name": a.display_name, "size": a.size_bytes} for a in inline_attachments
+            ]
+
             # 将 Session 状态迁移为 RUNNING
             running_session = session.with_status(SessionStatus.RUNNING)
             await uow.sessions.save(running_session)
@@ -65,7 +75,7 @@ class TaskApplicationService:
                 session_id=session_id,
                 event_type=EventType.TASK_CREATED,
                 task_id=task.id,
-                payload={"input_message": input_message},
+                payload={"input_message": input_message, "attachments": display_attachments},
             )
             await uow.events.append(event)
 
@@ -94,6 +104,16 @@ class TaskApplicationService:
                 tenant_id=tenant_id,
                 task_id=str(task.id),
                 session_id=str(session_id),
+                attachments=[
+                    {
+                        "attachment_id": a.attachment_id,
+                        "display_name": a.display_name,
+                        "extension": a.extension,
+                        "content_b64": base64.b64encode(a.content).decode("ascii"),
+                    }
+                    for a in inline_attachments
+                ]
+                or None,
             )
             await uow.outbox.publish(
                 topic="agentos.tasks",

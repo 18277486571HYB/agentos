@@ -40,6 +40,22 @@ class ModelMessage:
     tool_calls: tuple[ToolCall, ...] = field(default_factory=tuple)
     reasoning_content: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    # 原生图片附件：随本条消息一并发送给模型（provider 适配为 image_url 块）。
+    # 仅承载原始字节与 MIME；不落库、不进上下文预算。无法原生消费的 provider
+    # 会忽略它，模型改用工具读取。为空表示本条消息不带图片。
+    images: tuple[ImagePart, ...] = field(default_factory=tuple)
+
+
+@dataclass(frozen=True, slots=True)
+class ImagePart:
+    """随消息原生发送的图片字节。
+
+    只保留 MIME 与原始字节；不携带文件名等展示信息（展示信息在附件清单里）。
+    用 bytes 而非 base64，编码成 base64 的职责放在 provider 适配器内。
+    """
+
+    mime_type: str
+    content: bytes
 
 
 @dataclass(frozen=True, slots=True)

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import Protocol, runtime_checkable
 
+from agentos.domain.inline_attachment import InlineAttachment
 from agentos.domain.loop import ToolCall, ToolResult
 
 
@@ -47,6 +48,9 @@ class ToolExecutorPort(Protocol):
         run_id: str,
         step_id: str,
         timeout_seconds: float,
+        session_id: str | None = None,
+        task_id: str | None = None,
+        attachments: list[InlineAttachment] | None = None,
     ) -> ToolResult:
         """执行工具调用并返回结果。
 
@@ -54,5 +58,9 @@ class ToolExecutorPort(Protocol):
         - 无权调用时抛出 ToolAuthorizationError。
         - 超时时抛出 ToolTimeoutError。
         - 其他执行错误抛出 ToolExecutorError。
+
+        session_id / task_id / attachments 是可选的受信任上下文：attachments 是
+        随任务消息内联传入的 InlineAttachment 列表，供读取会话附件的内置工具使用；
+        它们由调用方（Runtime）注入，模型无法伪造。
         """
         ...

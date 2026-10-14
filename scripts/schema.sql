@@ -344,3 +344,34 @@ CREATE TABLE IF NOT EXISTS skills (
 
 CREATE INDEX IF NOT EXISTS idx_skills_tenant_status
     ON skills (tenant_id, status);
+
+-- ── agent_settings ───────────────────────────────────────────────────────────
+-- 平台可变设置：tenant_id='*' 为全局默认，真实租户行为覆盖；version 供乐观并发。
+-- 附件的类型清单属于代码内 Catalog，不进本表；本表只存可运行期修改的开关与阈值。
+-- 增量迁移见 migrations/versions/0005_create_agent_settings.sql。
+CREATE TABLE IF NOT EXISTS agent_settings (
+    tenant_id  VARCHAR(128) NOT NULL,
+    key        VARCHAR(256) NOT NULL,
+    value      JSONB        NOT NULL,
+    version    BIGINT       NOT NULL DEFAULT 1,
+    updated_by VARCHAR(256) NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (tenant_id, key)
+);
+
+-- ── agent_settings_audit ─────────────────────────────────────────────────────
+-- 设置变更审计：append-only，记录前后值与操作者。
+CREATE TABLE IF NOT EXISTS agent_settings_audit (
+    id         BIGSERIAL    PRIMARY KEY,
+    tenant_id  VARCHAR(128) NOT NULL,
+    key        VARCHAR(256) NOT NULL,
+    old_value  JSONB        NULL,
+    new_value  JSONB        NOT NULL,
+    actor      VARCHAR(256) NOT NULL DEFAULT '',
+    version    BIGINT       NOT NULL DEFAULT 1,
+    changed_at TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_settings_audit_tenant_key
+    ON agent_settings_audit (tenant_id, key, changed_at DESC);

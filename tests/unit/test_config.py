@@ -81,3 +81,31 @@ def test_config_rejects_invalid_values(name: str, value: str) -> None:
 def test_config_rejects_empty_required_values() -> None:
     with pytest.raises(ConfigurationError, match="AGENTOS_ENVIRONMENT"):
         AppConfig.from_env({"AGENTOS_ENVIRONMENT": "  "})
+
+
+def test_attachment_settings_defaults_and_fallback() -> None:
+    config = AppConfig.from_env({})
+    # 未配置时回落代码默认：20 MiB、无扩展名限制（空元组表示未配置）、开启原生图片。
+    assert config.attachment_max_bytes == 20 * 1024 * 1024
+    assert config.attachment_allowed_extensions == ()
+    assert config.attachment_native_images_enabled is True
+
+
+def test_attachment_settings_read_from_env() -> None:
+    config = AppConfig.from_env(
+        {
+            "AGENTOS_ATTACHMENT_MAX_BYTES": "10485760",
+            "AGENTOS_ATTACHMENT_ALLOWED_EXTENSIONS": " .DOCX , pdf ,txt,docx ",
+            "AGENTOS_ATTACHMENT_NATIVE_IMAGES_ENABLED": "false",
+        }
+    )
+    assert config.attachment_max_bytes == 10485760
+    # 去点、去空格、小写、去重、排序。
+    assert config.attachment_allowed_extensions == ("docx", "pdf", "txt")
+    assert config.attachment_native_images_enabled is False
+
+
+def test_config_rejects_extension_outside_catalog() -> None:
+    # 文件层默认也不能扩大平台能力：Catalog 之外的扩展名在启动校验即失败。
+    with pytest.raises(ConfigurationError, match="AGENTOS_ATTACHMENT_ALLOWED_EXTENSIONS"):
+        AppConfig.from_env({"AGENTOS_ATTACHMENT_ALLOWED_EXTENSIONS": "docx,exe"})

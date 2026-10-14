@@ -2,6 +2,10 @@
 
 适用于 runtime_endpoint 以 'inprocess://' 开头的工具（内置工具）。
 不走 gRPC，不消耗 capability token，不依赖 AI 中台。
+
+执行器只负责：查注册表 → 组装受信任上下文 → 调用函数 → 包装结果。
+上下文里的附件解析器由注入的 ``AttachmentResolverFactory`` 构造，执行器自身
+不 import、也不了解任何具体的附件解析实现。
 """
 
 from __future__ import annotations
@@ -15,29 +19,42 @@ from agentos.application.ports.tool_executor import (
     ToolNotFoundError,
     ToolTimeoutError,
 )
+from agentos.domain.inline_attachment import InlineAttachment
 from agentos.domain.loop import ToolCall, ToolResult
+from agentos.infrastructure.tools.tool_context import (
+    AttachmentResolverFactory,
+    ToolInvocationContext,
+)
 
 LOGGER = logging.getLogger(__name__)
 
-# In-Process 工具函数类型：接收 args dict，返回 str 输出
-ToolFn = Callable[[dict[str, Any]], Awaitable[str]]
+# In-Process 工具函数类型：接收 (args, ctx)，返回 str 输出
+ToolFn = Callable[[dict[str, Any], ToolInvocationContext], Awaitable[str]]
 
 # 全局注册表：工具名 → 处理函数
 _REGISTRY: dict[str, ToolFn] = {}
 
 
 def register_tool(name: str) -> Callable[[ToolFn], ToolFn]:
-    """装饰器：将函数注册为 In-Process 工具。"""
+    """装饰器：把一个 in-process 工具函数注册到全局注册表。
 
-    def decorator(fn: ToolFn) -> ToolFn:
+    重复注册同名工具时覆盖旧函数，保证模块重新导入时幂等。
+    """
+
+    def _decorator(fn: ToolFn) -> ToolFn:
         _REGISTRY[name] = fn
         return fn
 
-    return decorator
+    return _decorator
 
 
 class InProcessToolExecutor:
     """执行 runtime_endpoint='inprocess://...' 的内置工具，不走网络。"""
+
+    def __init__(
+        self, attachment_resolver_factory: AttachmentResolverFactory | None = None
+    ) -> None:
+        self._attachment_resolver_factory = attachment_resolver_factory
 
     async def execute(
         self,
@@ -47,14 +64,28 @@ class InProcessToolExecutor:
         run_id: str,
         step_id: str,
         timeout_seconds: float,
+        session_id: str | None = None,
+        task_id: str | None = None,
+        attachments: list[InlineAttachment] | None = None,
     ) -> ToolResult:
         fn = _REGISTRY.get(call.tool_name)
         if fn is None:
             raise ToolNotFoundError(
                 f"内置工具 {call.tool_name!r} 未注册，请确认 builtin_plugins 已初始化"
             )
+        resolver = (
+            self._attachment_resolver_factory.build(attachments)
+            if self._attachment_resolver_factory is not None
+            else None
+        )
+        ctx = ToolInvocationContext(
+            tenant_id=tenant_id,
+            session_id=session_id,
+            task_id=task_id,
+            attachment_resolver=resolver,
+        )
         try:
-            output = await asyncio.wait_for(fn(call.args), timeout=timeout_seconds)
+            output = await asyncio.wait_for(fn(call.args, ctx), timeout=timeout_seconds)
             return ToolResult(tool_call_id=call.id, output=str(output), error=None)
         except TimeoutError as exc:
             raise ToolTimeoutError(

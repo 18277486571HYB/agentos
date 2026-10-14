@@ -14,6 +14,7 @@ import asyncio
 import logging
 import uuid
 from collections.abc import Awaitable, Callable, Collection
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from agentos.application.ports.event_index_message import EventIndexMessage
@@ -24,11 +25,16 @@ from agentos.application.ports.tool_executor import (
     ToolNotFoundError,
 )
 from agentos.application.usage_ledger import save_usage_metrics
+from agentos.capability.attachment_catalog import DEFAULT_CATALOG
 from agentos.domain.errors import DeadlineExceededError, ExternalDependencyError
 from agentos.domain.event import AgentEvent, EventType
+from agentos.domain.inline_attachment import InlineAttachment
 from agentos.domain.loop import (
     DeltaKind,
+    ImagePart,
     LoopConfig,
+    MessageRole,
+    ModelMessage,
     ModelResponse,
     ToolCall,
     ToolResult,
@@ -42,6 +48,7 @@ if TYPE_CHECKING:
     from agentos.application.context_engine import ContextEngine as AppContextEngine
     from agentos.application.ports.token_stream import StreamEvent, TokenStreamPublisher
     from agentos.domain.ports import EventStore, UnitOfWork
+    from agentos.domain.ports_settings import SettingsResolver, SettingsSnapshot
     from agentos.runtime.model_gateway import ModelGateway
 
 LOGGER = logging.getLogger(__name__)
@@ -50,6 +57,17 @@ _T = TypeVar("_T")
 
 # 单步最大 token 预算（防止单步失控）
 _MAX_TOKENS_PER_STEP = 4096
+
+
+def _catalog_image_mime(extension: str) -> str | None:
+    """扩展名若在 Catalog 中登记为图片，返回其 MIME；否则返回 None。
+
+    图片扩展名是平台能力（Catalog），不是租户可改的配置：租户只能决定是否启用
+    原生图片通道（native_images_enabled），不能改变「哪些扩展名是图片」。
+    """
+    if DEFAULT_CATALOG.is_image(extension):
+        return DEFAULT_CATALOG.mime_for(extension)
+    return None
 
 
 class _EmptyContextRetriever:
@@ -112,6 +130,8 @@ class TaskLoopRunner:
         context_retrieval_top_k: int = 10,
         context_max_tokens: int = 6000,
         token_stream_publisher: TokenStreamPublisher | None = None,
+        settings_resolver: SettingsResolver | None = None,
+        default_settings: SettingsSnapshot | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._model_gateway = model_gateway
@@ -121,6 +141,8 @@ class TaskLoopRunner:
         self._context_retrieval_top_k = context_retrieval_top_k
         self._context_max_tokens = context_max_tokens
         self._token_stream_publisher = token_stream_publisher
+        self._settings_resolver = settings_resolver
+        self._default_settings = default_settings
         self._context_engine_factory: Callable[[EventStore], AppContextEngine] | None = None
 
     def set_context_engine_factory(
@@ -262,11 +284,15 @@ class TaskLoopRunner:
         lease_check: Callable[[], Awaitable[None]] | None = None,
         lease_worker_id: str | None = None,
         fencing_token: int | None = None,
+        attachments: list[InlineAttachment] | None = None,
     ) -> LoopResult:
         """执行一个完整 Task 的 Agent Loop，返回执行结果。
 
         ``lease_check`` 在所有业务持久化点前后校验 Worker 的 fencing token。
         它是可选的，以便保留不使用 Worker lease 的纯运行时测试入口。
+
+        ``attachments`` 是随任务消息内联传入的附件，只在本次执行的内存中存在；
+        工具按 ID 读取字节，任务结束即释放，不落库不落盘。
         """
         if lease_check is not None:
             await lease_check()
@@ -274,6 +300,10 @@ class TaskLoopRunner:
             "TaskLoopRunner 开始执行 Task",
             extra={"task_id": str(task_id), "tenant_id": tenant_id},
         )
+
+        # 解析本租户的附件设置（租户覆盖 → 全局默认 → Catalog 默认）。
+        # 解析失败不阻断执行：回落到 Catalog 全集 + 关闭原生图片，逻辑保持安全失败。
+        settings = await self._resolve_settings(tenant_id)
 
         # 1. 加载 Session 中保存的通用 Agent 配置
         agent_config, loop_config = await self._load_agent_config(
@@ -299,6 +329,26 @@ class TaskLoopRunner:
         tool_diagnostics = ToolLoopDiagnostics()
         repeat_detected = False
 
+        # 原生图片通道：首轮把图片附件随用户消息发给模型；若模型以「请求形态错」
+        # 拒绝（4xx），去掉图片重试一次，并把原因回喂模型，让它改用 document 工具。
+        # 是否启用原生图片、哪些扩展名算图片，都以本租户解析后的设置为准。
+        image_attachments = self._image_attachments(attachments, settings)
+        native_images: tuple[ImagePart, ...] = ()
+        if settings.native_images_enabled and image_attachments:
+            # 同一张图片在一轮任务里只需要让模型「看」一次：仅在首个推理轮次附带，
+            # 之后的轮次图片已存在于事件流，重复发送只会浪费上下文与费用。
+            native_images = tuple(
+                ImagePart(
+                    mime_type=_catalog_image_mime(a.extension) or "application/octet-stream",
+                    content=a.content,
+                )
+                for a in image_attachments
+            )
+        images_stripped = False
+
+        # 附件清单只在首次模型调用时注入，避免每轮重复；文件内容不进入上下文。
+        attachment_note = self._attachment_note(attachments, settings)
+
         try:
             # 3. 主循环：重建 Context → 推理 → 工具调用 → 持久化
             while steps_executed < loop_config.max_steps:
@@ -317,6 +367,7 @@ class TaskLoopRunner:
                     loop_config=loop_config,
                     input_message=input_message,
                     task_id=task_id,
+                    attachment_note=attachment_note if steps_executed == 0 else None,
                 )
 
                 # 加载本次通用 Agent 配置允许的工具 schema，注入给模型
@@ -344,6 +395,7 @@ class TaskLoopRunner:
                         lease_check=lease_check,
                         lease_worker_id=lease_worker_id,
                         fencing_token=fencing_token,
+                        attachments=attachments,
                     )
                     # 工具恢复不是一次新的模型推理，不消耗 max_steps。
                     # 下一轮必须重新构建上下文，确认 assistant/tool 配对已完整。
@@ -352,65 +404,71 @@ class TaskLoopRunner:
                 # 推理
                 if lease_check is not None:
                     await lease_check()
-                if self._token_stream_publisher is None:
-                    try:
-                        response = await self._await_with_cancel(
-                            self._model_gateway.complete(
-                                messages=ctx.message_list,
-                                tools=tools,
-                                model_config=dict(agent_config["model_config"]),
-                                loop_config=loop_config,
-                                timeout_seconds=120.0,
-                            ),
-                            cancel_event,
-                        )
-                    except _LoopCancelled:
-                        finish_reason = "cancelled"
-                        break
-                    except DeadlineExceededError:
-                        error_message = "模型推理超时"
-                        finish_reason = "error"
-                        LOGGER.warning("模型推理超时", extra={"task_id": str(task_id)})
-                        break
-                    except ExternalDependencyError:
-                        error_message = "模型服务不可用"
-                        finish_reason = "error"
-                        break
-                else:
-                    try:
-                        response = await self._stream_response(
-                            tenant_id=tenant_id,
-                            session_id=session_id,
-                            task_id=task_id,
-                            run_id=run.id,
-                            step_index=steps_executed,
-                            messages=ctx.message_list,
-                            tools=tools,
-                            model_config=dict(agent_config["model_config"]),
-                            loop_config=loop_config,
-                            cancel_event=cancel_event,
-                        )
-                    except _LoopCancelled:
-                        finish_reason = "cancelled"
-                        break
-                    except (DeadlineExceededError, ExternalDependencyError) as stream_exc:
+                model_config_value = dict(agent_config["model_config"])
+                inference_messages = ctx.message_list
+                # 原生图片只在本次任务的首次推理轮次附带：图片已在首轮进入事件流，
+                # 后续轮次重复发送只会重复计费并挤占上下文。
+                if native_images and not images_stripped and steps_executed == 0:
+                    inference_messages = self._attach_native_images(
+                        inference_messages, native_images
+                    )
+                try:
+                    response = await self._inference_attempt(
+                        messages=inference_messages,
+                        tools=tools,
+                        model_config=model_config_value,
+                        loop_config=loop_config,
+                        cancel_event=cancel_event,
+                        tenant_id=tenant_id,
+                        session_id=session_id,
+                        task_id=task_id,
+                        run_id=run.id,
+                        step_index=steps_executed,
+                    )
+                except _LoopCancelled:
+                    finish_reason = "cancelled"
+                    break
+                except DeadlineExceededError:
+                    error_message = "模型推理超时"
+                    finish_reason = "error"
+                    LOGGER.warning("模型推理超时", extra={"task_id": str(task_id)})
+                    break
+                except ExternalDependencyError as infer_exc:
+                    # 原生图片被模型以「请求形态错」（4xx）拒绝：去掉图片重试一次，
+                    # 并把「图片已移除」反馈给对方，让它自行决定如何继续或提出。
+                    if (
+                        native_images
+                        and not images_stripped
+                        and self._is_request_shape_error(infer_exc)
+                    ):
+                        images_stripped = True
                         LOGGER.warning(
-                            "流式模型调用失败，回退到非流式调用",
+                            "原生图片被模型拒绝，去掉附件重试",
                             extra={
                                 "task_id": str(task_id),
-                                "error_type": type(stream_exc).__name__,
+                                "status_code": infer_exc.status_code,
                             },
                         )
-                        try:
-                            response = await self._await_with_cancel(
-                                self._model_gateway.complete(
-                                    messages=ctx.message_list,
-                                    tools=tools,
-                                    model_config=dict(agent_config["model_config"]),
-                                    loop_config=loop_config,
-                                    timeout_seconds=120.0,
+                        retry_messages = ctx.message_list + [
+                            ModelMessage(
+                                role=MessageRole.SYSTEM,
+                                content=self._image_rejected_note(
+                                    [a.display_name for a in image_attachments]
                                 ),
-                                cancel_event,
+                            )
+                        ]
+                        try:
+                            response = await self._inference_attempt(
+                                messages=retry_messages,
+                                tools=tools,
+                                model_config=model_config_value,
+                                loop_config=loop_config,
+                                cancel_event=cancel_event,
+                                tenant_id=tenant_id,
+                                session_id=session_id,
+                                task_id=task_id,
+                                run_id=run.id,
+                                step_index=steps_executed,
                             )
                         except _LoopCancelled:
                             finish_reason = "cancelled"
@@ -424,6 +482,10 @@ class TaskLoopRunner:
                             error_message = "模型服务不可用"
                             finish_reason = "error"
                             break
+                    else:
+                        error_message = "模型服务不可用"
+                        finish_reason = "error"
+                        break
 
                 steps_executed += 1
 
@@ -496,6 +558,7 @@ class TaskLoopRunner:
                     lease_check=lease_check,
                     lease_worker_id=lease_worker_id,
                     fencing_token=fencing_token,
+                    attachments=attachments,
                 )
 
             else:
@@ -688,6 +751,7 @@ class TaskLoopRunner:
         loop_config: LoopConfig,
         task_id: uuid.UUID,
         input_message: str | None,
+        attachment_note: str | None = None,
     ) -> AgentContext:
         """在有效 UoW 内使用正式 Application ContextEngine 重建上下文。
 
@@ -695,7 +759,11 @@ class TaskLoopRunner:
         `u.events`，不能使用脱离事务的占位对象或 `None`。首轮和后续轮次
         都使用当前 Task 输入作为语义检索 query，但只有 PG 中不存在该用户
         事件时才由 ContextEngine 添加兼容消息。
+
+        attachment_note 非空时，作为额外的系统消息追加在末尾，向模型说明本次
+        Task 携带的附件清单（仅 ID/文件名/类型/大小，不含文件内容）。
         """
+        context: AgentContext
         if self._context_engine_factory is not None:
             uow = self._uow_factory()
             async with uow as u:
@@ -706,7 +774,26 @@ class TaskLoopRunner:
                     query=input_message or "",
                     loop_config=loop_config,
                 )
-                return await engine.build(
+                context = await engine.build(
+                    instructions=instructions,
+                    model_config={},
+                    loop_config=loop_config,
+                    run_id=run_id,
+                    tenant_id=tenant_id,
+                    session_id=session_id,
+                    query=input_message or "",
+                    current_input=input_message,
+                    task_id=task_id,
+                )
+        else:
+            # 没有正式适配器时，仍使用 Application ContextEngine 从 PostgreSQL
+            # 重建上下文，但显式关闭历史检索，避免重新依赖旧 Runtime 实现。
+            from agentos.application.context_engine import ContextEngine as _ApplicationEngine
+
+            uow = self._uow_factory()
+            async with uow as u:
+                engine = _ApplicationEngine(u.events, _EmptyContextRetriever())
+                context = await engine.build(
                     instructions=instructions,
                     model_config={},
                     loop_config=loop_config,
@@ -718,24 +805,196 @@ class TaskLoopRunner:
                     task_id=task_id,
                 )
 
-        # 没有正式适配器时，仍使用 Application ContextEngine 从 PostgreSQL
-        # 重建上下文，但显式关闭历史检索，避免重新依赖旧 Runtime 实现。
-        from agentos.application.context_engine import ContextEngine as _ApplicationEngine
+        if attachment_note:
+            context = replace(
+                context,
+                messages=context.messages
+                + (ModelMessage(role=MessageRole.SYSTEM, content=attachment_note),),
+            )
+        return context
 
-        uow = self._uow_factory()
-        async with uow as u:
-            engine = _ApplicationEngine(u.events, _EmptyContextRetriever())
-            return await engine.build(
-                instructions=instructions,
-                model_config={},
-                loop_config=loop_config,
-                run_id=run_id,
+    async def _resolve_settings(self, tenant_id: str) -> SettingsSnapshot:
+        """解析本租户附件设置；解析器缺失或解析失败时回落到文件默认。
+
+        回落值来自 `.env`（组合根注入的 default_settings）；未注入时才用代码默认
+        （允许全 Catalog 扩展名、开启原生图片、20 MiB）。这样即便数据库数据丢失或
+        设置系统故障，也以文件层的权威默认继续。
+        """
+        if self._settings_resolver is None:
+            return self._settings_snapshot()
+        try:
+            return await self._settings_resolver.resolve(tenant_id)
+        except Exception:
+            LOGGER.warning(
+                "解析附件设置失败，回落到文件默认",
+                extra={"tenant_id": tenant_id},
+                exc_info=True,
+            )
+            return self._settings_snapshot()
+
+    def _settings_snapshot(self) -> SettingsSnapshot:
+        """组合根注入的文件默认快照；未注入时回落到代码默认。"""
+        if self._default_settings is not None:
+            return self._default_settings
+        from agentos.application.settings_registry import (
+            DEFAULT_ATTACHMENT_MAX_BYTES,
+            SettingsDefaults,
+        )
+
+        return SettingsDefaults(
+            max_bytes=DEFAULT_ATTACHMENT_MAX_BYTES,
+            allowed_extensions=None,
+            native_images_enabled=True,
+        ).snapshot(DEFAULT_CATALOG)
+
+    @staticmethod
+    def _image_attachments(
+        attachments: list[InlineAttachment] | None,
+        settings: SettingsSnapshot,
+    ) -> list[InlineAttachment]:
+        """筛出可作为原生图片发送的附件：Catalog 判定为图片，且在本租户允许范围内。"""
+        if not attachments:
+            return []
+        return [
+            a
+            for a in attachments
+            if DEFAULT_CATALOG.is_image(a.extension) and a.extension in settings.allowed_extensions
+        ]
+
+    @staticmethod
+    def _attach_native_images(
+        messages: list[ModelMessage],
+        images: tuple[ImagePart, ...],
+    ) -> list[ModelMessage]:
+        """把原生图片挂到最后一条 user 消息上（无 user 消息则新增一条）。"""
+        if not images:
+            return messages
+        for index in range(len(messages) - 1, -1, -1):
+            if messages[index].role == MessageRole.USER:
+                messages[index] = replace(messages[index], images=images)
+                return messages
+        messages.append(ModelMessage(role=MessageRole.USER, content="", images=images))
+        return messages
+
+    @staticmethod
+    def _is_request_shape_error(exc: ExternalDependencyError) -> bool:
+        """判定是否为「请求形态错」（4xx）：模型明确拒绝该输入，去掉附件重试才有意义。
+
+        超时（status_code=None）与 5xx 属基础设施错，与附件无关，重试不带附件也没用。
+        """
+        code = exc.status_code
+        return code is not None and 400 <= code < 500
+
+    @staticmethod
+    def _image_rejected_note(names: list[str]) -> str:
+        listed = "、".join(names) if names else "本次携带的图片"
+        return (
+            f"模型未接受随消息发送的原生图片（{listed}），已将其移除后重发本条消息。"
+            "你无法查看这些图片的像素内容，请不要臆测图片内容；"
+            "如需用户补充信息，或确有必要，请直接向用户说明「当前模型无法查看该图片」。"
+        )
+
+    async def _inference_attempt(
+        self,
+        *,
+        messages: list[ModelMessage],
+        tools: list[Any],
+        model_config: dict[str, Any],
+        loop_config: LoopConfig,
+        cancel_event: asyncio.Event,
+        tenant_id: str,
+        session_id: uuid.UUID,
+        task_id: uuid.UUID,
+        run_id: uuid.UUID,
+        step_index: int,
+    ) -> ModelResponse:
+        """单次模型推理；流式优先，失败按既有语义回退非流式。"""
+        if self._token_stream_publisher is None:
+            return await self._await_with_cancel(
+                self._model_gateway.complete(
+                    messages=messages,
+                    tools=tools,
+                    model_config=model_config,
+                    loop_config=loop_config,
+                    timeout_seconds=120.0,
+                ),
+                cancel_event,
+            )
+        try:
+            return await self._stream_response(
                 tenant_id=tenant_id,
                 session_id=session_id,
-                query=input_message or "",
-                current_input=input_message,
                 task_id=task_id,
+                run_id=run_id,
+                step_index=step_index,
+                messages=messages,
+                tools=tools,
+                model_config=model_config,
+                loop_config=loop_config,
+                cancel_event=cancel_event,
             )
+        except (DeadlineExceededError, ExternalDependencyError) as stream_exc:
+            LOGGER.warning(
+                "流式模型调用失败，回退到非流式调用",
+                extra={
+                    "task_id": str(task_id),
+                    "error_type": type(stream_exc).__name__,
+                },
+            )
+            return await self._await_with_cancel(
+                self._model_gateway.complete(
+                    messages=messages,
+                    tools=tools,
+                    model_config=model_config,
+                    loop_config=loop_config,
+                    timeout_seconds=120.0,
+                ),
+                cancel_event,
+            )
+
+    def _attachment_note(
+        self,
+        attachments: list[InlineAttachment] | None,
+        settings: SettingsSnapshot,
+    ) -> str | None:
+        """构造本次 Task 的附件清单说明；无附件时返回 None。
+
+        只注入 ID、文件名、类型、大小，绝不注入文件内容。图片附件可随消息原生
+        发送（模型可见像素），文档附件必须由模型调用 document.read_attachment 读取；
+        header 按两类分别说明，避免模型对已原生送达的图片再重复调工具。
+        图片与文档的划分依据 Catalog；是否启用原生图片通道取决于 settings。
+        """
+        if not attachments:
+            return None
+        native_enabled = settings.native_images_enabled
+        image_lines = [
+            f"- attachment_id={a.attachment_id} | 文件名：{a.display_name}"
+            f" | 类型：{a.extension} | 大小：{a.size_bytes} 字节"
+            for a in attachments
+            if DEFAULT_CATALOG.is_image(a.extension) and native_enabled
+        ]
+        doc_lines = [
+            f"- attachment_id={a.attachment_id} | 文件名：{a.display_name}"
+            f" | 类型：{a.extension} | 大小：{a.size_bytes} 字节"
+            for a in attachments
+            if not (DEFAULT_CATALOG.is_image(a.extension) and native_enabled)
+        ]
+        sections: list[str] = []
+        if image_lines:
+            sections.append(
+                "本次消息携带以下图片，已作为原生图片随消息发送。"
+                "如果模型不接受图片、你看不到图片内容，请调用内置工具 "
+                'document.read_attachment（参数 {"attachment_id": "<附件ID>"}）尝试读取；'
+                "仍无法获取时，直接向用户说明当前模型无法查看该图片。\n" + "\n".join(image_lines)
+            )
+        if doc_lines:
+            sections.append(
+                "本次消息携带以下文档附件（内容未直接提供给你）。"
+                "如需分析其内容，必须先调用内置工具 document.read_attachment，"
+                '参数为 {"attachment_id": "<附件ID>", "max_chars": 20000}，'
+                "然后基于工具返回的文本作答。禁止臆测文件内容。\n" + "\n".join(doc_lines)
+            )
+        return "\n".join(sections) if sections else None
 
     async def _persist_step(
         self,
@@ -849,6 +1108,7 @@ class TaskLoopRunner:
         lease_check: Callable[[], Awaitable[None]] | None = None,
         lease_worker_id: str | None = None,
         fencing_token: int | None = None,
+        attachments: list[InlineAttachment] | None = None,
     ) -> None:
         """并发执行所有工具调用，每次调用前写 Operation PENDING，完成后更新终态。"""
         completed_ids = completed_tool_call_ids or set()
@@ -872,6 +1132,7 @@ class TaskLoopRunner:
                 lease_check=lease_check,
                 lease_worker_id=lease_worker_id,
                 fencing_token=fencing_token,
+                attachments=attachments,
             )
             for index, tc in enumerate(tool_calls)
             if tc.id not in completed_ids
@@ -895,6 +1156,7 @@ class TaskLoopRunner:
         lease_check: Callable[[], Awaitable[None]] | None = None,
         lease_worker_id: str | None = None,
         fencing_token: int | None = None,
+        attachments: list[InlineAttachment] | None = None,
     ) -> None:
         """执行单个工具调用并持久化 Operation 和 TOOL_RESULT 事件。"""
         operation_id = str(uuid.uuid4())
@@ -940,6 +1202,9 @@ class TaskLoopRunner:
                     run_id=str(run_id),
                     step_id=tool_call.id,
                     timeout_seconds=timeout_seconds,
+                    session_id=str(session_id),
+                    task_id=str(task_id),
+                    attachments=attachments,
                 ),
                 cancel_event,
             )

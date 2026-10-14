@@ -78,6 +78,36 @@ uv run mypy src
 | Redis | `redis://127.0.0.1:56379/0` | 本地无认证 | 模型 token 实时增量中继（可选，见下） |
 | New API | `http://127.0.0.1:3000/v1` | 本地可写入 `.env`；同名进程环境变量或 Secret 优先 | Chat Completions、Embedding、可选 Rerank 与上下文压缩 |
 
+文档附件**不落盘、不落库**：文件与任务在同一次 `multipart/form-data` 请求内提交，字节只随执行消息经 Outbox → RabbitMQ 传到 Worker，在本次 Task 执行期间以内存解析器提供，任务结束即释放。提交期单文件校验（大小与扩展名）依据本租户解析后的 Settings（`attachment.max_bytes` / `attachment.allowed_extensions`）；数据库无对应行时回落到**文件层默认值**（`.env` 的 `AGENTOS_ATTACHMENT_MAX_BYTES` / `AGENTOS_ATTACHMENT_ALLOWED_EXTENSIONS` / `AGENTOS_ATTACHMENT_NATIVE_IMAGES_ENABLED`），值域上界始终是代码内 Catalog。由于不做存储，崩溃后被 Recovery 接管的任务不携带文件字节，会在解析前以“附件不可用”失败。存储由业务侧负责，AgentOS 不参与。
+
+**图片附件走原生多模态通道**：`png/jpg/jpeg/gif/webp` 在首轮推理时以 base64 `image_url` 内容块随用户消息一并发送，模型可直接看到像素。若所选模型不接受原生图片（上游返回 4xx），Runner 会去掉图片重试一次，并把「图片已移除、你无法查看该图片」反馈给模型，由模型自行决定继续作答或向用户说明。其余扩展名（docx/pdf/txt/md 等）不进入模型消息，必须由模型调用 `document.read_attachment` 工具读为文本；平台不预判、不声明模型能力，一切交给模型决策。
+
+### 配置分层：bootstrap / Catalog / Settings
+
+AgentOS 的配置分三层，各自职责明确、不可越界：
+
+| 层 | 载体 | 可变性 | 内容 |
+|---|---|---|---|
+| bootstrap | `agentos/.env` | 部署期 | 数据库/RabbitMQ/ES/Redis 地址、端口、密钥、池大小等「进程起不起来」的配置 |
+| Catalog | 代码内 `attachment_catalog.toml` | 随代码发布，运行期只读 | 平台**能处理**哪些附件类型（扩展名 → 处理方式 → MIME），是能力上界 |
+| Settings | PostgreSQL + 外部 API | 运行期可变（每租户） | 平台对某租户**允许**什么，值域必须是 Catalog 的收紧子集 |
+
+Settings 是**三层取值**：租户覆盖 → 全局默认（`tenant_id='*'`）→ **文件默认**。文件默认来自 `.env`，是「数据库数据丢失 / 全新环境」时的兜底层：没有这层，默认值只能写死在源码里。相关环境变量：
+
+| 环境变量 | 对应设置键 | 说明 |
+|---|---|---|
+| `AGENTOS_ATTACHMENT_MAX_BYTES` | `attachment.max_bytes` | 单附件最大字节数，缺省 20 MiB |
+| `AGENTOS_ATTACHMENT_ALLOWED_EXTENSIONS` | `attachment.allowed_extensions` | 逗号分隔的允许扩展名；留空表示不限制（回落 Catalog 全集）；越界（不在 Catalog）时启动失败 |
+| `AGENTOS_ATTACHMENT_NATIVE_IMAGES_ENABLED` | `attachment.native_images_enabled` | 是否允许图片走原生多模态通道，缺省开启 |
+
+关键区分：**「支持某类型」是写代码（改 Catalog 并发布），「对某租户放开/收紧」才是改配置（写 Settings 或改 `.env` 默认）**。Settings 永远只能取 Catalog 的子集，任何试图借配置引入新扩展名的写入都会被拒绝（422），`.env` 越界同理在启动即失败。当前可运行期修改的设置键：
+
+- `attachment.max_bytes`：单附件最大字节数（区间 1 KiB–512 MiB）。
+- `attachment.allowed_extensions`：允许的扩展名集合，必须是 Catalog 的非空子集。
+- `attachment.native_images_enabled`：是否允许图片走原生多模态通道（关闭后图片只能经工具尝试，工具读不了图片会明确回报模型）。
+
+设置按租户存储，`tenant_id='*'` 为全局默认；解析顺序为 **租户覆盖 → 全局默认 → 文件默认（`.env`）**，全程以 Catalog 为上界。变更经 `PUT /v1/settings/{key}` 写入（`If-Match` 做乐观并发），同事务追加审计记录，随后失效本进程缓存并经 Redis 频道广播其他进程，另有 60s TTL 兜底。API 契约见 [`docs/api/README.md`](docs/api/README.md)。
+
 AgentOS 不负责启动 PostgreSQL、RabbitMQ、Elasticsearch、chat-auth 或 New API；这些是外部服务。只启动 AgentOS API/Worker，不启动 chat-console；New API 按其自身项目的启动方式运行。
 
 Redis 只承载 SSE 的 `event: delta` 瞬时增量（reasoning / content token），**不是事实源**：最终回答始终以 PostgreSQL EventStore 的 `model_response` 为准。未配置 `AGENTOS_REDIS_URL` 或 `AGENTOS_ENABLE_TOKEN_STREAMING=false` 时，SSE 自动退化为 EventStore 轮询，任务执行与最终结果不受影响。

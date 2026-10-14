@@ -10,12 +10,15 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import logging
 import uuid
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from agentos.domain.event import AgentEvent, EventType
+from agentos.domain.inline_attachment import InlineAttachment
 from agentos.domain.session import SessionStatus
 from agentos.domain.task import TaskStatus
 from agentos.runtime.task_loop_runner import LoopResult, TaskLoopRunner
@@ -191,6 +194,7 @@ class TaskHandler:
                 lease_check=lambda: self._lease_repo.assert_current(lease),
                 lease_worker_id=lease.worker_id,
                 fencing_token=lease.fencing_token,
+                attachments=_decode_inline_attachments(message.payload),
             )
 
             # Agent Loop can return a structured dependency failure without raising.
@@ -563,3 +567,44 @@ class TaskHandler:
         if session.status != SessionStatus.RUNNING:
             return
         await uow.sessions.save(session.with_status(SessionStatus.IDLE))
+
+
+def _decode_inline_attachments(payload: dict[str, Any]) -> list[InlineAttachment]:
+    """从任务消息 payload 解码内联附件；缺字段或 base64 损坏的条目直接跳过。
+
+    附件字节只用于本次执行；解码失败不应让整个 Task 失败，模型会因附件清单
+    缺少对应 ID 而无法读取该附件，错误原因会由工具返回给模型。
+    """
+    raw_items = payload.get("attachments")
+    if not isinstance(raw_items, list):
+        return []
+
+    decoded: list[InlineAttachment] = []
+    for index, item in enumerate(raw_items):
+        if not isinstance(item, dict):
+            continue
+        attachment_id = str(item.get("attachment_id", "")).strip()
+        content_b64 = item.get("content_b64")
+        if not attachment_id or not isinstance(content_b64, str):
+            LOGGER.warning(
+                "内联附件缺少 attachment_id 或 content_b64，已跳过",
+                extra={"attachment_index": index},
+            )
+            continue
+        try:
+            content = base64.b64decode(content_b64, validate=True)
+        except (binascii.Error, ValueError):
+            LOGGER.warning(
+                "内联附件 base64 解码失败，已跳过",
+                extra={"attachment_id": attachment_id},
+            )
+            continue
+        decoded.append(
+            InlineAttachment(
+                attachment_id=attachment_id,
+                display_name=str(item.get("display_name") or "attachment"),
+                extension=str(item.get("extension") or "").lstrip(".").lower(),
+                content=content,
+            )
+        )
+    return decoded

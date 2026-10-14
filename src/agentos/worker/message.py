@@ -59,13 +59,21 @@ class TaskMessage:
         task_id: str,
         session_id: str,
         generation: int | None = None,
+        attachments: list[dict[str, Any]] | None = None,
     ) -> TaskMessage:
-        """构造执行 Task 的消息；恢复代次使用新的幂等键。"""
+        """构造执行 Task 的消息；恢复代次使用新的幂等键。
+
+        attachments 是随任务内联传递的附件清单，每项形如
+        ``{"attachment_id", "display_name", "extension", "content_b64"}``；
+        附件字节只活在「消息 → Worker 内存 → 工具调用」这条路上，不落库不落盘。
+        """
         payload: dict[str, Any] = {"session_id": session_id}
         idempotency_key = f"execute:{task_id}"
         if generation is not None:
             payload["execution_generation"] = generation
             idempotency_key = f"execute:{task_id}:{generation}"
+        if attachments:
+            payload["attachments"] = attachments
         return cls(
             message_id=str(uuid.uuid4()),
             tenant_id=tenant_id,

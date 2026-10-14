@@ -15,6 +15,7 @@ dependencies = [
     "httpx>=0.27,<1",
     "PyJWT[crypto]>=2.8,<3",
     "pydantic>=2.7,<3",
+    "python-multipart>=0.0.9,<1",  # FastAPI 解析 multipart/form-data（附件上传）
     "redis>=5,<6",
     "uvicorn[standard]>=0.34,<1",
     "chat-platform-grpc-python @ file:///D:/ChatMov/chat-common/python-sdk/dist/chat_platform_grpc_python-0.1.0-py3-none-any.whl",

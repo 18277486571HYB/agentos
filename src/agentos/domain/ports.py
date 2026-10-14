@@ -19,6 +19,7 @@ from agentos.domain.event import AgentEvent
 from agentos.domain.loop import DeltaCallback, LoopConfig, ModelResponse, ToolCall, ToolResult
 from agentos.domain.operation import Operation
 from agentos.domain.plugin import Plugin, PluginStatus
+from agentos.domain.ports_settings import SettingsRepository
 from agentos.domain.run import AgentRun, AgentStep
 from agentos.domain.session import Session
 from agentos.domain.task import RecoveryClaim, Task, TaskStatus
@@ -350,6 +351,7 @@ class UnitOfWork(Protocol):
     operations: OperationRepository
     tools: ToolRepository
     plugins: PluginRepository
+    settings: SettingsRepository
     outbox: OutboxPort
 
     async def lock_task_lease(

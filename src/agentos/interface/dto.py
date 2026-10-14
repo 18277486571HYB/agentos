@@ -200,12 +200,6 @@ class SessionResponse(_BaseDTO):
 # ---------------------------------------------------------------------------
 
 
-class SubmitTaskRequest(_BaseDTO):
-    """向 Session 提交 Task 的请求体。"""
-
-    input_message: str = Field(..., min_length=1, description="用户输入消息内容")
-
-
 class TaskResponse(_BaseDTO):
     """单条 Task 的响应体。"""
 

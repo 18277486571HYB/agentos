@@ -17,6 +17,7 @@ from agentos.application.ports.context_retriever import ContextRetrieverPort
 from agentos.application.ports.event_indexer import EventIndexerUnavailableError
 from agentos.application.ports.reranker import RerankerPort
 from agentos.application.ports.token_stream import TokenStreamPublisher
+from agentos.application.settings_registry import SettingsDefaults
 from agentos.bootstrap.config import AppConfig
 from agentos.domain.event import AgentEvent
 from agentos.domain.ports import UnitOfWork
@@ -136,7 +137,11 @@ async def run_worker(config: AppConfig) -> None:
         # Embedding 探测仅用于记录能力状态；事件索引器可在不可用时写入 content-only 文档。
         await _validate_embedding_for_worker(event_indexer)
 
-        tool_executor = _build_tool_executor(config)
+        from agentos.capability.attachment_catalog import DEFAULT_CATALOG
+
+        tool_executor = _build_tool_executor()
+        settings_defaults = SettingsDefaults.from_config(config)
+        settings_resolver = _build_settings_resolver(pool, settings_defaults)
         loop_runner = _build_task_loop_runner(
             uow_factory=typed_uow_factory,
             model_gateway=model_gateway,
@@ -147,6 +152,8 @@ async def run_worker(config: AppConfig) -> None:
             context_retrieval_top_k=config.context_retrieval_top_k,
             context_max_tokens=config.context_max_tokens,
             token_stream_publisher=stream_bus,
+            settings_resolver=settings_resolver,
+            default_settings=settings_defaults.snapshot(DEFAULT_CATALOG),
         )
 
         lease_repo = LeaseRepository(pool)
@@ -287,6 +294,8 @@ def _build_task_loop_runner(
     context_retrieval_top_k: int,
     context_max_tokens: int,
     token_stream_publisher: TokenStreamPublisher | None = None,
+    settings_resolver: Any = None,
+    default_settings: Any = None,
 ) -> Any:
     """组装 TaskLoopRunner；publisher 为 None 时走非流式路径。"""
     from agentos.runtime.task_loop_runner import TaskLoopRunner
@@ -300,17 +309,40 @@ def _build_task_loop_runner(
         context_retrieval_top_k=context_retrieval_top_k,
         context_max_tokens=context_max_tokens,
         token_stream_publisher=token_stream_publisher,
+        settings_resolver=settings_resolver,
+        default_settings=default_settings,
     )
     runner.set_context_engine_factory(context_engine_factory)
     return runner
 
 
-def _build_tool_executor(config: AppConfig) -> object:
+def _build_settings_resolver(pool: asyncpg.Pool, defaults: SettingsDefaults) -> Any:
+    """构建 Worker 进程的设置解析器（带进程内缓存，TTL 兜底）。
+
+    默认值来自 .env（`defaults`），使数据库数据丢失时仍由文件层兜底。
+    """
+    from agentos.application.settings_resolver import CachedSettingsResolver
+    from agentos.capability.attachment_catalog import DEFAULT_CATALOG
+
+    def _uow_factory() -> PostgresUnitOfWork:
+        return PostgresUnitOfWork(pool)
+
+    return CachedSettingsResolver(
+        uow_factory=cast(Callable[[], UnitOfWork], _uow_factory),
+        catalog=DEFAULT_CATALOG,
+        descriptors=defaults.descriptors(),
+    )
+
+
+def _build_tool_executor() -> object:
     from agentos.infrastructure.tools.builtin_tools import register_all_builtin_tools
+    from agentos.infrastructure.tools.inline_attachment_resolver import (
+        InlineAttachmentResolverFactory,
+    )
     from agentos.infrastructure.tools.inprocess_executor import InProcessToolExecutor
 
     register_all_builtin_tools()
-    return InProcessToolExecutor()
+    return InProcessToolExecutor(InlineAttachmentResolverFactory())
 
 
 def _build_context_adapters(
