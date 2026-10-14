@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import signal
 import socket
@@ -83,6 +84,8 @@ async def run_worker(config: AppConfig) -> None:
     pool: asyncpg.Pool | None = None
     queue_producer: QueueProducer | None = None
     stream_bus: Any = None
+    settings_bus: Any = None
+    settings_listen_task: asyncio.Task[Any] | None = None
     http_client: Any = None
     es_client: Any = None
     task_consumer: Any = None
@@ -142,6 +145,15 @@ async def run_worker(config: AppConfig) -> None:
         tool_executor = _build_tool_executor()
         settings_defaults = SettingsDefaults.from_config(config)
         settings_resolver = _build_settings_resolver(pool, settings_defaults)
+        # Worker 与 API 是不同进程，各自持有设置解析器缓存：必须同样订阅 Redis 失效广播，
+        # 否则 PUT /v1/settings 后本进程最长要等 TTL（默认 60s）才收敛。Redis 不可用时静默
+        # 降级，仍由 TTL 兜底。
+        if config.redis_url:
+            from agentos.infrastructure.redis_settings_invalidation import (
+                RedisSettingsInvalidationBus,
+            )
+
+            settings_bus = RedisSettingsInvalidationBus(config.redis_url, settings_resolver)
         loop_runner = _build_task_loop_runner(
             uow_factory=typed_uow_factory,
             model_gateway=model_gateway,
@@ -207,6 +219,11 @@ async def run_worker(config: AppConfig) -> None:
             background_tasks.append(
                 asyncio.create_task(index_consumer.run_forever(), name="event-index-consumer")
             )
+        if settings_bus is not None:
+            settings_listen_task = asyncio.create_task(
+                settings_bus.listen(), name="settings-invalidation-listen"
+            )
+            background_tasks.append(settings_listen_task)
 
         stop_event = asyncio.Event()
 
@@ -232,6 +249,9 @@ async def run_worker(config: AppConfig) -> None:
             task_consumer.stop()
         if index_consumer is not None:
             index_consumer.stop()
+        # 失效订阅是无限循环，必须先取消再 gather，否则会占满整个关闭超时。
+        if settings_listen_task is not None:
+            settings_listen_task.cancel()
 
         if background_tasks:
             try:
@@ -266,6 +286,9 @@ async def run_worker(config: AppConfig) -> None:
                 LOGGER.exception("关闭 RabbitMQ 发布器失败")
         if stream_bus is not None:
             await stream_bus.aclose()
+        if settings_bus is not None:
+            with contextlib.suppress(Exception):
+                await settings_bus.aclose()
         if pool is not None:
             await pool.close()
         LOGGER.info("Worker 进程已停止")

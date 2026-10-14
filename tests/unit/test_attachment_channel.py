@@ -332,3 +332,36 @@ async def test_builtin_tool_requires_attachment_id() -> None:
         attachments=[_inline()],
     )
     assert "缺少 attachment_id" in result.output
+
+
+@pytest.mark.asyncio
+async def test_builtin_tool_reports_image_is_not_readable_as_text() -> None:
+    """图片附件经工具读取时，必须明确回报「读不了图片」，绝不返回乱码。
+
+    图片本应走原生多模态通道；当模型仍调用文档工具时，工具要让它知道图片
+    无法作为文本解析，而不是把二进制按 UTF-8 解出乱码误导模型。
+    """
+    executor = InProcessToolExecutor(InlineAttachmentResolverFactory())
+    png = InlineAttachment(
+        attachment_id=uuid.uuid4().hex,
+        display_name="图片.png",
+        extension="png",
+        content=b"\x89PNG\r\n\x1a\n\x00\x01\x02\x03",
+    )
+    call = ToolCall(
+        id="call-6",
+        tool_name="document.read_attachment",
+        args={"attachment_id": png.attachment_id},
+    )
+    result = await executor.execute(
+        call,
+        tenant_id="tenant-a",
+        run_id="run-1",
+        step_id="step-1",
+        timeout_seconds=5,
+        session_id=str(uuid.uuid4()),
+        attachments=[png],
+    )
+    assert result.error is None
+    assert "图片" in result.output
+    assert "只能读取文档文本" in result.output
