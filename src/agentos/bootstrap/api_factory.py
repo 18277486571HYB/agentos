@@ -346,6 +346,25 @@ def create_app(
 
     app.add_middleware(HttpMetricsMiddleware)
 
+    # 每租户入口限流（认证依赖内按 principal.tenant_id 取令牌）；
+    # 未配置（per_minute=0）时保持 None，各依赖零开销放行。
+    from agentos.bootstrap.rate_limit_runtime import set_rate_limiter
+    from agentos.infrastructure.throttling.token_bucket import TokenBucketRateLimiter
+
+    if cfg.rate_limit_per_minute > 0:
+        set_rate_limiter(
+            TokenBucketRateLimiter(
+                per_minute=cfg.rate_limit_per_minute,
+                burst=cfg.rate_limit_burst or None,
+            )
+        )
+        LOGGER.info(
+            "入口限流已启用，每租户 %d 请求/分钟（进程内令牌桶）",
+            cfg.rate_limit_per_minute,
+        )
+    else:
+        set_rate_limiter(None)
+
     app.include_router(health_router.router)
     app.include_router(metrics_router.router)
     app.include_router(runs_router.router)
@@ -358,6 +377,12 @@ def create_app(
     app.add_exception_handler(RunNotFoundError, handle_run_not_found)  # type: ignore[arg-type]
     app.add_exception_handler(RunAlreadyTerminalError, handle_run_already_terminal)  # type: ignore[arg-type]
     app.add_exception_handler(RunNotActiveError, handle_run_not_active)  # type: ignore[arg-type]
+    from agentos.infrastructure.throttling.dependency import (
+        RateLimitExceededError,
+        rate_limit_response,
+    )
+
+    app.add_exception_handler(RateLimitExceededError, rate_limit_response)  # type: ignore[arg-type]
     app.add_exception_handler(Exception, handle_unhandled_exception)
 
     return app

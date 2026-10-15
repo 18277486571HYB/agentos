@@ -37,6 +37,7 @@
 | 409 | `RUN_ALREADY_TERMINAL` | 尝试迁移已处于终态的 Run |
 | 409 | `RUN_NOT_ACTIVE` | 向终态 Run 追加步骤 |
 | 409 | `CONFLICT` | 资源冲突（slug 重复、版本号冲突等） |
+| 429 | `RATE_LIMITED` | 租户超过限流额度（`AGENTOS_RATE_LIMIT_PER_MINUTE`）；响应带 `Retry-After` 秒数 |
 | 422 | `INVALID_ARGUMENT` | 请求参数非法（类型错误、值越界、扩展名不被允许等） |
 | 503 | — | 数据库连接尚未就绪 |
 | 500 | `INTERNAL_ERROR` | 服务器未处理异常（详情不对外暴露） |
@@ -549,3 +550,4 @@ active → archived
 | 0.8.0 | 2026-10-15 | 基础设施加固（无 API 变更）：引入版本化迁移（`scripts/migrate.py`，`schema_migrations` 版本表）；15 张业务表启用 PostgreSQL RLS 行级安全（fail-closed 多租户隔离），生产环境要求应用角色为非超级用户并配置 `AGENTOS_CONTROL_DATABASE_URL` 控制通道 |
 | 0.8.1 | 2026-10-15 | 对账失败收敛：`usage_recorded` 新增 `cost_status="unresolved"` 终态（对账窗口内未取到权威费用时补发，费用显式未知不伪造）；账本写入 `llm_cost_unresolved` 终态标记，消除永久 pending；新增 `AGENTOS_COST_RECONCILIATION_WINDOW_SECONDS`（缺省 1800 秒） |
 | 0.9.0 | 2026-10-15 | 可观测性：新增 `GET /metrics`（Prometheus 文本格式，零依赖）：HTTP 请求计数/延迟/进行中 + Outbox 积压、Task 状态、对账 pending/unresolved、近 24h token 与费用投影；业务段抓取失败仅丢段不 500 |
+| 0.9.1 | 2026-10-15 | 入口限流：每租户令牌桶（`AGENTOS_RATE_LIMIT_PER_MINUTE` / `AGENTOS_RATE_LIMIT_BURST`，缺省关闭），按已验证租户限流，超限 429 `RATE_LIMITED` + `Retry-After` |

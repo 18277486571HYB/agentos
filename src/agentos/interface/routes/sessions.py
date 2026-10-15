@@ -52,6 +52,11 @@ async def get_principal(request: Request) -> Principal:
     token = auth_header[len("Bearer ") :]
     verifier = request.app.state.container.token_verifier
     principal = await verifier.verify(token)
+    # 入口限流：按已验证租户取令牌（未配置限流时零开销放行）。
+    from agentos.bootstrap.rate_limit_runtime import get_rate_limiter
+    from agentos.infrastructure.throttling.dependency import enforce
+
+    enforce(principal, get_rate_limiter())
     # RLS 配合：把已认证租户绑定到请求协程，后续本请求内所有 UoW 事务
     # 自动注入 app.tenant_id；contextvar 随请求任务生死，无需显式清理。
     from agentos.infrastructure.postgres.tenant_context import bind_tenant

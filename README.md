@@ -153,6 +153,17 @@ API 进程暴露 `GET /metrics`（Prometheus 文本格式，无需认证——�
 
 业务段在每次抓取时经控制通道（`AGENTOS_CONTROL_DATABASE_URL`，回落主池）实时查询 PostgreSQL；查询失败时仅丢弃业务段（日志告警），不影响运行时段，Prometheus 侧用 `absent()` 告警。告警建议起点：`outbox_pending > 0 持续 10 分钟`、`cost_pending_reconciliation > 50`、`5xx 比例 > 1%`。
 
+### 入口限流（每租户）
+
+按**已验证租户**（JWT 中的 `principal.tenant_id`）做令牌桶限流，防止单租户打满全局。超限返回 `429` + `Retry-After` + 统一 `ErrorResponse`（code=`RATE_LIMITED`）。未验证的请求在限流前就被 401 拒绝——限流键只取认证后的租户，伪造租户头无法绕过。
+
+| 环境变量 | 说明 |
+|---|---|
+| `AGENTOS_RATE_LIMIT_PER_MINUTE` | 每租户每分钟最大请求数；**0（缺省）= 关闭限流** |
+| `AGENTOS_RATE_LIMIT_BURST` | 突发额度（桶容量）；缺省等于 per_minute |
+
+语义：进程内令牌桶——桶空后按速率回填，`Retry-After` 为预计等待秒数。**单进程语义**：多副本部署时每个副本各自限流（实际总额度 ≈ 配置 × 副本数）；需要全局精确配额时替换为 Redis 实现（接口不变）。公开路径（`/health`、`/metrics`）不限流。
+
 ### 启动 AgentOS
 
 ```powershell

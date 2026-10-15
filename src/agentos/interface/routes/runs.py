@@ -45,9 +45,12 @@ async def get_principal(request: Request) -> Principal:
     token = auth_header[len("Bearer "):]
     verifier = request.app.state.container.token_verifier
     principal = await verifier.verify(token)
-    # RLS 配合：绑定租户到请求协程（见 sessions.py 同名依赖的说明）。
+    # 入口限流 + RLS 配合（见 sessions.py 同名依赖的说明）。
+    from agentos.bootstrap.rate_limit_runtime import get_rate_limiter
     from agentos.infrastructure.postgres.tenant_context import bind_tenant
+    from agentos.infrastructure.throttling.dependency import enforce
 
+    enforce(principal, get_rate_limiter())
     bind_tenant(principal.tenant_id)
     return principal
 

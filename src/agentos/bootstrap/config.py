@@ -33,6 +33,8 @@ _DEFAULT_COST_RECONCILIATION_INTERVAL_SECONDS = 5.0
 _DEFAULT_COST_RECONCILIATION_WINDOW_SECONDS = 1800.0
 _DEFAULT_REDIS_URL = ""
 _DEFAULT_ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024
+# 入口限流：每租户每分钟允许的请求数；0 表示关闭限流（缺省）。
+_DEFAULT_RATE_LIMIT_PER_MINUTE = 0
 
 
 class ConfigurationError(ValueError):
@@ -104,6 +106,9 @@ class AppConfig:
     attachment_allowed_extensions: tuple[str, ...] = ()
     # 是否允许图片走原生多模态通道。
     attachment_native_images_enabled: bool = True
+    # 每租户每分钟最大请求数（突发额度默认等于 per_minute）；0=关闭限流。
+    rate_limit_per_minute: int = _DEFAULT_RATE_LIMIT_PER_MINUTE
+    rate_limit_burst: int = 0
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> AppConfig:
@@ -234,6 +239,16 @@ class AppConfig:
             ),
             attachment_native_images_enabled=_read_bool(
                 source, "AGENTOS_ATTACHMENT_NATIVE_IMAGES_ENABLED", True
+            ),
+            rate_limit_per_minute=_read_int(
+                source,
+                "AGENTOS_RATE_LIMIT_PER_MINUTE",
+                _DEFAULT_RATE_LIMIT_PER_MINUTE,
+                minimum=0,
+                maximum=1_000_000,
+            ),
+            rate_limit_burst=_read_int(
+                source, "AGENTOS_RATE_LIMIT_BURST", 0, minimum=0, maximum=1_000_000
             ),
         )
         config.validate()
