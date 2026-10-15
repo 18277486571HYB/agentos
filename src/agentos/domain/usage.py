@@ -21,6 +21,7 @@ class UsageCategory(StrEnum):
     LLM_INPUT_TOKENS = "llm_input_tokens"  # 模型输入 token
     LLM_OUTPUT_TOKENS = "llm_output_tokens"  # 模型输出 token
     LLM_COST = "llm_cost"  # 一次模型调用的权威费用（微美元），quantity=1
+    LLM_COST_UNRESOLVED = "llm_cost_unresolved"  # 对账窗口内未能取到权威费用：费用未知（终态）
     TOOL_CALL = "tool_call"  # 工具调用次数
     CAPABILITY_UNIT = "capability_unit"  # 能力单元（如图片生成张数）
     STORAGE_BYTES = "storage_bytes"  # 存储用量（字节）

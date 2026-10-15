@@ -258,8 +258,16 @@ class UsageRepository(Protocol):
         """统计租户在给定时间之后的工具调用累计次数，用于配额检查。"""
         ...
 
-    async def list_pending_cost(self, *, limit: int) -> list[CostReconciliationItem]:
-        """列出「已结算 token、尚未写入 llm_cost」的模型调用，供成本对账。"""
+    async def list_pending_cost(
+        self, *, limit: int, window_seconds: float
+    ) -> list[CostReconciliationItem]:
+        """列出「已结算 token、对账窗口内、尚未写入费用终态」的模型调用。"""
+        ...
+
+    async def list_expired_cost(
+        self, *, limit: int, window_seconds: float
+    ) -> list[CostReconciliationItem]:
+        """列出「对账窗口已过、仍无权威费用」的调用，供写入放弃标记收敛账本。"""
         ...
 
 

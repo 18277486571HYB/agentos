@@ -11,7 +11,12 @@
 2. 同一事务内写入一条 category=llm_cost 的费用记录（幂等键 cost:<request_id>）。
 3. 追加一条 cost_status=final 的 usage_recorded 事件，把费用随事件流回推给客户端。
 
-查不到费用或未配置 PAT 时跳过：token 事件已发出，费用保持「未知」而不伪造。
+失败收敛（避免永久 pending）：
+- 超过对账窗口（window_seconds，默认 1800s）仍未取到权威费用的调用，
+  每轮由过期清扫写入一条 category=llm_cost_unresolved 的**终态标记**并
+  补发 cost_status=unresolved 事件：费用显式「未知」，绝不伪造为 0。
+- 已写入 llm_cost 或 llm_cost_unresolved 的调用不再进入任何候选，
+  账本收敛，业务侧可按 category 精确区分「已计费 / 费用未知」。
 """
 
 from __future__ import annotations
@@ -32,6 +37,7 @@ LOGGER = logging.getLogger(__name__)
 
 _DEFAULT_BATCH_SIZE = 50
 _DEFAULT_INTERVAL_SECONDS = 5.0
+_DEFAULT_WINDOW_SECONDS = 1800.0
 
 
 class CostReconciler:
@@ -44,19 +50,23 @@ class CostReconciler:
         cost_lookup: NewApiLogCostLookup,
         batch_size: int = _DEFAULT_BATCH_SIZE,
         interval_seconds: float = _DEFAULT_INTERVAL_SECONDS,
+        window_seconds: float = _DEFAULT_WINDOW_SECONDS,
         control_uow_factory: Callable[[], UnitOfWork] | None = None,
     ) -> None:
         if batch_size <= 0:
             raise ValueError("batch_size 必须大于 0")
         if interval_seconds <= 0:
             raise ValueError("interval_seconds 必须大于 0")
+        if window_seconds <= 0:
+            raise ValueError("window_seconds 必须大于 0")
         self._uow_factory = uow_factory
         # 扫描候选（跨租户全局查询）走控制通道；未注入时回落主 UoW 工厂
-        #（本地单超级用户连接不受 RLS 约束，行为不变）。
+        # （本地单超级用户连接不受 RLS 约束，行为不变）。
         self._control_uow_factory = control_uow_factory or uow_factory
         self._cost_lookup = cost_lookup
         self._batch_size = batch_size
         self._interval = interval_seconds
+        self._window_seconds = window_seconds
         self._stop_event = asyncio.Event()
         self._running = False
 
@@ -81,7 +91,8 @@ class CostReconciler:
         LOGGER.info("CostReconciler 已停止")
 
     async def reconcile_once(self) -> int:
-        """对账一批候选，返回成功写入费用记录的数量。"""
+        """对账一批候选并清扫过期项，返回本轮写入终态记录的数量。"""
+        await self._expire_stale()
         items = await self._load_pending()
         processed = 0
         for item in items:
@@ -92,7 +103,81 @@ class CostReconciler:
     async def _load_pending(self) -> list[CostReconciliationItem]:
         uow = self._control_uow_factory()
         async with uow as active:
-            return await active.usage.list_pending_cost(limit=self._batch_size)
+            return await active.usage.list_pending_cost(
+                limit=self._batch_size, window_seconds=self._window_seconds
+            )
+
+    async def _expire_stale(self) -> int:
+        """把窗口外仍无权威费用的调用标记为 llm_cost_unresolved（终态收敛）。"""
+        uow = self._control_uow_factory()
+        async with uow as active:
+            expired = await active.usage.list_expired_cost(
+                limit=self._batch_size, window_seconds=self._window_seconds
+            )
+        if not expired:
+            return 0
+        for item in expired:
+            await self._mark_unresolved(item)
+        LOGGER.warning(
+            "成本对账窗口已过，%d 次模型调用标记为费用未知（llm_cost_unresolved）",
+            len(expired),
+            extra={
+                "window_seconds": self._window_seconds,
+                "oldest_correlation_id": expired[0].correlation_id,
+                "newest_correlation_id": expired[-1].correlation_id,
+            },
+        )
+        return len(expired)
+
+    async def _mark_unresolved(self, item: CostReconciliationItem) -> None:
+        """写入放弃标记并发 cost_status=unresolved 事件（费用未知，不伪造为 0）。"""
+        from agentos.infrastructure.postgres.tenant_context import tenant_scope
+
+        uow = self._uow_factory()
+        with tenant_scope(item.tenant_id):
+            async with uow as active:
+                await active.usage.save(
+                    UsageRecord.create(
+                        tenant_id=item.tenant_id,
+                        agent_id=item.agent_id,
+                        category=UsageCategory.LLM_COST_UNRESOLVED,
+                        quantity=1,
+                        session_id=item.session_id,
+                        task_id=item.task_id,
+                        run_id=item.run_id,
+                        model_id=item.model_id,
+                        unit_cost_micro_usd=0,
+                        correlation_id=item.correlation_id,
+                        metadata={
+                            "new_api_request_id": item.request_id,
+                            "total_tokens": item.total_tokens,
+                            "source": "new_api_log",
+                            "reason": "reconciliation_window_expired",
+                        },
+                    )
+                )
+                if item.session_id is not None:
+                    await active.events.append(
+                        AgentEvent.create(
+                            tenant_id=item.tenant_id,
+                            session_id=item.session_id,
+                            event_type=EventType.USAGE_RECORDED,
+                            task_id=item.task_id,
+                            step_index=item.step_index,
+                            correlation_id=item.correlation_id,
+                            payload={
+                                "cost_status": "unresolved",
+                                "model_id": item.model_id,
+                                "input_tokens": item.input_tokens,
+                                "output_tokens": item.output_tokens,
+                                "total_tokens": item.total_tokens,
+                                "cost_micro_usd": None,
+                                "currency": "USD",
+                                "new_api_request_id": item.request_id,
+                            },
+                        )
+                    )
+                await active.commit()
 
     async def _reconcile_one(self, item: CostReconciliationItem) -> bool:
         if not item.request_id:

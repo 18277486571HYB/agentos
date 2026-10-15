@@ -28,6 +28,7 @@ _SQL_INSERT = _load_sql("usage_insert.sql")
 _SQL_SUM_TOKENS = _load_sql("usage_sum_tokens.sql")
 _SQL_SUM_TOOL_CALLS = _load_sql("usage_sum_tool_calls.sql")
 _SQL_COST_PENDING = _load_sql("usage_cost_pending.sql")
+_SQL_COST_EXPIRED = _load_sql("usage_cost_expired.sql")
 
 
 class PostgresUsageRepository:
@@ -79,9 +80,21 @@ class PostgresUsageRepository:
             return 0
         return int(row["total_tool_calls"])
 
-    async def list_pending_cost(self, *, limit: int) -> list[CostReconciliationItem]:
-        """列出「已结算 token、尚未写入 llm_cost」的模型调用（按发生时间升序）。"""
-        rows = await self._conn.fetch(_SQL_COST_PENDING, limit)
+    async def list_pending_cost(
+        self, *, limit: int, window_seconds: float
+    ) -> list[CostReconciliationItem]:
+        """列出「已结算 token、对账窗口内、尚未写入费用终态」的模型调用。"""
+        rows = await self._conn.fetch(_SQL_COST_PENDING, limit, window_seconds)
+        return self._to_items(rows)
+
+    async def list_expired_cost(
+        self, *, limit: int, window_seconds: float
+    ) -> list[CostReconciliationItem]:
+        """列出「对账窗口已过、仍无权威费用」的调用，供写入放弃标记。"""
+        rows = await self._conn.fetch(_SQL_COST_EXPIRED, limit, window_seconds)
+        return self._to_items(rows)
+
+    def _to_items(self, rows: list[asyncpg.Record]) -> list[CostReconciliationItem]:
         return [
             CostReconciliationItem(
                 tenant_id=row["tenant_id"],

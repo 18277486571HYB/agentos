@@ -407,6 +407,7 @@ def _build_cost_reconciler(
         uow_factory=typed_uow_factory,
         cost_lookup=lookup,
         interval_seconds=config.cost_reconciliation_interval_seconds,
+        window_seconds=config.cost_reconciliation_window_seconds,
         control_uow_factory=control_uow_factory,
     )
 

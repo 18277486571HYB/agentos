@@ -29,6 +29,8 @@ _DEFAULT_NEW_API_TIMEOUT_SECONDS = 120.0
 _DEFAULT_NEW_API_QUOTA_PER_UNIT = 500_000
 # 成本对账任务：模型调用完成后异步回查 New API 日志，补齐权威费用。
 _DEFAULT_COST_RECONCILIATION_INTERVAL_SECONDS = 5.0
+# 对账窗口：超过该秒数仍未取到权威费用的调用标记为费用未知（终态收敛）。
+_DEFAULT_COST_RECONCILIATION_WINDOW_SECONDS = 1800.0
 _DEFAULT_REDIS_URL = ""
 _DEFAULT_ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024
 
@@ -74,6 +76,8 @@ class AppConfig:
     new_api_quota_per_unit: int = _DEFAULT_NEW_API_QUOTA_PER_UNIT
     # 成本对账轮询间隔（秒）。
     cost_reconciliation_interval_seconds: float = _DEFAULT_COST_RECONCILIATION_INTERVAL_SECONDS
+    # 成本对账窗口（秒）：窗口外仍无费用的调用标记为 llm_cost_unresolved。
+    cost_reconciliation_window_seconds: float = _DEFAULT_COST_RECONCILIATION_WINDOW_SECONDS
     # RabbitMQ
     rabbitmq_url: str = ""
     rabbitmq_exchange: str = "agentos.tasks"
@@ -168,6 +172,12 @@ class AppConfig:
                 "AGENTOS_COST_RECONCILIATION_INTERVAL_SECONDS",
                 _DEFAULT_COST_RECONCILIATION_INTERVAL_SECONDS,
                 minimum=0.5,
+            ),
+            cost_reconciliation_window_seconds=_read_float(
+                source,
+                "AGENTOS_COST_RECONCILIATION_WINDOW_SECONDS",
+                _DEFAULT_COST_RECONCILIATION_WINDOW_SECONDS,
+                minimum=60.0,
             ),
             rabbitmq_url=source.get("AGENTOS_RABBITMQ_URL", ""),
             rabbitmq_exchange=source.get("AGENTOS_RABBITMQ_EXCHANGE", "agentos.tasks"),

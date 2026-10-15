@@ -119,7 +119,9 @@ Redis 只承载 SSE 的 `event: delta` 瞬时增量（reasoning / content token�
 1. **token 计数**：推理返回时立即下发（`cost_status: "pending"`）。
 2. **权威费用**：由 Worker 的 `CostReconciler` 异步回查 New API 计费日志补齐（`cost_status: "final"`），单位为微美元。费用取自 New API 日志行 `quota`（已含分组折扣），按 `micro_usd = round(quota / quota_per_unit × 1_000_000)` 换算。
 
-设计要点：模型调用路径**绝不因费用回查而增加延迟**；候选来自 `usage_records` 中「已结算 token、尚未写 `llm_cost`」的行（**DB 即队列**，无需额外表）；回查依赖 New API 的 `X-Oneapi-Request-Id` 响应头，与日志行 `request_id` 同值。查不到费用或未配置 PAT 时只下发 token，费用保持未知而**不伪造**。用量记录以 `(tenant_id, correlation_id, category)` 唯一约束保证幂等——任务重试/恢复不会重复计数。
+设计要点：模型调用路径**绝不因费用回查而增加延迟**；候选来自 `usage_records` 中「已结算 token、尚未写费用终态」的行（**DB 即队列**，无需额外表）；回查依赖 New API 的 `X-Oneapi-Request-Id` 响应头，与日志行 `request_id` 同值。查不到费用或未配置 PAT 时只下发 token，费用保持未知而**不伪造**。用量记录以 `(tenant_id, correlation_id, category)` 唯一约束保证幂等——任务重试/恢复不会重复计数。
+
+**失败收敛**：超过对账窗口（缺省 30 分钟）仍未取到权威费用的调用，会被写入一条 `llm_cost_unresolved` 终态标记并补发 `cost_status="unresolved"` 事件——费用显式「未知」，账本收敛，业务侧可按 category 精确区分「已计费 / 费用未知」，不存在永久 pending。
 
 相关环境变量：
 
@@ -128,6 +130,7 @@ Redis 只承载 SSE 的 `event: delta` 瞬时增量（reasoning / content token�
 | `AGENTOS_NEW_API_PAT` | 回查单请求费用的 New API Personal Access Token（`nap_` 前缀）。**留空则关闭成本对账**，只下发 token |
 | `AGENTOS_NEW_API_QUOTA_PER_UNIT` | quota→USD 换算比例，对应 New API 的 `QuotaPerUnit`，缺省 `500000`（即 500000 quota = $1） |
 | `AGENTOS_COST_RECONCILIATION_INTERVAL_SECONDS` | 成本对账轮询间隔（秒），缺省 `5` |
+| `AGENTOS_COST_RECONCILIATION_WINDOW_SECONDS` | 对账窗口（秒），缺省 `1800`；窗口外仍无费用的调用标记为费用未知（`llm_cost_unresolved` 终态） |
 
 为什么需要 PAT：经典 `sk-` key 是**token 级**凭据，访问用户级日志 `GET /api/log/self` 会返回 401；只有 PAT（或后台登录会话）才能按 `request_id` 回查权威费用。PAT 需在 New API 后台创建，scope 至少包含 `usage:read`。
 

@@ -511,21 +511,22 @@ active → archived
 
 基座对**每次模型调用**（AgentLoop 的每个 step，含工具往返）都通过 `usage_recorded` 事件上报，粒度是「一次调用」而非「一次任务」。客户端按 `task_id` + `step_index` 归并即可得到整个任务的合计。
 
-一次调用下发**两条** `usage_recorded`，用 `cost_status` 区分：
+一次调用最多下发**三条** `usage_recorded`（通常两条），用 `cost_status` 区分：
 
 1. `cost_status: "pending"` —— 推理返回时立即下发，携带 `input_tokens` / `output_tokens` / `total_tokens`，`cost_micro_usd` 为 `null`。
 2. `cost_status: "final"` —— 基座随后异步回查 New API 日志拿到权威费用后补发，`cost_micro_usd` 为该次调用的费用（整秒级延迟，同一条 `correlation_id`）。
+3. `cost_status: "unresolved"` —— 对账窗口（缺省 30 分钟）内未能取到权威费用时的**终态**：`cost_micro_usd` 保持 `null`，费用显式未知（不伪造为 0），此后不再补发。
 
 | 字段 | 说明 |
 |---|---|
-| `cost_status` | `pending`（仅 token）或 `final`（token + 费用） |
+| `cost_status` | `pending`（仅 token）、`final`（token + 费用）或 `unresolved`（终态：费用未知） |
 | `model_id` | 本次调用使用的模型标识 |
 | `input_tokens` / `output_tokens` / `total_tokens` | 该次调用的 token 计数；供应商未报告时为 `null` |
 | `cost_micro_usd` | 该次调用的费用，单位为**微美元**（1 USD = 1,000,000）。`pending` 时为 `null` |
 | `currency` | 固定为 `USD` |
 | `new_api_request_id` | New API 的请求 ID（`X-Oneapi-Request-Id`），用于与上游日志核对；缺失时为 `null` |
 
-说明：费用是 New API 计费日志的**权威值**（已含分组折扣），由基座异步对账写入；对账失败或未配置 `AGENTOS_NEW_API_PAT` 时只下发 `pending`（token 照给，费用恒为 `null`），**不伪造费用**。`usage_recorded` 是计费事实事件，不写入检索索引。
+说明：费用是 New API 计费日志的**权威值**（已含分组折扣），由基座异步对账写入；未配置 `AGENTOS_NEW_API_PAT` 时只下发 `pending`（token 照给，费用恒为 `null`）；窗口内回查失败的调用最终收敛为 `unresolved` 终态，**任何情况下都不伪造费用**。`usage_recorded` 是计费事实事件，不写入检索索引。
 
 ---
 
@@ -542,3 +543,4 @@ active → archived
 | 0.6.0 | 2026-10-13 | 新增平台设置接口：`GET/PUT /v1/settings`、`GET /v1/settings/{key}`，`If-Match` 乐观并发（409），写入含审计与跨进程失效广播；提交期附件准入由本租户设置决定（扩展名/大小），`attachment.max_bytes`、`attachment.allowed_extensions`、`attachment.native_images_enabled` 可运行期修改（值域为 Catalog 子集） |
 | 0.7.0 | 2026-10-13 | 设置默认值下沉到配置文件：`GET /v1/settings` 的 `source` 由 `catalog` 改为 `default`，值来自 `.env`（`AGENTOS_ATTACHMENT_MAX_BYTES` / `AGENTOS_ATTACHMENT_ALLOWED_EXTENSIONS` / `AGENTOS_ATTACHMENT_NATIVE_IMAGES_ENABLED`）；数据库无对应行时以文件默认为有效值，DB 丢失也可兜底；`.env` 越界（Catalog 之外扩展名）在进程启动即失败 |
 | 0.8.0 | 2026-10-15 | 基础设施加固（无 API 变更）：引入版本化迁移（`scripts/migrate.py`，`schema_migrations` 版本表）；15 张业务表启用 PostgreSQL RLS 行级安全（fail-closed 多租户隔离），生产环境要求应用角色为非超级用户并配置 `AGENTOS_CONTROL_DATABASE_URL` 控制通道 |
+| 0.8.1 | 2026-10-15 | 对账失败收敛：`usage_recorded` 新增 `cost_status="unresolved"` 终态（对账窗口内未取到权威费用时补发，费用显式未知不伪造）；账本写入 `llm_cost_unresolved` 终态标记，消除永久 pending；新增 `AGENTOS_COST_RECONCILIATION_WINDOW_SECONDS`（缺省 1800 秒） |
