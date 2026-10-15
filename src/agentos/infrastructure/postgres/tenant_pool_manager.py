@@ -25,6 +25,12 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(__name__)
 
+# 平台内置数据(插件/工具/技能)的租户标识。它不是一个可路由的业务租户:
+# 分库后这些行在**每个**租户库中各有一份(RLS 策略让它们对所有租户可读),
+# 因此按模板合成为 agentos___platform__ 必然指向不存在的库。路由必须把
+# 平台作用域映射回主池——主池就是控制库,而 bootstrap 正是经控制库写入的。
+_PLATFORM_TENANT_ID = "__platform__"
+
 
 class TenantPoolManager:
     """租户级连接池的缓存与生命周期管理。"""
@@ -60,6 +66,9 @@ class TenantPoolManager:
         """取租户池;解析不到 DSN(单库模式/目录未命中)时返回主池。"""
         if self._closed:
             return self._main_pool
+        if tenant_id == _PLATFORM_TENANT_ID:
+            # 平台作用域不是业务租户,不合成 DSN(见 _PLATFORM_TENANT_ID 说明)。
+            return self._main_pool
         dsn = self._directory.resolve(tenant_id)
         if dsn is None:
             # 目录未命中:异步解析(可能建池),失败回落主池
@@ -82,6 +91,8 @@ class TenantPoolManager:
 
         供无法 await 的同步回调;未命中场景由上游 ensure 预热后即命中。
         """
+        if tenant_id == _PLATFORM_TENANT_ID:
+            return self._main_pool
         pool = self._pools.get(tenant_id)
         if pool is not None:
             self._last_used[tenant_id] = time.monotonic()

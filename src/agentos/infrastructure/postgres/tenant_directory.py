@@ -123,6 +123,10 @@ class TenantDatabaseDirectory:
         result: list[tuple[str, str | None]] = []
         for row in rows:
             tenant_id = str(row["tenant_key"])
+            if tenant_id == "__platform__":
+                # 平台内置数据不是可路由租户:其行在每个租户库各有一份,
+                # 按模板合成会指向不存在的库。扇出已由主池代表。
+                continue
             dsn = row["dsn"] and str(row["dsn"])
             if not dsn:
                 try:

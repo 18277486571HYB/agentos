@@ -187,6 +187,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         from agentos.bootstrap.metrics_runtime import set_metrics_pool
 
         control_dsn = config.control_database_url.strip()
+        metrics_pool: asyncpg.Pool | None = None
         if control_dsn:
             metrics_pool = await asyncpg.create_pool(control_dsn, min_size=1, max_size=2)
             set_metrics_pool(metrics_pool)
