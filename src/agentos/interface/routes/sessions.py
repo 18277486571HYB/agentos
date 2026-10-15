@@ -51,7 +51,13 @@ async def get_principal(request: Request) -> Principal:
         raise AuthenticationError("缺少 Authorization: Bearer <token> 请求头")
     token = auth_header[len("Bearer ") :]
     verifier = request.app.state.container.token_verifier
-    return await verifier.verify(token)
+    principal = await verifier.verify(token)
+    # RLS 配合：把已认证租户绑定到请求协程，后续本请求内所有 UoW 事务
+    # 自动注入 app.tenant_id；contextvar 随请求任务生死，无需显式清理。
+    from agentos.infrastructure.postgres.tenant_context import bind_tenant
+
+    bind_tenant(principal.tenant_id)
+    return principal
 
 
 PrincipalDep = Annotated[Principal, Depends(get_principal)]

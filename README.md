@@ -177,18 +177,40 @@ uv run agentos-console ask --tenant-id <tenant-id> --session-id <session-uuid> "
 
 ## 数据库初始化与升级
 
-表结构当前统一维护在 `scripts/schema.sql`，脚本可重复执行。它对新表使用 `CREATE TABLE IF NOT EXISTS`，对 Recovery、Outbox 投递租约和历史 Session Agent 列使用增量 `ALTER`。这不是完整的版本化 migration 系统；`CREATE TABLE IF NOT EXISTS` 不会自动修正已有表的类型、约束或索引。
+表结构维护走**版本化迁移**（`migrations/versions/NNNN_name.sql`），由 `scripts/migrate.py` 管理；`scripts/schema.sql` 保留为「全新空库冷启动」脚本（含全部表 + RLS 策略 + 版本表），可重复执行。
 
-首次或本地隔离环境初始化：
+| 命令 | 作用 |
+|---|---|
+| `uv run python scripts/migrate.py status` | 查看已应用/待应用版本 |
+| `uv run python scripts/migrate.py upgrade` | 应用全部待应用迁移（每迁移独立事务） |
+| `uv run python scripts/migrate.py baseline --version 0006` | 存量库补记基线（不执行 DDL） |
+
+迁移文件是纯 SQL（可 `\i` 引用 `src/agentos/infrastructure/postgres/sql/` 共享文件）；Alembic 曾被评估后移除（无 ORM、SQL 集中管理的项目规则下引入 SQLAlchemy 元数据得不偿失），本脚本提供同等能力。新库初始化：
 
 ```powershell
 # Compose 本地 PostgreSQL：用户和数据库均为 agentos，主机端口默认为 55432
 psql -U agentos -h 127.0.0.1 -p 55432 -d agentos -f scripts/schema.sql
 ```
 
-已有历史数据库升级前必须备份，并在维护窗口执行脚本后检查 `sessions`、`tasks`、`outbox`、`task_leases`、`agent_events` 的列、约束和索引。历史 0002 Schema 中的 `sessions.agent_id` 和 `agent_version_id` 会被保留但改为可空，以兼容当前 Session Repository；不要直接删除历史数据或表。若旧库存在重复 `(session_id, sequence)` 或重复 Outbox 幂等键，必须先人工清理，不能绕过唯一约束。
+已有历史数据库升级前必须备份。存量库首次接入版本化迁移时，先按实际状态 `baseline`（如已手工执行过 schema.sql 的全部内容则 `--version 0007`），再 `upgrade`。历史 0002 Schema 中的 `sessions.agent_id` 和 `agent_version_id` 会被保留但改为可空，以兼容当前 Session Repository；不要直接删除历史数据或表。若旧库存在重复 `(session_id, sequence)` 或重复 Outbox 幂等键，必须先人工清理，不能绕过唯一约束。
 
 如果本地没有 `psql` 命令行，可以在 pgAdmin 或 DBeaver 中执行同一脚本。当前没有经过真实数据库连接验收时，只能报告单元测试通过，不能报告 Schema 升级或并发写入已验收。
+
+### 行级安全（RLS）多租户隔离
+
+15 张含 `tenant_id` 的业务表全部启用 RLS，策略 **fail-closed**：`app.tenant_id` 未设置的连接查不到任何行。租户上下文由应用层注入：
+
+- **API 请求**：认证依赖（`get_principal`）验证 JWT 后把 `principal.tenant_id` 绑定到请求协程（contextvar），该请求内所有事务自动 `SET LOCAL app.tenant_id`。
+- **Worker 消息**：TaskHandler / EventIndexHandler / CostReconciler 按消息携带的租户包裹处理过程。
+- **平台共享数据**：`tool_registry` / `plugins` / `skills` 的 `__platform__` 行对所有租户只读可见；`agent_settings` 的全局默认行（`tenant_id='*'`）同样只读可见，写入仍限本租户。
+- **跨租户控制通道**：Outbox 领取、Lease 管理、Recovery 扫描、成本对账扫描是设计上的全局操作，走 `AGENTOS_CONTROL_DATABASE_URL` 指向的 BYPASSRLS 角色；**生产环境必须配置**，本地/测试（单超级用户 DSN）可省略并回落主连接（超级用户天然不受 RLS 约束）。
+
+| 环境变量 | 说明 |
+|---|---|
+| `AGENTOS_DATABASE_URL` | 应用通道：受 RLS 约束的非超级用户角色 |
+| `AGENTOS_CONTROL_DATABASE_URL` | 控制通道：BYPASSRLS 角色（Outbox/Lease/Recovery/对账扫描）；生产必配，本地可省 |
+
+RLS 生效的前提是应用角色**不是超级用户**：本地 `postgres` 用户是超级用户，RLS 对其静默不生效——这是有意保持的本地兼容行为；生产部署必须创建非超级用户角色 + BYPASSRLS 控制角色（`deploy/` 的 Compose 角色不满足生产要求，仅本地开发用）。
 
 ## 可靠事件流与 Worker 运行语义
 

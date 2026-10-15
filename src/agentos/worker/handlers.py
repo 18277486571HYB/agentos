@@ -81,7 +81,13 @@ class TaskHandler:
                 cancel_event.set()
 
     async def handle(self, message: TaskMessage) -> None:
-        """处理一条消息；路由到对应的动作处理器。"""
+        """处理一条消息；路由到对应的动作处理器。
+
+        整个处理过程包裹在消息租户的数据库作用域内：后续所有 UoW 事务
+        自动注入 app.tenant_id（RLS 行级安全），续租等子任务继承该上下文。
+        """
+        from agentos.infrastructure.postgres.tenant_context import tenant_scope
+
         action = message.action
         LOGGER.info(
             "TaskHandler 收到消息",
@@ -92,18 +98,19 @@ class TaskHandler:
             },
         )
 
-        if action == TaskAction.EXECUTE_TASK:
-            await self._handle_execute(message)
-        elif action == TaskAction.CANCEL_TASK:
-            await self._handle_cancel(message)
-        elif action == TaskAction.RECOVER_TASK:
-            await self._handle_recover(message)
-        else:
-            # 未知 action 采用 skip 策略，不抛错
-            LOGGER.warning(
-                "未知 TaskAction，跳过消息",
-                extra={"action": action, "task_id": message.task_id},
-            )
+        with tenant_scope(message.tenant_id):
+            if action == TaskAction.EXECUTE_TASK:
+                await self._handle_execute(message)
+            elif action == TaskAction.CANCEL_TASK:
+                await self._handle_cancel(message)
+            elif action == TaskAction.RECOVER_TASK:
+                await self._handle_recover(message)
+            else:
+                # 未知 action 采用 skip 策略，不抛错
+                LOGGER.warning(
+                    "未知 TaskAction，跳过消息",
+                    extra={"action": action, "task_id": message.task_id},
+                )
 
     async def _handle_execute(self, message: TaskMessage) -> None:
         """执行 Task：获取租约 → 运行 AgentLoop → 更新状态 → 释放租约。"""

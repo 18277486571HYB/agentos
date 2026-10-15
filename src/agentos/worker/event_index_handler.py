@@ -35,13 +35,19 @@ class EventIndexHandler:
         self._indexer = indexer
 
     async def handle(self, message: EventIndexMessage) -> None:
-        """处理消息；返回成功后消费者才允许 ACK。"""
+        """处理消息；返回成功后消费者才允许 ACK。
+
+        重载事件的过程包裹在消息租户的数据库作用域内（RLS 行级安全）。
+        """
+        from agentos.infrastructure.postgres.tenant_context import tenant_scope
+
         uow = self._uow_factory()
-        async with uow as active_uow:
-            event = await active_uow.events.get_by_id(
-                message.event_id,
-                message.tenant_id,
-            )
+        with tenant_scope(message.tenant_id):
+            async with uow as active_uow:
+                event = await active_uow.events.get_by_id(
+                    message.event_id,
+                    message.tenant_id,
+                )
 
         if event is None:
             raise EventIndexPermanentError(f"索引消息引用的事件不存在：{message.event_id}")

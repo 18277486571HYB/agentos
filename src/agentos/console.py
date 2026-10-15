@@ -242,14 +242,18 @@ async def _inspect_context(
         runtime.uow_factory,
         runtime.context_engine_factory,
     )
-    session = await service.get_session(tenant_id=tenant_id, session_id=session_id)
-    loop_config = _loop_config(config, session.config, args)
-    return await service.inspect(
-        tenant_id=tenant_id,
-        session_id=session_id,
-        query=query,
-        loop_config=loop_config,
-    )
+    # RLS 配合：上下文检查的数据库访问绑定到指定租户。
+    from agentos.infrastructure.postgres.tenant_context import tenant_scope
+
+    with tenant_scope(tenant_id):
+        session = await service.get_session(tenant_id=tenant_id, session_id=session_id)
+        loop_config = _loop_config(config, session.config, args)
+        return await service.inspect(
+            tenant_id=tenant_id,
+            session_id=session_id,
+            query=query,
+            loop_config=loop_config,
+        )
 
 
 def _message_dict(index: int, message: ModelMessage) -> dict[str, object]:
@@ -328,17 +332,21 @@ async def _run_ask(
     config: AppConfig,
     args: argparse.Namespace,
 ) -> tuple[dict[str, object], dict[str, object] | None]:
-    task = await TaskApplicationService(runtime.uow_factory()).submit_task(
-        tenant_id=args.tenant_id,
-        session_id=args.session_id,
-        input_message=args.question,
-    )
-    task, timed_out = await _wait_for_task(
-        runtime,
-        tenant_id=args.tenant_id,
-        task=task,
-        wait_seconds=args.wait_seconds,
-    )
+    # RLS 配合：console 的全部数据库访问绑定到指定租户（本地/测试调试工具）。
+    from agentos.infrastructure.postgres.tenant_context import tenant_scope
+
+    with tenant_scope(args.tenant_id):
+        task = await TaskApplicationService(runtime.uow_factory()).submit_task(
+            tenant_id=args.tenant_id,
+            session_id=args.session_id,
+            input_message=args.question,
+        )
+        task, timed_out = await _wait_for_task(
+            runtime,
+            tenant_id=args.tenant_id,
+            task=task,
+            wait_seconds=args.wait_seconds,
+        )
     context = None
     if args.show_context:
         context = await _run_context(

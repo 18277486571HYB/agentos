@@ -196,11 +196,16 @@ async def bootstrap_builtin_plugins(uow_factory: Callable[[], UnitOfWork]) -> No
     # 先注册所有内置工具函数到 InProcessToolExecutor（幂等）
     register_all_builtin_tools()
 
+    # RLS 配合：内置插件行属 __platform__ 租户；启动预装必须在该作用域内
+    # 执行，否则受 RLS 约束的应用角色会被 WITH CHECK 拒绝。
+    from agentos.infrastructure.postgres.tenant_context import tenant_scope
+
     uow = uow_factory()
-    async with uow as u:
-        for plugin_def in _BUILTIN_PLUGINS:
-            await _ensure_plugin_installed(u, plugin_def)
-        await u.commit()
+    with tenant_scope("__platform__"):
+        async with uow as u:
+            for plugin_def in _BUILTIN_PLUGINS:
+                await _ensure_plugin_installed(u, plugin_def)
+            await u.commit()
 
     LOGGER.info("内置插件预装完成，共 %d 个", len(_BUILTIN_PLUGINS))
 

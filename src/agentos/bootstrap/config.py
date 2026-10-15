@@ -49,6 +49,10 @@ class AppConfig:
     enable_token_streaming: bool = True
     log_level: str = "INFO"
     database_url: str = ""
+    # 控制通道 DSN：跨租户全局扫描（Outbox/Lease/Recovery/成本对账）使用，
+    # 该角色应为 BYPASSRLS（或本地超级用户）。缺省回落 database_url：
+    # 本地 postgres 超级用户天然不受 RLS 约束，单 DSN 即可运行。
+    control_database_url: str = ""
     database_pool_min: int = _DEFAULT_DATABASE_POOL_MIN
     database_pool_max: int = _DEFAULT_DATABASE_POOL_MAX
     # chat-auth / JWT 认证（仅保护 AgentOS 对外 API）
@@ -117,6 +121,7 @@ class AppConfig:
             enable_token_streaming=_read_bool(source, "AGENTOS_ENABLE_TOKEN_STREAMING", True),
             log_level=source.get("AGENTOS_LOG_LEVEL", _DEFAULT_LOG_LEVEL).upper(),
             database_url=source.get("AGENTOS_DATABASE_URL", ""),
+            control_database_url=source.get("AGENTOS_CONTROL_DATABASE_URL", ""),
             database_pool_min=_read_int(
                 source,
                 "AGENTOS_DATABASE_POOL_MIN",
@@ -264,6 +269,12 @@ class AppConfig:
             raise ConfigurationError(
                 "AGENTOS_ATTACHMENT_ALLOWED_EXTENSIONS 含 Catalog 之外的扩展名："
                 f"{'、'.join(unknown)}"
+            )
+        if not self.control_database_url.strip() and self.environment not in {"local", "test"}:
+            # 生产环境必须显式区分应用通道与控制通道：应用角色受 RLS 约束，
+            # 控制角色 BYPASSRLS 承担跨租户扫描。本地单超级用户 DSN 可免。
+            raise ConfigurationError(
+                "生产环境必须配置 AGENTOS_CONTROL_DATABASE_URL（BYPASSRLS 控制角色）"
             )
 
     @property

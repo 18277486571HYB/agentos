@@ -56,12 +56,15 @@ class _PoolEventReader:
         from agentos.infrastructure.postgres.event_store import PostgresEventStore
 
         async with self._pool.acquire() as conn:
-            store = PostgresEventStore(conn)
-            return await store.load_session_events(
-                session_id,
-                tenant_id,
-                after_sequence=after_sequence,
-            )
+            from agentos.infrastructure.postgres.tenant_session import tenant_transaction
+
+            async with tenant_transaction(conn):
+                store = PostgresEventStore(conn)
+                return await store.load_session_events(
+                    session_id,
+                    tenant_id,
+                    after_sequence=after_sequence,
+                )
 
 
 async def _validate_embedding_for_worker(event_indexer: Any) -> bool:
@@ -83,6 +86,7 @@ async def run_worker(config: AppConfig) -> None:
         raise RuntimeError("Worker 进程需要配置 AGENTOS_DATABASE_URL")
 
     pool: asyncpg.Pool | None = None
+    control_pool: asyncpg.Pool | None = None
     queue_producer: QueueProducer | None = None
     stream_bus: Any = None
     settings_bus: Any = None
@@ -105,12 +109,33 @@ async def run_worker(config: AppConfig) -> None:
         )
         LOGGER.info("Worker 数据库连接池已就绪")
 
+        # 控制通道：跨租户全局扫描（Outbox 领取 / Lease / Recovery / 成本对账）。
+        # 生产环境必须指向 BYPASSRLS 角色；本地缺省回落主 DSN（超级用户不受 RLS 约束）。
+        if config.control_database_url.strip():
+            control_pool = await asyncpg.create_pool(
+                config.control_database_url,
+                min_size=1,
+                max_size=max(2, config.database_pool_min),
+                command_timeout=30,
+            )
+            LOGGER.info("Worker 控制通道连接池已就绪（BYPASSRLS）")
+        else:
+            control_pool = pool
+            LOGGER.info("Worker 未配置控制通道，控制面复用主连接池（仅限本地/测试）")
+
         def _uow_factory() -> PostgresUnitOfWork:
             if pool is None:  # pragma: no cover - 仅防止错误装配
                 raise RuntimeError("数据库连接池尚未初始化")
             return PostgresUnitOfWork(pool)
 
         typed_uow_factory = cast(Callable[[], UnitOfWork], _uow_factory)
+
+        def _control_uow_factory() -> PostgresUnitOfWork:
+            if control_pool is None:  # pragma: no cover - 仅防止错误装配
+                raise RuntimeError("控制通道连接池尚未初始化")
+            return PostgresUnitOfWork(control_pool)
+
+        typed_control_uow_factory = cast(Callable[[], UnitOfWork], _control_uow_factory)
 
         worker_id = f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
         LOGGER.info("Worker 启动，worker_id=%s", worker_id)
@@ -174,19 +199,21 @@ async def run_worker(config: AppConfig) -> None:
             config,
             typed_uow_factory=typed_uow_factory,
             http_client=http_client,
+            control_uow_factory=typed_control_uow_factory,
         )
 
-        lease_repo = LeaseRepository(pool)
+        lease_repo = LeaseRepository(control_pool)
         outbox_relay = OutboxRelay(
-            pool,
+            control_pool,
             queue_producer,
             worker_id=worker_id,
             poll_interval_seconds=config.worker_poll_interval_seconds,
         )
         recovery_scanner = RecoveryScanner(
-            pool,
+            control_pool,
             typed_uow_factory,
             scan_interval_seconds=30.0,
+            control_uow_factory=typed_control_uow_factory,
         )
         task_handler = TaskHandler(
             worker_id=worker_id,
@@ -305,6 +332,8 @@ async def run_worker(config: AppConfig) -> None:
                 await settings_bus.aclose()
         if pool is not None:
             await pool.close()
+        if control_pool is not None and control_pool is not pool:
+            await control_pool.close()
         LOGGER.info("Worker 进程已停止")
 
 
@@ -358,6 +387,7 @@ def _build_cost_reconciler(
     *,
     typed_uow_factory: Callable[[], UnitOfWork],
     http_client: Any,
+    control_uow_factory: Callable[[], UnitOfWork] | None = None,
 ) -> CostReconciler | None:
     """按配置装配成本对账任务；未配置 PAT 时返回 None（关闭对账）。"""
     if not config.new_api_pat.strip():
@@ -377,6 +407,7 @@ def _build_cost_reconciler(
         uow_factory=typed_uow_factory,
         cost_lookup=lookup,
         interval_seconds=config.cost_reconciliation_interval_seconds,
+        control_uow_factory=control_uow_factory,
     )
 
 

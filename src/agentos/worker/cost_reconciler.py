@@ -44,12 +44,16 @@ class CostReconciler:
         cost_lookup: NewApiLogCostLookup,
         batch_size: int = _DEFAULT_BATCH_SIZE,
         interval_seconds: float = _DEFAULT_INTERVAL_SECONDS,
+        control_uow_factory: Callable[[], UnitOfWork] | None = None,
     ) -> None:
         if batch_size <= 0:
             raise ValueError("batch_size 必须大于 0")
         if interval_seconds <= 0:
             raise ValueError("interval_seconds 必须大于 0")
         self._uow_factory = uow_factory
+        # 扫描候选（跨租户全局查询）走控制通道；未注入时回落主 UoW 工厂
+        #（本地单超级用户连接不受 RLS 约束，行为不变）。
+        self._control_uow_factory = control_uow_factory or uow_factory
         self._cost_lookup = cost_lookup
         self._batch_size = batch_size
         self._interval = interval_seconds
@@ -86,7 +90,7 @@ class CostReconciler:
         return processed
 
     async def _load_pending(self) -> list[CostReconciliationItem]:
-        uow = self._uow_factory()
+        uow = self._control_uow_factory()
         async with uow as active:
             return await active.usage.list_pending_cost(limit=self._batch_size)
 
@@ -101,49 +105,52 @@ class CostReconciler:
         return True
 
     async def _record_cost(self, item: CostReconciliationItem, cost_micro_usd: int) -> None:
+        from agentos.infrastructure.postgres.tenant_context import tenant_scope
+
         uow = self._uow_factory()
-        async with uow as active:
-            await active.usage.save(
-                UsageRecord.create(
-                    tenant_id=item.tenant_id,
-                    agent_id=item.agent_id,
-                    category=UsageCategory.LLM_COST,
-                    quantity=1,
-                    session_id=item.session_id,
-                    task_id=item.task_id,
-                    run_id=item.run_id,
-                    model_id=item.model_id,
-                    unit_cost_micro_usd=cost_micro_usd,
-                    correlation_id=item.correlation_id,
-                    metadata={
-                        "new_api_request_id": item.request_id,
-                        "total_tokens": item.total_tokens,
-                        "source": "new_api_log",
-                    },
-                )
-            )
-            if item.session_id is not None:
-                await active.events.append(
-                    AgentEvent.create(
+        with tenant_scope(item.tenant_id):
+            async with uow as active:
+                await active.usage.save(
+                    UsageRecord.create(
                         tenant_id=item.tenant_id,
+                        agent_id=item.agent_id,
+                        category=UsageCategory.LLM_COST,
+                        quantity=1,
                         session_id=item.session_id,
-                        event_type=EventType.USAGE_RECORDED,
                         task_id=item.task_id,
-                        step_index=item.step_index,
+                        run_id=item.run_id,
+                        model_id=item.model_id,
+                        unit_cost_micro_usd=cost_micro_usd,
                         correlation_id=item.correlation_id,
-                        payload={
-                            "cost_status": "final",
-                            "model_id": item.model_id,
-                            "input_tokens": item.input_tokens,
-                            "output_tokens": item.output_tokens,
-                            "total_tokens": item.total_tokens,
-                            "cost_micro_usd": cost_micro_usd,
-                            "currency": "USD",
+                        metadata={
                             "new_api_request_id": item.request_id,
+                            "total_tokens": item.total_tokens,
+                            "source": "new_api_log",
                         },
                     )
                 )
-            await active.commit()
+                if item.session_id is not None:
+                    await active.events.append(
+                        AgentEvent.create(
+                            tenant_id=item.tenant_id,
+                            session_id=item.session_id,
+                            event_type=EventType.USAGE_RECORDED,
+                            task_id=item.task_id,
+                            step_index=item.step_index,
+                            correlation_id=item.correlation_id,
+                            payload={
+                                "cost_status": "final",
+                                "model_id": item.model_id,
+                                "input_tokens": item.input_tokens,
+                                "output_tokens": item.output_tokens,
+                                "total_tokens": item.total_tokens,
+                                "cost_micro_usd": cost_micro_usd,
+                                "currency": "USD",
+                                "new_api_request_id": item.request_id,
+                            },
+                        )
+                    )
+                await active.commit()
         LOGGER.info(
             "模型调用费用已对账",
             extra={

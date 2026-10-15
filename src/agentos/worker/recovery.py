@@ -39,9 +39,12 @@ class RecoveryScanner:
         scan_interval_seconds: float = 30.0,
         recovery_claim_seconds: int = 300,
         batch_size: int = 50,
+        control_uow_factory: Callable[[], UnitOfWork] | None = None,
     ) -> None:
         self._pool = pool
-        self._uow_factory = uow_factory
+        # 跨租户扫描（stale 领取 / UNKNOWN 列举）走控制通道；未注入时回落
+        # 主 UoW 工厂（本地超级用户连接不受 RLS 约束，行为不变）。
+        self._control_uow_factory = control_uow_factory or uow_factory
         self._scan_interval = scan_interval_seconds
         self._recovery_claim_seconds = recovery_claim_seconds
         self._batch_size = batch_size
@@ -73,7 +76,7 @@ class RecoveryScanner:
         """原子领取过期 Task，并在同一事务中写入恢复消息。"""
         now = datetime.now(UTC)
         claim_until = now + timedelta(seconds=self._recovery_claim_seconds)
-        uow = self._uow_factory()
+        uow = self._control_uow_factory()
         async with uow as u:
             claims = await u.tasks.claim_stale_for_recovery(
                 now=now,
@@ -102,7 +105,7 @@ class RecoveryScanner:
 
     async def _log_unknown_operations(self) -> None:
         """扫描 UNKNOWN 状态的 Operation，记录日志供人工核查。"""
-        uow = self._uow_factory()
+        uow = self._control_uow_factory()
         async with uow as u:
             unknown_ops = await u.operations.list_unknown(limit=50)
 

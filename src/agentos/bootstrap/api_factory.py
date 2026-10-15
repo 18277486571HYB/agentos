@@ -81,10 +81,13 @@ class _PoolEventReader:
         from agentos.infrastructure.postgres.event_store import PostgresEventStore
 
         async with self._pool.acquire() as conn:
-            store = PostgresEventStore(conn)
-            return await store.load_session_events(
-                session_id, tenant_id, after_sequence=after_sequence
-            )
+            from agentos.infrastructure.postgres.tenant_session import tenant_transaction
+
+            async with tenant_transaction(conn):
+                store = PostgresEventStore(conn)
+                return await store.load_session_events(
+                    session_id, tenant_id, after_sequence=after_sequence
+                )
 
 
 async def _build_production_context_adapters(

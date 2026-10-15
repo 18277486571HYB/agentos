@@ -541,3 +541,4 @@ active → archived
 | 0.6.0 | 2026-10-14 | 计费上报：新增 `usage_recorded` 事件（每次模型调用的 token + 权威费用，`cost_status` 区分 pending/final）；用量记录改为按 `(tenant_id, correlation_id, category)` 幂等，修复任务重试时的重复计数 |
 | 0.6.0 | 2026-10-13 | 新增平台设置接口：`GET/PUT /v1/settings`、`GET /v1/settings/{key}`，`If-Match` 乐观并发（409），写入含审计与跨进程失效广播；提交期附件准入由本租户设置决定（扩展名/大小），`attachment.max_bytes`、`attachment.allowed_extensions`、`attachment.native_images_enabled` 可运行期修改（值域为 Catalog 子集） |
 | 0.7.0 | 2026-10-13 | 设置默认值下沉到配置文件：`GET /v1/settings` 的 `source` 由 `catalog` 改为 `default`，值来自 `.env`（`AGENTOS_ATTACHMENT_MAX_BYTES` / `AGENTOS_ATTACHMENT_ALLOWED_EXTENSIONS` / `AGENTOS_ATTACHMENT_NATIVE_IMAGES_ENABLED`）；数据库无对应行时以文件默认为有效值，DB 丢失也可兜底；`.env` 越界（Catalog 之外扩展名）在进程启动即失败 |
+| 0.8.0 | 2026-10-15 | 基础设施加固（无 API 变更）：引入版本化迁移（`scripts/migrate.py`，`schema_migrations` 版本表）；15 张业务表启用 PostgreSQL RLS 行级安全（fail-closed 多租户隔离），生产环境要求应用角色为非超级用户并配置 `AGENTOS_CONTROL_DATABASE_URL` 控制通道 |

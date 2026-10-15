@@ -113,15 +113,21 @@ class PostgresRunRepository:
         if self._conn is not None:
             return await self._conn.fetchrow(sql, *args)
         assert self._pool is not None, "pool 模式下 _pool 不应为 None"
+        from agentos.infrastructure.postgres.tenant_session import tenant_transaction
+
         async with self._pool.acquire() as c:
-            return await c.fetchrow(sql, *args)
+            async with tenant_transaction(c):
+                return await c.fetchrow(sql, *args)
 
     async def _fetch(self, sql: str, *args: Any) -> Any:
         if self._conn is not None:
             return await self._conn.fetch(sql, *args)
         assert self._pool is not None, "pool 模式下 _pool 不应为 None"
+        from agentos.infrastructure.postgres.tenant_session import tenant_transaction
+
         async with self._pool.acquire() as c:
-            return await c.fetch(sql, *args)
+            async with tenant_transaction(c):
+                return await c.fetch(sql, *args)
 
     async def create_run(self, run: AgentRun) -> AgentRun:
         """持久化新 AgentRun 并返回带服务端时间戳的实体。"""

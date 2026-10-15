@@ -5,6 +5,8 @@
 - commit() 和 rollback() 由用例层显式调用；__aexit__ 在异常时自动 rollback，正常退出不自动提交。
 - 禁止在 Repository 中直接持有 Pool；所有 SQL 执行通过共享 Connection 保证原子性。
 - 此类是步骤四唯一允许同时引用所有 Repository 实现的组合点。
+- RLS 配合：BEGIN 后若当前作用域存在租户上下文（infrastructure/postgres/tenant_context），
+  注入事务级 app.tenant_id；未设置时不注入，由数据库 RLS 策略 fail-closed。
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ from agentos.infrastructure.postgres.run_repository import PostgresRunRepository
 from agentos.infrastructure.postgres.session_repository import PostgresSessionRepository
 from agentos.infrastructure.postgres.settings_repository import PostgresSettingsRepository
 from agentos.infrastructure.postgres.task_repository import PostgresTaskRepository
+from agentos.infrastructure.postgres.tenant_context import current_tenant_id
 from agentos.infrastructure.postgres.tenant_repository import PostgresTenantRepository
 from agentos.infrastructure.postgres.tool_repository import PostgresToolRepository
 from agentos.infrastructure.postgres.usage_repository import PostgresUsageRepository
@@ -64,6 +67,13 @@ class PostgresUnitOfWork:
     async def __aenter__(self) -> PostgresUnitOfWork:
         self._conn = await self._pool.acquire()
         await self._conn.execute("BEGIN")
+        # RLS 配合：把当前作用域租户注入事务级变量，数据库策略据此过滤行。
+        # 未进入租户作用域时不注入（app.tenant_id 保持未设置，RLS fail-closed）。
+        tenant_id = current_tenant_id()
+        if tenant_id is not None:
+            await self._conn.execute(
+                "SELECT set_config('app.tenant_id', $1, true)", tenant_id
+            )
         # 所有 Repository 共享同一 Connection，保证事务原子性
         self.tenants = PostgresTenantRepository(self._conn)
         self.sessions = PostgresSessionRepository(self._conn)
