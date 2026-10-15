@@ -134,6 +134,25 @@ Redis 只承载 SSE 的 `event: delta` 瞬时增量（reasoning / content token�
 
 为什么需要 PAT：经典 `sk-` key 是**token 级**凭据，访问用户级日志 `GET /api/log/self` 会返回 401；只有 PAT（或后台登录会话）才能按 `request_id` 回查权威费用。PAT 需在 New API 后台创建，scope 至少包含 `usage:read`。
 
+### 可观测性：/metrics
+
+API 进程暴露 `GET /metrics`（Prometheus 文本格式，无需认证——部署时必须由网络层限制来源，仅内网采集器可达）。实现为零依赖（stdlib 手写 exposition 格式，未引入 prometheus_client）。
+
+两段指标：
+
+| 段 | 指标 | 类型 | 说明 |
+|---|---|---|---|
+| 运行时 | `agentos_http_requests_total{method,path,status}` | counter | HTTP 请求计数；path 用路由模板防基数爆炸 |
+| 运行时 | `agentos_http_request_duration_seconds{method,path}` | histogram | 请求延迟（桶 5ms–10s） |
+| 运行时 | `agentos_http_requests_in_flight` | gauge | 处理中请求数 |
+| 业务投影 | `agentos_outbox_pending` / `agentos_outbox_failed` | gauge | Outbox 待投递 / DB DLQ 积压 |
+| 业务投影 | `agentos_tasks_by_status{status}` | gauge | Task 状态分布 |
+| 业务投影 | `agentos_cost_pending_reconciliation` | gauge | 已结算 token、尚无费用终态的调用数（持续增长说明回查异常） |
+| 业务投影 | `agentos_cost_unresolved_total` | counter | 对账窗口外放弃补费的累计数 |
+| 业务投影 | `agentos_tokens_24h{input,output}` / `agentos_cost_micro_usd_24h` | gauge | 近 24h token 用量与权威费用合计 |
+
+业务段在每次抓取时经控制通道（`AGENTOS_CONTROL_DATABASE_URL`，回落主池）实时查询 PostgreSQL；查询失败时仅丢弃业务段（日志告警），不影响运行时段，Prometheus 侧用 `absent()` 告警。告警建议起点：`outbox_pending > 0 持续 10 分钟`、`cost_pending_reconciliation > 50`、`5xx 比例 > 1%`。
+
 ### 启动 AgentOS
 
 ```powershell

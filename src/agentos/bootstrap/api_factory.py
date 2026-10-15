@@ -43,6 +43,7 @@ from agentos.interface.errors import (
 )
 from agentos.interface.middleware import RequestIdMiddleware
 from agentos.interface.routes import health as health_router
+from agentos.interface.routes import metrics as metrics_router
 from agentos.interface.routes import plugins as plugins_router
 from agentos.interface.routes import runs as runs_router
 from agentos.interface.routes import sessions as sessions_router
@@ -178,6 +179,15 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             max_size=config.database_pool_max,
             command_timeout=30,
         )
+        # /metrics 业务投影：优先控制通道（跨租户全局视角），回落主池。
+        from agentos.bootstrap.metrics_runtime import set_metrics_pool
+
+        control_dsn = config.control_database_url.strip()
+        if control_dsn:
+            metrics_pool = await asyncpg.create_pool(control_dsn, min_size=1, max_size=2)
+            set_metrics_pool(metrics_pool)
+        else:
+            set_metrics_pool(pool)
         repo: RunRepository = PostgresRunRepository(pool=pool)
         service = RunApplicationService(repo)
 
@@ -272,6 +282,12 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        from agentos.bootstrap.metrics_runtime import get_metrics_pool, set_metrics_pool
+
+        metrics_pool = get_metrics_pool()
+        if metrics_pool is not None and metrics_pool is not pool:
+            await metrics_pool.close()
+        set_metrics_pool(None)
         if settings_listen_task is not None:
             settings_listen_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -325,8 +341,13 @@ def create_app(
     app.state.container = container_with_verifier
 
     app.add_middleware(RequestIdMiddleware)
+    # HTTP 指标中间件（纯 ASGI，统计请求计数/延迟/进行中，路径用路由模板防基数爆炸）。
+    from agentos.infrastructure.observability.metrics import HttpMetricsMiddleware
+
+    app.add_middleware(HttpMetricsMiddleware)
 
     app.include_router(health_router.router)
+    app.include_router(metrics_router.router)
     app.include_router(runs_router.router)
     app.include_router(sessions_router.router)
     app.include_router(plugins_router.router)

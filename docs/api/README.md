@@ -58,6 +58,10 @@
 }
 ```
 
+### GET /metrics
+
+Prometheus 文本格式指标，无需认证（部署时必须由网络层限制来源）。零依赖实现（stdlib）。运行时段：HTTP 请求计数/延迟直方图/进行中数；业务投影段（每次抓取实时查库）：Outbox 积压、Task 状态分布、对账 pending/unresolved、近 24h token 与费用。指标清单见 [README](../../README.md#可观测性metrics)。业务段查询失败时仅丢弃该段（不返回 500）。
+
 ---
 
 ## AgentRun 接口
@@ -544,3 +548,4 @@ active → archived
 | 0.7.0 | 2026-10-13 | 设置默认值下沉到配置文件：`GET /v1/settings` 的 `source` 由 `catalog` 改为 `default`，值来自 `.env`（`AGENTOS_ATTACHMENT_MAX_BYTES` / `AGENTOS_ATTACHMENT_ALLOWED_EXTENSIONS` / `AGENTOS_ATTACHMENT_NATIVE_IMAGES_ENABLED`）；数据库无对应行时以文件默认为有效值，DB 丢失也可兜底；`.env` 越界（Catalog 之外扩展名）在进程启动即失败 |
 | 0.8.0 | 2026-10-15 | 基础设施加固（无 API 变更）：引入版本化迁移（`scripts/migrate.py`，`schema_migrations` 版本表）；15 张业务表启用 PostgreSQL RLS 行级安全（fail-closed 多租户隔离），生产环境要求应用角色为非超级用户并配置 `AGENTOS_CONTROL_DATABASE_URL` 控制通道 |
 | 0.8.1 | 2026-10-15 | 对账失败收敛：`usage_recorded` 新增 `cost_status="unresolved"` 终态（对账窗口内未取到权威费用时补发，费用显式未知不伪造）；账本写入 `llm_cost_unresolved` 终态标记，消除永久 pending；新增 `AGENTOS_COST_RECONCILIATION_WINDOW_SECONDS`（缺省 1800 秒） |
+| 0.9.0 | 2026-10-15 | 可观测性：新增 `GET /metrics`（Prometheus 文本格式，零依赖）：HTTP 请求计数/延迟/进行中 + Outbox 积压、Task 状态、对账 pending/unresolved、近 24h token 与费用投影；业务段抓取失败仅丢段不 500 |
