@@ -35,6 +35,12 @@ from pathlib import Path
 
 import asyncpg  # type: ignore[import-untyped]
 
+from agentos.infrastructure.postgres.schema_loader import (
+    SchemaLoadError,
+    expand_includes,
+    split_statements,
+)
+
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 LOGGER = logging.getLogger("migrate")
 
@@ -88,79 +94,11 @@ def discover_migrations() -> list[tuple[str, str, Path]]:
 
 
 def _expand_includes(sql_text: str, origin: Path) -> str:
-    """展开 psql 风格的 \\i 引用（相对仓库根），不依赖 psql 安装。
-
-    只允许引用 src/agentos/infrastructure/postgres/sql/ 下的文件，防止迁移
-    文件越权读取任意路径。
-    """
-    lines: list[str] = []
-    for line in sql_text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("\\i "):
-            rel = stripped[len("\\i ") :].strip()
-            target = (_REPO_ROOT / rel).resolve()
-            if _SQL_DIR.resolve() not in target.parents:
-                raise MigrationError(f"迁移 {origin.name} 引用了 SQL 目录之外的文件：{rel}")
-            if not target.exists():
-                raise MigrationError(f"迁移 {origin.name} 引用的文件不存在：{rel}")
-            lines.append(target.read_text(encoding="utf-8"))
-        else:
-            lines.append(line)
-    return "\n".join(lines)
-
-
-_DOLLAR_TAG_RE = re.compile(r"\$[A-Za-z_]*\$")
-
-_COMMENT_LINE_RE = re.compile(r"^\s*--")
-
-
-def _is_effective_statement(stmt: str) -> bool:
-    """剔除纯注释/空白「语句」：asyncpg 对无 SQL 的文本 execute 会因
-    服务端返回 NULL 命令标签而抛 AttributeError。"""
-    return any(not _COMMENT_LINE_RE.match(line) and line.strip() for line in stmt.splitlines())
-
-
-def _split_statements(sql_text: str) -> list[str]:
-    """按分号拆分 SQL 文本；正确跳过 $tag$ ... $tag$（DO 块/函数体）内部。
-
-    扫描逻辑：在 dollar-quote 外遇到「;」即切分；进入 $...$ 后，
-    只有出现完全相同的闭合标签才恢复切分（嵌套同标签在 PG 中非法，可不虑）。
-    注释行（-- 开头）中的分号不切分。
-    """
-    statements: list[str] = []
-    buffer_start = 0
-    pos = 0
-    n = len(sql_text)
-    open_tag: str | None = None
-    while pos < n:
-        ch = sql_text[pos]
-        if open_tag is None:
-            if ch == "-" and sql_text.startswith("--", pos):
-                newline = sql_text.find("\n", pos)
-                pos = n if newline == -1 else newline + 1
-                continue
-            match = _DOLLAR_TAG_RE.match(sql_text, pos)
-            if match:
-                open_tag = match.group(0)
-                pos = match.end()
-                continue
-            if ch == ";":
-                stmt = sql_text[buffer_start : pos + 1].strip()
-                if stmt and stmt != ";" and _is_effective_statement(stmt):
-                    statements.append(stmt)
-                buffer_start = pos + 1
-        else:
-            close_at = sql_text.find(open_tag, pos)
-            if close_at == -1:
-                break  # 未闭合：剩余文本全部属于该块
-            pos = close_at + len(open_tag)
-            open_tag = None
-            continue
-        pos += 1
-    tail = sql_text[buffer_start:].strip()
-    if tail and _is_effective_statement(tail):
-        statements.append(tail)
-    return statements
+    """展开 psql 风格的 \\i 引用（单一实现在 schema_loader）。"""
+    try:
+        return expand_includes(sql_text, origin)
+    except SchemaLoadError as exc:
+        raise MigrationError(str(exc)) from exc
 
 
 async def _connect(dsn: str) -> asyncpg.Connection:  # type: ignore[type-arg]
@@ -192,7 +130,8 @@ async def cmd_status(dsn: str) -> int:
         await conn.close()
 
 
-async def cmd_upgrade(dsn: str) -> int:
+async def _upgrade_single(dsn: str) -> int:
+    """对一个库应用全部待应用迁移；返回本库应用的迁移数。"""
     conn = await _connect(dsn)
     try:
         await conn.execute(_CREATE_VERSION_TABLE)
@@ -208,7 +147,7 @@ async def cmd_upgrade(dsn: str) -> int:
         for version, name, path in pending:
             LOGGER.info("应用迁移 %s %s", version, name)
             sql_text = _expand_includes(path.read_text(encoding="utf-8"), path)
-            statements = _split_statements(sql_text)
+            statements = split_statements(sql_text)
             async with conn.transaction():
                 for stmt in statements:
                     await conn.execute(stmt)
@@ -219,9 +158,57 @@ async def cmd_upgrade(dsn: str) -> int:
                 )
             LOGGER.info("迁移 %s 完成", version)
         LOGGER.info("全部迁移已应用（共 %d 个）", len(pending))
-        return 0
+        return len(pending)
     finally:
         await conn.close()
+
+
+async def cmd_upgrade(dsn: str) -> int:
+    await _upgrade_single(dsn)
+    return 0
+
+
+async def cmd_upgrade_all_tenants(control_dsn: str, template: str) -> int:
+    """逐租户库 upgrade：控制库自身 + 注册表登记的每个租户库。
+
+    单库兼容(模板为空)时只升级控制库,行为等同 cmd_upgrade。
+    """
+    from agentos.infrastructure.postgres.tenant_directory import (
+        TenantDirectoryError,
+        sanitize_tenant_id,
+    )
+
+    await _upgrade_single(control_dsn)
+    if not template:
+        LOGGER.info("未配置租户分库模板，仅升级控制库")
+        return 0
+
+    control_conn = await _connect(control_dsn)
+    try:
+        rows = await control_conn.fetch("SELECT slug, dsn FROM tenants ORDER BY slug")
+    finally:
+        await control_conn.close()
+
+    failures = 0
+    for row in rows:
+        tenant_id = str(row["slug"])
+        tenant_dsn = row["dsn"] and str(row["dsn"])
+        if not tenant_dsn:
+            try:
+                tenant_dsn = template.format(tenant_id=sanitize_tenant_id(tenant_id))
+            except TenantDirectoryError:
+                LOGGER.warning("租户标识符非法，跳过：%s", tenant_id)
+                continue
+        LOGGER.info("升级租户库：%s", tenant_id)
+        try:
+            await _upgrade_single(tenant_dsn)
+        except asyncpg.PostgresError as exc:
+            failures += 1
+            LOGGER.error("租户库 %s 升级失败：%s", tenant_id, exc)
+    if failures:
+        LOGGER.error("有 %d 个租户库升级失败", failures)
+        return 1
+    return 0
 
 
 async def cmd_baseline(dsn: str, *, version: str) -> int:
@@ -256,6 +243,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("command", choices=["status", "upgrade", "baseline"])
     parser.add_argument("--dsn", default="", help="PostgreSQL DSN；缺省读 AGENTOS_DATABASE_URL")
     parser.add_argument("--version", default="0006", help="baseline 的目标版本（默认 0006）")
+    parser.add_argument(
+        "--all-tenants",
+        action="store_true",
+        help="upgrade 时逐租户库升级（读 AGENTOS_TENANT_DATABASE_URL_TEMPLATE）",
+    )
     args = parser.parse_args(argv)
 
     _load_dotenv()
@@ -268,6 +260,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "status":
             return asyncio.run(cmd_status(dsn))
         if args.command == "upgrade":
+            if args.all_tenants:
+                template = os.environ.get("AGENTOS_TENANT_DATABASE_URL_TEMPLATE", "")
+                return asyncio.run(cmd_upgrade_all_tenants(dsn, template))
             return asyncio.run(cmd_upgrade(dsn))
         return asyncio.run(cmd_baseline(dsn, version=args.version))
     except MigrationError as exc:

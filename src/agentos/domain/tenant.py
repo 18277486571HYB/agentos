@@ -41,6 +41,8 @@ class Tenant:
     status: TenantStatus
     created_at: datetime
     updated_at: datetime
+    dsn: str | None = None
+    """租户专属库 DSN；None 表示使用环境变量模板（共享/单库模式）。"""
 
     @classmethod
     def create(
@@ -48,6 +50,7 @@ class Tenant:
         *,
         slug: str,
         name: str,
+        dsn: str | None = None,
     ) -> Tenant:
         """工厂方法：创建 ACTIVE 状态的新租户。"""
         now = datetime.now(UTC)
@@ -58,6 +61,7 @@ class Tenant:
             status=TenantStatus.ACTIVE,
             created_at=now,
             updated_at=now,
+            dsn=dsn,
         )
 
     def with_status(self, status: TenantStatus) -> Tenant:
@@ -76,6 +80,7 @@ class Tenant:
             status=status,
             created_at=self.created_at,
             updated_at=datetime.now(UTC),
+            dsn=self.dsn,
         )
 
     @property

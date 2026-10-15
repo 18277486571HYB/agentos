@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 
 import asyncpg  # type: ignore[import-untyped]
@@ -26,7 +27,11 @@ LOGGER = logging.getLogger(__name__)
 
 
 class OutboxRelay:
-    """轮询、领取并投递 Outbox 消息。"""
+    """轮询、领取并投递 Outbox 消息。
+
+    多库部署:scan_pools 提供租户库池列表时,每轮逐库领取(库间独立,
+    单库故障不影响其他库);未提供时保持单池行为。
+    """
 
     def __init__(
         self,
@@ -40,6 +45,7 @@ class OutboxRelay:
         max_attempts: int = 10,
         retry_base_seconds: float = 1.0,
         retry_max_seconds: float = 300.0,
+        scan_pools_provider: Callable[[], Awaitable[list[asyncpg.Pool]]] | None = None,
     ) -> None:
         if batch_size <= 0:
             raise ValueError("batch_size 必须大于 0")
@@ -48,6 +54,7 @@ class OutboxRelay:
         if max_attempts <= 0:
             raise ValueError("max_attempts 必须大于 0")
         self._pool = pool
+        self._scan_pools_provider = scan_pools_provider
         self._producer = queue_producer
         self._worker_id = worker_id or f"outbox-relay-{uuid.uuid4().hex}"
         self._batch_size = batch_size
@@ -58,6 +65,12 @@ class OutboxRelay:
         self._retry_max_seconds = retry_max_seconds
         self._stop_event = asyncio.Event()
         self._running = False
+
+    async def _scan_pools(self) -> list[asyncpg.Pool]:
+        if self._scan_pools_provider is None:
+            return [self._pool]
+        pools = await self._scan_pools_provider()
+        return pools if pools else [self._pool]
 
     async def run_forever(self) -> None:
         """持续领取和投递，直到收到停止信号。"""
@@ -88,10 +101,19 @@ class OutboxRelay:
         LOGGER.info("OutboxRelay 已停止")
 
     async def run_once(self) -> int:
-        """领取并处理一批消息，返回成功确认的消息数。"""
+        """领取并处理一批消息,返回成功确认的消息数。"""
+        delivered = 0
+        for pool in await self._scan_pools():
+            try:
+                delivered += await self._run_once_single_pool(pool)
+            except Exception:
+                LOGGER.exception("OutboxRelay 单库投递异常，跳过该库")
+        return delivered
+
+    async def _run_once_single_pool(self, pool: asyncpg.Pool) -> int:
         now = datetime.now(UTC)
         lease_token = uuid.uuid4()
-        async with self._pool.acquire() as conn:
+        async with pool.acquire() as conn:
             repository = PostgresOutboxRepository(conn)
             messages = await repository.claim_pending(
                 limit=self._batch_size,
@@ -103,7 +125,7 @@ class OutboxRelay:
 
         delivered = 0
         for message in messages:
-            if await self._deliver_one(message, lease_token):
+            if await self._deliver_one(message, lease_token, pool):
                 delivered += 1
         LOGGER.info(
             "OutboxRelay 本轮投递完成，成功=%d，领取=%d",
@@ -112,7 +134,9 @@ class OutboxRelay:
         )
         return delivered
 
-    async def _deliver_one(self, message: OutboxMessage, lease_token: uuid.UUID) -> bool:
+    async def _deliver_one(
+        self, message: OutboxMessage, lease_token: uuid.UUID, pool: asyncpg.Pool
+    ) -> bool:
         try:
             await self._producer.publish(
                 topic=message.topic,
@@ -121,7 +145,7 @@ class OutboxRelay:
             )
         except Exception as exc:
             error = f"publish failed: {type(exc).__name__}"
-            async with self._pool.acquire() as conn:
+            async with pool.acquire() as conn:
                 repository = PostgresOutboxRepository(conn)
                 if message.attempt_count >= self._max_attempts:
                     updated = await repository.mark_failed(
@@ -159,7 +183,7 @@ class OutboxRelay:
                         )
             return False
 
-        async with self._pool.acquire() as conn:
+        async with pool.acquire() as conn:
             repository = PostgresOutboxRepository(conn)
             updated = await repository.mark_delivered(
                 message_id=message.id,

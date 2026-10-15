@@ -1,7 +1,9 @@
 """PostgresUnitOfWork：基于 asyncpg 实现 UnitOfWork Port（事务边界）。
 
 规则：
-- 在 __aenter__ 时从 Pool 获取 Connection 并 BEGIN，所有 Repository 共享同一 Connection。
+- 在 __aenter__ 时获取 Connection 并 BEGIN，所有 Repository 共享同一 Connection。
+  连接来源是 pool_provider:无参可调用,返回本次事务用的池——多库分租户
+  部署下按当前租户上下文路由(TenantPoolManager),单库模式就是固定主池。
 - commit() 和 rollback() 由用例层显式调用；__aexit__ 在异常时自动 rollback，正常退出不自动提交。
 - 禁止在 Repository 中直接持有 Pool；所有 SQL 执行通过共享 Connection 保证原子性。
 - 此类是步骤四唯一允许同时引用所有 Repository 实现的组合点。
@@ -12,6 +14,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
@@ -46,8 +49,11 @@ class PostgresUnitOfWork:
     异常路径：__aexit__ 自动 rollback，Connection 归还 Pool。
     """
 
-    def __init__(self, pool: asyncpg.Pool) -> None:
-        self._pool = pool
+    def __init__(self, pool: asyncpg.Pool | Callable[[], asyncpg.Pool]) -> None:
+        # 兼容两种注入:直接传池(单库/测试),或传 provider(多库按租户路由)。
+        self._pool_provider: Callable[[], asyncpg.Pool] = (
+            pool if callable(pool) else (lambda: pool)
+        )
         # 以下属性在 __aenter__ 后可用
         self._conn: asyncpg.Connection
         self.tenants: PostgresTenantRepository
@@ -65,7 +71,8 @@ class PostgresUnitOfWork:
         self.settings: PostgresSettingsRepository
 
     async def __aenter__(self) -> PostgresUnitOfWork:
-        self._conn = await self._pool.acquire()
+        pool = await self._resolve_pool()
+        self._conn = await pool.acquire()
         await self._conn.execute("BEGIN")
         # RLS 配合：把当前作用域租户注入事务级变量，数据库策略据此过滤行。
         # 未进入租户作用域时不注入（app.tenant_id 保持未设置，RLS fail-closed）。
@@ -129,4 +136,14 @@ class PostgresUnitOfWork:
             if self._conn.is_in_transaction():
                 await self._conn.execute("ROLLBACK")
         finally:
-            await self._pool.release(self._conn)
+            await self._acquired_pool.release(self._conn)
+
+    async def _resolve_pool(self) -> asyncpg.Pool:
+        """解析本次事务用的池:provider 支持同步返回与 awaitable(多库路由)。"""
+        import inspect
+
+        pool = self._pool_provider()
+        if inspect.isawaitable(pool):
+            pool = await pool
+        self._acquired_pool = pool
+        return pool

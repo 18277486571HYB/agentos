@@ -42,6 +42,7 @@ def _row_to_tenant(row: asyncpg.Record) -> Tenant:
         status=TenantStatus(row["status"]),
         created_at=_utc(row["created_at"]) or datetime.now(UTC),
         updated_at=_utc(row["updated_at"]) or datetime.now(UTC),
+        dsn=str(row["dsn"]) if row["dsn"] else None,
     )
 
 
@@ -67,6 +68,7 @@ class PostgresTenantRepository:
             tenant.slug,
             tenant.name,
             tenant.status.value,
+            tenant.dsn,
             tenant.created_at,
             tenant.updated_at,
         )

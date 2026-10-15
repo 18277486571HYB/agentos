@@ -245,6 +245,53 @@ psql -U agentos -h 127.0.0.1 -p 55432 -d agentos -f scripts/schema.sql
 
 RLS 生效的前提是应用角色**不是超级用户**：本地 `postgres` 用户是超级用户，RLS 对其静默不生效——这是有意保持的本地兼容行为；生产部署必须创建非超级用户角色 + BYPASSRLS 控制角色（`deploy/` 的 Compose 角色不满足生产要求，仅本地开发用）。
 
+### 分层存储：表日期分区 + 全租户独立库
+
+单库单表在商业化后会有两个瓶颈：快速增长的事实表无限膨胀，以及所有租户的写入压在同一 PG 实例。对应两项改造——**库内按日期分区**与**库间按租户分库**。
+
+**日期分区**：`agent_events`（事件事实源）与 `usage_records`（计费账本）为 `PARTITION BY RANGE (occurred_at)` 的原生分区表，按月切分，插入由 PG 自动路由，查询按 `occurred_at` 裁剪分区。分区键进入主键（`(id, occurred_at)`），`agent_events` 的 `UNIQUE(session_id, sequence)` 同样含分区键（Session 行锁仍是防乱序主防线，唯一约束是兜底）。分区由 Worker 后台维护任务**每日**确保「当月 + 未来 N 月」存在，并可选择性 DROP 超出保留期的老分区。`sessions` / `tasks` 有意**不分区**：它们是长生命周期可变实体、大量按 id 寻址，分区收益最小而侵入最大。
+
+**计费幂等**：分区后 `usage_records` 不再能承载全局唯一约束（PG 的 `ON CONFLICT` 仲裁约束必须包含分区键，而重试与首次的时间戳不同，分区后检测不到「同键不同时」的重复）。因此幂等由**不分区的全局小表** `usage_idempotency_keys(tenant_id, correlation_id, category)` 接管：写入时同事务先 `INSERT ... ON CONFLICT DO NOTHING RETURNING` 认领，取不到行的重试被静默跳过。该表保留期用批量 `DELETE`（非 DROP PARTITION）。
+
+**全租户独立库**：每个租户一个数据库。控制库存放 `tenants` 注册表（含该租户的 `dsn`），业务库承载全部租户数据。路由复用了 RLS 已经铺好的租户 contextvar 缝——**调用点零签名变更**：
+
+- **API 请求 / Worker 消息 / Console** 各自绑定租户上下文（与 RLS 同一机制），`PostgresUnitOfWork` 在 `__aenter__` 时按当前租户取池。
+- **未配置模板且注册表无行 ⇒ 单库兼容模式**：全部走主池，行为与改造前完全一致（本地与既有测试不受影响）。
+
+控制面操作设计上是跨租户的，因此每轮**扇出遍历各租户库**后执行既有逻辑：Outbox 领取、Lease 管理、Recovery 扫描、成本对账、分区维护，以及 `/metrics` 的业务投影（逐库查询后按 `(指标, 标签)` 求和；任一库失败只丢该库并告警）。
+
+| 环境变量 | 说明 |
+|---|---|
+| `AGENTOS_TENANT_DATABASE_URL_TEMPLATE` | 租户库 DSN 模板，含占位符 `{tenant_id}`；**留空 = 单库兼容模式** |
+| `AGENTOS_TENANT_POOL_CACHE_SIZE` | 租户连接池 LRU 上限，缺省 `64` |
+| `AGENTOS_TENANT_POOL_IDLE_SECONDS` | 租户空闲池回收秒数，缺省 `600` |
+| `AGENTOS_PARTITION_CREATE_AHEAD_MONTHS` | 分区预创建提前月数，缺省 `2` |
+| `AGENTOS_EVENT_RETENTION_DAYS` | `agent_events` 分区保留天数；**`0`（缺省）= 永久保留**（事件是事实源，不自动删） |
+| `AGENTOS_USAGE_RETENTION_DAYS` | `usage_records` 分区保留天数；缺省 `0` = 永久保留 |
+| `AGENTOS_USAGE_IDEMPOTENCY_RETENTION_DAYS` | 幂等键保留天数，缺省 `90`，到期分批删除 |
+
+注册表优先于模板：`tenants.dsn` 有值则用该 DSN，否则按模板合成，再否则回落主池。标识符经消毒后才拼入 DSN。
+
+新建租户时若配置了 template，`TenantManager` 会先供给专属库（建库 → 执行 schema → 记录迁移基线）再把 DSN 写入注册表；供给失败即中止，不落半成品注册行。**`CREATE DATABASE` 不能在事务内执行**，供给器使用独立 autocommit 连接建库。
+
+### 从共享库拆分到独立库
+
+存量共享库用一次性脚本按 `tenant_id` 拆分，不删除共享库任何数据（确认无误后再人工清理）：
+
+```bash
+uv run python scripts/split_shared_db.py --template 'postgresql://u:p@h:5432/agentos_{tenant_id}'
+```
+
+脚本对每个出现的租户：建库 + 初始化 schema（幂等）→ 逐表 `COPY` 该租户的行 → 逐表核对行数（不一致即失败中止，不静默丢数据）→ 回写注册表 `dsn` 使路由立即生效。默认搬迁前先清空目标库中该租户的行，因此可幂等重跑（`--no-truncate` 关闭）。历史库可能残留新库已删除的旧列（如 `sessions.agent_id`），脚本只搬两库**共有的列**并告警跳过其余。
+
+逐租户库升级：
+
+```bash
+uv run python scripts/migrate.py upgrade --all-tenants
+```
+
+读注册表逐库 `upgrade`（控制库单独先升级），单库库升级失败不影响其余，最后汇总报告失败数。
+
 ## 可靠事件流与 Worker 运行语义
 
 - PostgreSQL `agent_events` 是事件事实源；同一 Session 的 `sessions` 行在追加事件时先加 `FOR UPDATE`，再读取 `MAX(sequence)`、插入事件和索引 Outbox。sequence 表示已提交事件的 Session 内顺序；并发事件按取得数据库锁并提交的顺序编号，不表示协程创建顺序。

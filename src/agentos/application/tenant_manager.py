@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 from agentos.domain.errors import ConflictError, NotFoundError
 from agentos.domain.tenant import Tenant, TenantStatus
@@ -19,14 +19,28 @@ if TYPE_CHECKING:
     from agentos.domain.ports import UnitOfWork
 
 
+class TenantProvisionerPort(Protocol):
+    """租户库供给端口：建库并初始化，返回该库 DSN。"""
+
+    async def provision(self, tenant_id: str) -> str: ...
+
+
 class TenantManager:
     """租户创建、状态变更和数据导出的应用服务。
 
     数据导出和永久删除功能留待步骤九后续集成，当前实现核心生命周期管理。
+    多库部署：注入 provisioner 时，create_tenant 会先建好租户专属库并
+    初始化 schema，再把 DSN 写入注册表（tenants.dsn）。
     """
 
-    def __init__(self, uow_factory: Callable[[], "UnitOfWork"]) -> None:
+    def __init__(
+        self,
+        uow_factory: Callable[[], UnitOfWork],
+        *,
+        provisioner: TenantProvisionerPort | None = None,
+    ) -> None:
         self._uow_factory = uow_factory
+        self._provisioner = provisioner
 
     async def create_tenant(
         self,
@@ -34,12 +48,19 @@ class TenantManager:
         slug: str,
         name: str,
     ) -> Tenant:
-        """创建新租户；slug 全局唯一，冲突时抛出 ConflictError。"""
+        """创建新租户；slug 全局唯一，冲突时抛出 ConflictError。
+
+        配置了 provisioner 时：先供给专属库（建库 + schema + 基线），
+        取得 DSN 后连同租户一起写入注册表；供给失败则中止，不落半成品注册行。
+        """
+        dsn: str | None = None
+        if self._provisioner is not None:
+            dsn = await self._provisioner.provision(slug)
         async with self._uow_factory() as uow:
             existing = await uow.tenants.get_by_slug(slug)
             if existing is not None:
                 raise ConflictError(f"slug {slug!r} 已被占用，请换一个唯一标识符")
-            tenant = Tenant.create(slug=slug, name=name)
+            tenant = Tenant.create(slug=slug, name=name, dsn=dsn)
             await uow.tenants.save(tenant)
             await uow.commit()
         return tenant

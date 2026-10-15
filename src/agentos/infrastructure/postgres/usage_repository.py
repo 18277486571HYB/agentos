@@ -29,6 +29,7 @@ _SQL_SUM_TOKENS = _load_sql("usage_sum_tokens.sql")
 _SQL_SUM_TOOL_CALLS = _load_sql("usage_sum_tool_calls.sql")
 _SQL_COST_PENDING = _load_sql("usage_cost_pending.sql")
 _SQL_COST_EXPIRED = _load_sql("usage_cost_expired.sql")
+_SQL_IDEMPOTENCY_CLAIM = _load_sql("usage_idempotency_claim.sql")
 
 
 class PostgresUsageRepository:
@@ -38,7 +39,21 @@ class PostgresUsageRepository:
         self._conn = conn
 
     async def save(self, record: UsageRecord) -> None:
-        """追加一条用量记录（append-only，不可覆盖）。"""
+        """追加一条用量记录(append-only);幂等由键表认领保证。
+
+        同一 (tenant_id, correlation_id, category) 只有首次认领成功才写事实行;
+        重复(任务重试/恢复)认领失败时静默跳过,不重复计数。
+        无 correlation_id 的记录(旧路径)不参与认领,直接写入。
+        """
+        if record.correlation_id:
+            claimed = await self._conn.fetchval(
+                _SQL_IDEMPOTENCY_CLAIM,
+                record.tenant_id,
+                record.correlation_id,
+                record.category.value,
+            )
+            if claimed is None:
+                return
         await self._conn.execute(
             _SQL_INSERT,
             record.id,

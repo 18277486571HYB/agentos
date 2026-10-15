@@ -35,6 +35,12 @@ _DEFAULT_REDIS_URL = ""
 _DEFAULT_ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024
 # 入口限流：每租户每分钟允许的请求数；0 表示关闭限流（缺省）。
 _DEFAULT_RATE_LIMIT_PER_MINUTE = 0
+# 分区维护：预建未来月数；0=不预建（仅当月分区由迁移/维护任务保证）。
+_DEFAULT_PARTITION_CREATE_AHEAD_MONTHS = 2
+# 数据保留：0=永久保留（事件/用量是计费事实源，默认不自动删）。
+_DEFAULT_EVENT_RETENTION_DAYS = 0
+_DEFAULT_USAGE_RETENTION_DAYS = 0
+_DEFAULT_USAGE_IDEMPOTENCY_RETENTION_DAYS = 90
 
 
 class ConfigurationError(ValueError):
@@ -57,6 +63,11 @@ class AppConfig:
     # 该角色应为 BYPASSRLS（或本地超级用户）。缺省回落 database_url：
     # 本地 postgres 超级用户天然不受 RLS 约束，单 DSN 即可运行。
     control_database_url: str = ""
+    # 租户分库模板：{tenant_id} 占位，如 postgresql://u:p@h:5432/agentos_{tenant_id}。
+    # 空 = 单库兼容模式（全部走主库）；非空 = 每租户独立库（yicall 模式）。
+    tenant_database_url_template: str = ""
+    tenant_pool_cache_size: int = 64
+    tenant_pool_idle_seconds: int = 600
     database_pool_min: int = _DEFAULT_DATABASE_POOL_MIN
     database_pool_max: int = _DEFAULT_DATABASE_POOL_MAX
     # chat-auth / JWT 认证（仅保护 AgentOS 对外 API）
@@ -109,6 +120,11 @@ class AppConfig:
     # 每租户每分钟最大请求数（突发额度默认等于 per_minute）；0=关闭限流。
     rate_limit_per_minute: int = _DEFAULT_RATE_LIMIT_PER_MINUTE
     rate_limit_burst: int = 0
+    # 分区与保留策略（agent_events / usage_records 按月分区）。
+    partition_create_ahead_months: int = _DEFAULT_PARTITION_CREATE_AHEAD_MONTHS
+    event_retention_days: int = _DEFAULT_EVENT_RETENTION_DAYS
+    usage_retention_days: int = _DEFAULT_USAGE_RETENTION_DAYS
+    usage_idempotency_retention_days: int = _DEFAULT_USAGE_IDEMPOTENCY_RETENTION_DAYS
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> AppConfig:
@@ -131,6 +147,15 @@ class AppConfig:
             log_level=source.get("AGENTOS_LOG_LEVEL", _DEFAULT_LOG_LEVEL).upper(),
             database_url=source.get("AGENTOS_DATABASE_URL", ""),
             control_database_url=source.get("AGENTOS_CONTROL_DATABASE_URL", ""),
+            tenant_database_url_template=source.get(
+                "AGENTOS_TENANT_DATABASE_URL_TEMPLATE", ""
+            ),
+            tenant_pool_cache_size=_read_int(
+                source, "AGENTOS_TENANT_POOL_CACHE_SIZE", 64, minimum=1, maximum=1024
+            ),
+            tenant_pool_idle_seconds=_read_int(
+                source, "AGENTOS_TENANT_POOL_IDLE_SECONDS", 600, minimum=10, maximum=86400
+            ),
             database_pool_min=_read_int(
                 source,
                 "AGENTOS_DATABASE_POOL_MIN",
@@ -249,6 +274,34 @@ class AppConfig:
             ),
             rate_limit_burst=_read_int(
                 source, "AGENTOS_RATE_LIMIT_BURST", 0, minimum=0, maximum=1_000_000
+            ),
+            partition_create_ahead_months=_read_int(
+                source,
+                "AGENTOS_PARTITION_CREATE_AHEAD_MONTHS",
+                _DEFAULT_PARTITION_CREATE_AHEAD_MONTHS,
+                minimum=0,
+                maximum=120,
+            ),
+            event_retention_days=_read_int(
+                source,
+                "AGENTOS_EVENT_RETENTION_DAYS",
+                _DEFAULT_EVENT_RETENTION_DAYS,
+                minimum=0,
+                maximum=36500,
+            ),
+            usage_retention_days=_read_int(
+                source,
+                "AGENTOS_USAGE_RETENTION_DAYS",
+                _DEFAULT_USAGE_RETENTION_DAYS,
+                minimum=0,
+                maximum=36500,
+            ),
+            usage_idempotency_retention_days=_read_int(
+                source,
+                "AGENTOS_USAGE_IDEMPOTENCY_RETENTION_DAYS",
+                _DEFAULT_USAGE_IDEMPOTENCY_RETENTION_DAYS,
+                minimum=0,
+                maximum=36500,
             ),
         )
         config.validate()

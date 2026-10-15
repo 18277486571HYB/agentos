@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS tenants (
     slug        VARCHAR(128) NOT NULL,
     name        VARCHAR(256) NOT NULL,
     status      VARCHAR(32)  NOT NULL DEFAULT 'active',
+    dsn         TEXT,
     created_at  TIMESTAMPTZ  NOT NULL,
     updated_at  TIMESTAMPTZ  NOT NULL,
     UNIQUE (slug)
@@ -132,9 +133,9 @@ CREATE INDEX IF NOT EXISTS idx_tasks_status_pending
     ON tasks (status, created_at)
     WHERE status = 'pending';
 
--- ── agent_events ──────────────────────────────────────────────────────────────
+-- ── agent_events（按月分区，事实源 append-only）────────────────────────────
 CREATE TABLE IF NOT EXISTS agent_events (
-    id              UUID         PRIMARY KEY,
+    id              UUID         NOT NULL,
     tenant_id       VARCHAR(128) NOT NULL,
     session_id      UUID         NOT NULL,
     task_id         UUID         NULL,
@@ -145,11 +146,15 @@ CREATE TABLE IF NOT EXISTS agent_events (
     step_index      INTEGER      NULL,
     correlation_id  TEXT         NULL,
     occurred_at     TIMESTAMPTZ  NOT NULL,
-    UNIQUE (session_id, sequence)
-);
+    PRIMARY KEY (id, occurred_at)
+) PARTITION BY RANGE (occurred_at);
 
+CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_events_session_seq
+    ON agent_events (session_id, sequence, occurred_at);
 CREATE INDEX IF NOT EXISTS idx_agent_events_tenant_session
     ON agent_events (tenant_id, session_id, sequence);
+CREATE INDEX IF NOT EXISTS idx_agent_events_tenant_occurred
+    ON agent_events (tenant_id, occurred_at);
 
 -- ── approvals ────────────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS approvals (
@@ -192,30 +197,29 @@ CREATE TABLE IF NOT EXISTS artifacts (
 CREATE INDEX IF NOT EXISTS idx_artifacts_tenant_task
     ON artifacts (tenant_id, task_id);
 
--- ── usage_records ────────────────────────────────────────────────────────────
+-- ── usage_records（按月分区，计费事实 append-only）──────────────────────────
 CREATE TABLE IF NOT EXISTS usage_records (
-    id                   UUID         PRIMARY KEY,
-    tenant_id            VARCHAR(128) NOT NULL,
-    agent_id             VARCHAR(256) NOT NULL,
-    session_id           UUID         NULL,
-    task_id              UUID         NULL,
-    run_id               UUID         NULL,
-    category             VARCHAR(64)  NOT NULL,
-    quantity             BIGINT       NOT NULL,
-    model_id             VARCHAR(128) NULL,
-    unit_cost_micro_usd  BIGINT       NOT NULL DEFAULT 0,
-    correlation_id       TEXT         NULL,
-    metadata             JSONB        NOT NULL DEFAULT '{}',
-    occurred_at          TIMESTAMPTZ  NOT NULL
-);
+    id                   UUID          NOT NULL,
+    tenant_id            VARCHAR(128)  NOT NULL,
+    agent_id             VARCHAR(256)  NOT NULL,
+    session_id           UUID          NULL,
+    task_id              UUID          NULL,
+    run_id               UUID          NULL,
+    category             VARCHAR(64)   NOT NULL,
+    quantity             BIGINT        NOT NULL,
+    model_id             VARCHAR(128)  NULL,
+    unit_cost_micro_usd  BIGINT        NOT NULL DEFAULT 0,
+    correlation_id       TEXT          NULL,
+    metadata             JSONB         NOT NULL DEFAULT '{}',
+    occurred_at          TIMESTAMPTZ   NOT NULL,
+    PRIMARY KEY (id, occurred_at)
+) PARTITION BY RANGE (occurred_at);
 
 CREATE INDEX IF NOT EXISTS idx_usage_records_tenant_occurred
     ON usage_records (tenant_id, occurred_at);
 
--- 幂等约束：同一 (tenant_id, correlation_id, category) 只允许一条。
--- 任务重试/恢复时 usage_insert.sql 的 ON CONFLICT 依赖本约束避免重复计数。
--- correlation_id 为 NULL 的记录不参与唯一性（Postgres 语义），保留其 append-only 事实性。
-CREATE UNIQUE INDEX IF NOT EXISTS uq_usage_records_tenant_correlation_category
+-- 幂等由 usage_idempotency_keys 认领保证（见表尾）；对账查询仍需该列组合索引。
+CREATE INDEX IF NOT EXISTS idx_usage_records_tenant_correlation_category
     ON usage_records (tenant_id, correlation_id, category);
 
 -- ── operations ───────────────────────────────────────────────────────────────
@@ -459,3 +463,9 @@ CREATE POLICY tenant_isolation ON agent_settings
 
 -- tenants（无 tenant_id）与 task_leases（Worker 控制面）不加 RLS。
 
+
+-- ── usage_idempotency_keys（计费幂等锁，不分区）──────────────────────────────
+\i src/agentos/infrastructure/postgres/sql/usage_idempotency_keys.sql
+
+-- ── 分区预建（当月 + 未来 2 月）──────────────────────────────────────────────
+\i src/agentos/infrastructure/postgres/sql/partition_ensure.sql

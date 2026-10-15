@@ -170,6 +170,9 @@ async def _open_runtime(config: AppConfig) -> _ConsoleRuntime:
 
     try:
         from agentos.bootstrap.api_factory import _build_production_context_adapters
+        from agentos.bootstrap.tenant_routing import build_tenant_pool_manager
+
+        tenant_pools = build_tenant_pool_manager(config, main_pool=pool, control_pool=pool)
 
         (
             retriever,
@@ -177,7 +180,7 @@ async def _open_runtime(config: AppConfig) -> _ConsoleRuntime:
             usage_recorder,
             http_client,
             es_client,
-        ) = await _build_production_context_adapters(config, pool)
+        ) = await _build_production_context_adapters(config, pool, tenant_pools.pool_for_current)
 
         def context_engine_factory(event_store: EventStore) -> ContextEngine:
             return ContextEngine(
@@ -190,7 +193,9 @@ async def _open_runtime(config: AppConfig) -> _ConsoleRuntime:
 
         return _ConsoleRuntime(
             pool=pool,
-            uow_factory=cast(Callable[[], UnitOfWork], lambda: PostgresUnitOfWork(pool)),
+            uow_factory=cast(
+                Callable[[], UnitOfWork], lambda: PostgresUnitOfWork(tenant_pools.pool_for_current)
+            ),
             context_engine_factory=context_engine_factory,
             http_client=cast(_AsyncCloseWithAclose, http_client),
             es_client=cast(_AsyncClose, es_client),

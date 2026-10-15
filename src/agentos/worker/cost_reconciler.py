@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
 from agentos.domain.event import AgentEvent, EventType
@@ -52,6 +52,8 @@ class CostReconciler:
         interval_seconds: float = _DEFAULT_INTERVAL_SECONDS,
         window_seconds: float = _DEFAULT_WINDOW_SECONDS,
         control_uow_factory: Callable[[], UnitOfWork] | None = None,
+        scan_uow_factories_provider: Callable[[], Awaitable[list[Callable[[], UnitOfWork]]]]
+        | None = None,
     ) -> None:
         if batch_size <= 0:
             raise ValueError("batch_size 必须大于 0")
@@ -63,6 +65,8 @@ class CostReconciler:
         # 扫描候选（跨租户全局查询）走控制通道；未注入时回落主 UoW 工厂
         # （本地单超级用户连接不受 RLS 约束，行为不变）。
         self._control_uow_factory = control_uow_factory or uow_factory
+        # 多库部署：按租户库扇出扫描；未提供时维持单库行为。
+        self._scan_uow_factories_provider = scan_uow_factories_provider
         self._cost_lookup = cost_lookup
         self._batch_size = batch_size
         self._interval = interval_seconds
@@ -92,24 +96,45 @@ class CostReconciler:
 
     async def reconcile_once(self) -> int:
         """对账一批候选并清扫过期项，返回本轮写入终态记录的数量。"""
-        await self._expire_stale()
-        items = await self._load_pending()
+        # 多库部署：逐租户库执行扫描+对账；单库模式 provider 为 None。
+        if self._scan_uow_factories_provider is not None:
+            processed = 0
+            factories: list[Callable[[], UnitOfWork]] = (
+                await self._scan_uow_factories_provider()
+            )
+            for uow_factory in factories:
+                try:
+                    processed += await self._reconcile_once_in(uow_factory)
+                except Exception:
+                    LOGGER.exception("CostReconciler 单库对账异常，跳过该库")
+            return processed
+        return await self._reconcile_once_in(self._control_uow_factory)
+
+    async def _reconcile_once_in(
+        self, scan_uow_factory: Callable[[], UnitOfWork]
+    ) -> int:
+        await self._expire_stale_in(scan_uow_factory)
+        items = await self._load_pending_in(scan_uow_factory)
         processed = 0
         for item in items:
             if await self._reconcile_one(item):
                 processed += 1
         return processed
 
-    async def _load_pending(self) -> list[CostReconciliationItem]:
-        uow = self._control_uow_factory()
+    async def _load_pending_in(
+        self, scan_uow_factory: Callable[[], UnitOfWork]
+    ) -> list[CostReconciliationItem]:
+        uow = scan_uow_factory()
         async with uow as active:
             return await active.usage.list_pending_cost(
                 limit=self._batch_size, window_seconds=self._window_seconds
             )
 
-    async def _expire_stale(self) -> int:
+    async def _expire_stale_in(
+        self, scan_uow_factory: Callable[[], UnitOfWork]
+    ) -> int:
         """把窗口外仍无权威费用的调用标记为 llm_cost_unresolved（终态收敛）。"""
-        uow = self._control_uow_factory()
+        uow = scan_uow_factory()
         async with uow as active:
             expired = await active.usage.list_expired_cost(
                 limit=self._batch_size, window_seconds=self._window_seconds

@@ -94,10 +94,12 @@ class _PoolEventReader:
 async def _build_production_context_adapters(
     config: AppConfig,
     pool: asyncpg.Pool,
+    uow_pool_provider: Callable[[], asyncpg.Pool],
 ) -> tuple[Any, Any, Any, Any, Any]:
     """Assemble production context adapters backed by New API.
 
     The caller owns the lifecycle of the shared HTTP and Elasticsearch clients.
+    uow_pool_provider 用于 UsageLedger 的 UoW 工厂(多库模式下按租户路由)。
     """
     try:
         from elasticsearch import AsyncElasticsearch
@@ -122,7 +124,9 @@ async def _build_production_context_adapters(
             api_key=config.es_api_key or None,
         )
         pg_event_store = _PoolEventReader(pool)
-        usage_recorder = UsageLedger(cast(UoWFactory, lambda: PostgresUnitOfWork(pool)))
+        usage_recorder = UsageLedger(
+            cast(UoWFactory, lambda: PostgresUnitOfWork(uow_pool_provider))
+        )
         retriever = ElasticsearchContextRetriever(
             es_client=es_client,
             embedding_port=ai_adapter.embedding,
@@ -188,13 +192,33 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             set_metrics_pool(metrics_pool)
         else:
             set_metrics_pool(pool)
+
+        # 租户分库路由(模板为空时单库兼容,pool_for 恒返回主池)。
+        from agentos.bootstrap.tenant_routing import build_tenant_pool_manager
+
+        tenant_pools = build_tenant_pool_manager(
+            config, main_pool=pool, control_pool=metrics_pool or pool
+        )
+        # /metrics 业务投影跨库聚合:多库模式枚举租户库求和;单库模式 provider
+        # 返回空列表,由路由回落单池(行为不变)。
+        from agentos.bootstrap.metrics_runtime import set_metrics_pools_provider
+
+        if tenant_pools.multi_db_enabled:
+
+            async def _metrics_tenant_pools() -> list[asyncpg.Pool]:
+                entries = await tenant_pools.known_tenant_pools()
+                return [tenant_pool for _, tenant_pool in entries]
+
+            set_metrics_pools_provider(_metrics_tenant_pools)
+        else:
+            set_metrics_pools_provider(None)
         repo: RunRepository = PostgresRunRepository(pool=pool)
         service = RunApplicationService(repo)
 
         from agentos.infrastructure.postgres.unit_of_work import PostgresUnitOfWork
 
         def _uow_factory() -> PostgresUnitOfWork:
-            return PostgresUnitOfWork(pool)
+            return PostgresUnitOfWork(tenant_pools.pool_for_current)
 
         typed_uow_factory = cast(Callable[[], UnitOfWork], _uow_factory)
 
@@ -204,7 +228,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             usage_recorder,
             _httpx_client,
             _es_client,
-        ) = await _build_production_context_adapters(config, pool)
+        ) = await _build_production_context_adapters(config, pool, tenant_pools.pool_for_current)
 
         def _context_engine_factory(event_store: EventStore) -> ContextEngine:
             return ContextEngine(
@@ -282,12 +306,21 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
-        from agentos.bootstrap.metrics_runtime import get_metrics_pool, set_metrics_pool
+        from agentos.bootstrap.metrics_runtime import (
+            get_metrics_pool,
+            set_metrics_pool,
+            set_metrics_pools_provider,
+        )
 
+        set_metrics_pools_provider(None)
         metrics_pool = get_metrics_pool()
         if metrics_pool is not None and metrics_pool is not pool:
             await metrics_pool.close()
         set_metrics_pool(None)
+        try:
+            await tenant_pools.aclose_all()
+        except Exception:
+            LOGGER.exception("关闭租户连接池失败")
         if settings_listen_task is not None:
             settings_listen_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):

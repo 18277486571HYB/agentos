@@ -8,7 +8,7 @@ import logging
 import signal
 import socket
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any, cast
 
 import asyncpg  # type: ignore[import-untyped]
@@ -33,6 +33,7 @@ from agentos.worker.event_index_handler import EventIndexHandler
 from agentos.worker.handlers import TaskHandler
 from agentos.worker.lease import LeaseRepository
 from agentos.worker.outbox_relay import OutboxRelay, QueueProducer
+from agentos.worker.partition_maintenance import PartitionMaintenance
 from agentos.worker.recovery import RecoveryScanner
 
 LOGGER = logging.getLogger(__name__)
@@ -98,6 +99,7 @@ async def run_worker(config: AppConfig) -> None:
     outbox_relay: OutboxRelay | None = None
     recovery_scanner: RecoveryScanner | None = None
     cost_reconciler: CostReconciler | None = None
+    partition_maintenance: PartitionMaintenance | None = None
     background_tasks: list[asyncio.Task[Any]] = []
 
     try:
@@ -123,10 +125,18 @@ async def run_worker(config: AppConfig) -> None:
             control_pool = pool
             LOGGER.info("Worker 未配置控制通道，控制面复用主连接池（仅限本地/测试）")
 
+        # 租户分库路由:模板非空时 UoW 按租户上下文路由到独立库;
+        # 单库兼容模式下 pool_for 恒返回主池,行为不变。
+        from agentos.bootstrap.tenant_routing import build_tenant_pool_manager
+
+        tenant_pools = build_tenant_pool_manager(
+            config, main_pool=pool, control_pool=control_pool
+        )
+
         def _uow_factory() -> PostgresUnitOfWork:
             if pool is None:  # pragma: no cover - 仅防止错误装配
                 raise RuntimeError("数据库连接池尚未初始化")
-            return PostgresUnitOfWork(pool)
+            return PostgresUnitOfWork(tenant_pools.pool_for_current)
 
         typed_uow_factory = cast(Callable[[], UnitOfWork], _uow_factory)
 
@@ -136,6 +146,24 @@ async def run_worker(config: AppConfig) -> None:
             return PostgresUnitOfWork(control_pool)
 
         typed_control_uow_factory = cast(Callable[[], UnitOfWork], _control_uow_factory)
+
+        # 控制面扇出:多库模式下枚举租户库,逐库执行领取/扫描/对账;
+        # 单库兼容模式下返回空列表,调用方按主池单元素处理(行为不变)。
+        async def _scan_pools() -> list[asyncpg.Pool]:
+            entries = await tenant_pools.known_tenant_pools()
+            return [pool for _, pool in entries]
+
+        async def _scan_uow_factories() -> list[Callable[[], UnitOfWork]]:
+            entries = await tenant_pools.known_tenant_pools()
+            factories: list[Callable[[], UnitOfWork]] = []
+            for _, tenant_pool in entries:
+                factories.append(
+                    cast(
+                        Callable[[], UnitOfWork],
+                        lambda p=tenant_pool: PostgresUnitOfWork(p),
+                    )
+                )
+            return factories
 
         worker_id = f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
         LOGGER.info("Worker 启动，worker_id=%s", worker_id)
@@ -200,20 +228,33 @@ async def run_worker(config: AppConfig) -> None:
             typed_uow_factory=typed_uow_factory,
             http_client=http_client,
             control_uow_factory=typed_control_uow_factory,
+            scan_uow_factories_provider=_scan_uow_factories,
         )
 
-        lease_repo = LeaseRepository(control_pool)
+        # 分区预建与幂等键保留:多库模式下逐租户库维护。
+        partition_maintenance = PartitionMaintenance(
+            pool=control_pool,
+            create_ahead_months=config.partition_create_ahead_months,
+            event_retention_days=config.event_retention_days,
+            usage_retention_days=config.usage_retention_days,
+            idempotency_retention_days=config.usage_idempotency_retention_days,
+            pools_provider=_scan_pools,
+        )
+
+        lease_repo = LeaseRepository(tenant_pools.pool_for_current)
         outbox_relay = OutboxRelay(
             control_pool,
             queue_producer,
             worker_id=worker_id,
             poll_interval_seconds=config.worker_poll_interval_seconds,
+            scan_pools_provider=_scan_pools,
         )
         recovery_scanner = RecoveryScanner(
             control_pool,
             typed_uow_factory,
             scan_interval_seconds=30.0,
             control_uow_factory=typed_control_uow_factory,
+            scan_pools_provider=_scan_pools,
         )
         task_handler = TaskHandler(
             worker_id=worker_id,
@@ -254,6 +295,11 @@ async def run_worker(config: AppConfig) -> None:
             background_tasks.append(
                 asyncio.create_task(cost_reconciler.run_forever(), name="cost-reconciler")
             )
+        background_tasks.append(
+            asyncio.create_task(
+                partition_maintenance.run_forever(), name="partition-maintenance"
+            )
+        )
         if index_consumer is not None:
             background_tasks.append(
                 asyncio.create_task(index_consumer.run_forever(), name="event-index-consumer")
@@ -290,6 +336,8 @@ async def run_worker(config: AppConfig) -> None:
             index_consumer.stop()
         if cost_reconciler is not None:
             cost_reconciler.stop()
+        if partition_maintenance is not None:
+            partition_maintenance.stop()
         # 失效订阅是无限循环，必须先取消再 gather，否则会占满整个关闭超时。
         if settings_listen_task is not None:
             settings_listen_task.cancel()
@@ -334,6 +382,10 @@ async def run_worker(config: AppConfig) -> None:
             await pool.close()
         if control_pool is not None and control_pool is not pool:
             await control_pool.close()
+        try:
+            await tenant_pools.aclose_all()
+        except Exception:
+            LOGGER.exception("关闭租户连接池失败")
         LOGGER.info("Worker 进程已停止")
 
 
@@ -388,6 +440,10 @@ def _build_cost_reconciler(
     typed_uow_factory: Callable[[], UnitOfWork],
     http_client: Any,
     control_uow_factory: Callable[[], UnitOfWork] | None = None,
+    scan_uow_factories_provider: Callable[
+        [], Awaitable[list[Callable[[], UnitOfWork]]]
+    ]
+    | None = None,
 ) -> CostReconciler | None:
     """按配置装配成本对账任务；未配置 PAT 时返回 None（关闭对账）。"""
     if not config.new_api_pat.strip():
@@ -409,6 +465,7 @@ def _build_cost_reconciler(
         interval_seconds=config.cost_reconciliation_interval_seconds,
         window_seconds=config.cost_reconciliation_window_seconds,
         control_uow_factory=control_uow_factory,
+        scan_uow_factories_provider=scan_uow_factories_provider,
     )
 
 

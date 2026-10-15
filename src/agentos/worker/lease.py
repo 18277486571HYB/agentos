@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -64,10 +65,28 @@ class LeaseRepository:
     """基于 asyncpg Connection 的租约持久化操作。
 
     由 Worker 进程调用，不在 UnitOfWork 事务内（租约管理是独立的控制平面）。
+
+    多库部署:池来源可为 provider(按当前租户上下文路由到租户库)。租约调用
+    全部发生在 handler 的 tenant_scope 内,因此 provider 能解析到正确库;
+    单库模式 provider 恒返回主池,行为不变。
     """
 
-    def __init__(self, pool: asyncpg.Pool) -> None:
-        self._pool = pool
+    def __init__(
+        self,
+        pool: asyncpg.Pool | Callable[[], Awaitable[asyncpg.Pool]],
+    ) -> None:
+        if callable(pool):
+            self._pool_provider: Callable[[], Awaitable[asyncpg.Pool]] = pool
+        else:
+            fixed = pool
+
+            async def _fixed() -> asyncpg.Pool:
+                return fixed
+
+            self._pool_provider = _fixed
+
+    async def _pool(self) -> asyncpg.Pool:
+        return await self._pool_provider()
 
     async def acquire(
         self,
@@ -79,7 +98,8 @@ class LeaseRepository:
         """尝试获取租约；已被持有且未超时时抛出 LeaseConflictError。"""
         now = datetime.now(UTC)
         expires_at = now + timedelta(seconds=ttl_seconds)
-        async with self._pool.acquire() as conn:
+        pool = await self._pool()
+        async with pool.acquire() as conn:
             row = await conn.fetchrow(
                 _SQL_LEASE_ACQUIRE,
                 str(task_id),
@@ -107,7 +127,8 @@ class LeaseRepository:
     ) -> Lease:
         """续租；fencing_token 不匹配时（租约已被接管）抛出 LeaseExpiredError。"""
         expires_at = datetime.now(UTC) + timedelta(seconds=ttl_seconds)
-        async with self._pool.acquire() as conn:
+        pool = await self._pool()
+        async with pool.acquire() as conn:
             row = await conn.fetchrow(
                 _SQL_LEASE_RENEW,
                 expires_at,
@@ -130,7 +151,8 @@ class LeaseRepository:
 
     async def release(self, *, task_id: uuid.UUID, worker_id: str, fencing_token: int) -> None:
         """释放租约；fencing_token 不匹配时静默忽略（已被接管，无需操作）。"""
-        async with self._pool.acquire() as conn:
+        pool = await self._pool()
+        async with pool.acquire() as conn:
             await conn.execute(
                 _SQL_LEASE_RELEASE,
                 str(task_id),
@@ -141,7 +163,8 @@ class LeaseRepository:
     async def assert_current(self, lease: Lease) -> None:
         """确认 lease 仍是当前有效 token；失效后禁止继续业务写入。"""
         now = datetime.now(UTC)
-        async with self._pool.acquire() as conn:
+        pool = await self._pool()
+        async with pool.acquire() as conn:
             current = await conn.fetchval(
                 _SQL_LEASE_ASSERT,
                 str(lease.task_id),
@@ -156,7 +179,8 @@ class LeaseRepository:
 
     async def get(self, task_id: uuid.UUID) -> Lease | None:
         """查询当前租约；不存在时返回 None。"""
-        async with self._pool.acquire() as conn:
+        pool = await self._pool()
+        async with pool.acquire() as conn:
             row = await conn.fetchrow(_SQL_LEASE_GET, str(task_id))
         if row is None:
             return None

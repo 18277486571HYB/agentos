@@ -63,6 +63,8 @@
 
 Prometheus 文本格式指标，无需认证（部署时必须由网络层限制来源）。零依赖实现（stdlib）。运行时段：HTTP 请求计数/延迟直方图/进行中数；业务投影段（每次抓取实时查库）：Outbox 积压、Task 状态分布、对账 pending/unresolved、近 24h token 与费用。指标清单见 [README](../../README.md#可观测性metrics)。业务段查询失败时仅丢弃该段（不返回 500）。
 
+分库部署下业务投影段**逐租户库查询后聚合**：每个指标按 `(指标名, 标签)` 求和为单一序列（如 `agentos_tasks_by_status{status="running"}` 为各库之和），卡片基个数不随租户数增长；某个租户库查询失败只丢该库并告警，其余照常。单库兼容模式下退化为单次查询，行为不变。
+
 ---
 
 ## AgentRun 接口
@@ -551,3 +553,4 @@ active → archived
 | 0.8.1 | 2026-10-15 | 对账失败收敛：`usage_recorded` 新增 `cost_status="unresolved"` 终态（对账窗口内未取到权威费用时补发，费用显式未知不伪造）；账本写入 `llm_cost_unresolved` 终态标记，消除永久 pending；新增 `AGENTOS_COST_RECONCILIATION_WINDOW_SECONDS`（缺省 1800 秒） |
 | 0.9.0 | 2026-10-15 | 可观测性：新增 `GET /metrics`（Prometheus 文本格式，零依赖）：HTTP 请求计数/延迟/进行中 + Outbox 积压、Task 状态、对账 pending/unresolved、近 24h token 与费用投影；业务段抓取失败仅丢段不 500 |
 | 0.9.1 | 2026-10-15 | 入口限流：每租户令牌桶（`AGENTOS_RATE_LIMIT_PER_MINUTE` / `AGENTOS_RATE_LIMIT_BURST`，缺省关闭），按已验证租户限流，超限 429 `RATE_LIMITED` + `Retry-After` |
+| 0.10.0 | 2026-10-15 | 分层存储（无接口签名变更）：`agent_events` / `usage_records` 改为按月原生分区（`PARTITION BY RANGE (occurred_at)`）；计费幂等改由不分区全局小表 `usage_idempotency_keys(tenant_id, correlation_id, category)` 承担（分区表无法承载跨时间的唯一仲裁）；新增全租户独立库分库路由（`AGENTOS_TENANT_DATABASE_URL_TEMPLATE`，留空 = 单库兼容模式）与 `AGENTOS_TENANT_POOL_CACHE_SIZE` / `AGENTOS_TENANT_POOL_IDLE_SECONDS`；控制面（Outbox/Recovery/对账/租约/分区维护）与 `GET /metrics` 业务投影改为逐租户库扇出聚合；新增 `AGENTOS_PARTITION_CREATE_AHEAD_MONTHS` / `AGENTOS_EVENT_RETENTION_DAYS` / `AGENTOS_USAGE_RETENTION_DAYS` / `AGENTOS_USAGE_IDEMPOTENCY_RETENTION_DAYS` |

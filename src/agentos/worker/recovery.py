@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -40,11 +40,14 @@ class RecoveryScanner:
         recovery_claim_seconds: int = 300,
         batch_size: int = 50,
         control_uow_factory: Callable[[], UnitOfWork] | None = None,
+        scan_pools_provider: Callable[[], Awaitable[list[asyncpg.Pool]]] | None = None,
     ) -> None:
         self._pool = pool
         # 跨租户扫描（stale 领取 / UNKNOWN 列举）走控制通道；未注入时回落
         # 主 UoW 工厂（本地超级用户连接不受 RLS 约束，行为不变）。
         self._control_uow_factory = control_uow_factory or uow_factory
+        # 多库部署：按租户库扇出扫描；未提供时维持单池行为。
+        self._scan_pools_provider = scan_pools_provider
         self._scan_interval = scan_interval_seconds
         self._recovery_claim_seconds = recovery_claim_seconds
         self._batch_size = batch_size
@@ -73,10 +76,28 @@ class RecoveryScanner:
         await self._log_unknown_operations()
 
     async def _recover_stale_tasks(self) -> None:
+        """原子领取过期 Task，并在同一事务中写入恢复消息。
+
+        多库部署下逐租户库执行(每库独立事务,claim 与 outbox 同库原子);
+        单库模式 provider 为 None,直接执行一次。
+        """
+        if self._scan_pools_provider is None:
+            await self._recover_stale_in_uow(self._control_uow_factory)
+            return
+        pools = await self._scan_pools_provider()
+        for pool in pools or [self._pool]:
+            try:
+                await self._recover_stale_in_uow(lambda p=pool: _PoolUoW(p))  # type: ignore[misc]
+            except Exception:
+                LOGGER.exception("RecoveryScanner 单库恢复扫描异常，跳过该库")
+
+    async def _recover_stale_in_uow(
+        self, uow_factory: Callable[[], UnitOfWork]
+    ) -> None:
         """原子领取过期 Task，并在同一事务中写入恢复消息。"""
         now = datetime.now(UTC)
         claim_until = now + timedelta(seconds=self._recovery_claim_seconds)
-        uow = self._control_uow_factory()
+        uow = uow_factory()
         async with uow as u:
             claims = await u.tasks.claim_stale_for_recovery(
                 now=now,
@@ -104,8 +125,22 @@ class RecoveryScanner:
         LOGGER.info("RecoveryScanner 已领取 %d 条超时 Task", len(claims))
 
     async def _log_unknown_operations(self) -> None:
-        """扫描 UNKNOWN 状态的 Operation，记录日志供人工核查。"""
-        uow = self._control_uow_factory()
+        """扫描 UNKNOWN 状态的 Operation，记录日志供人工核查。
+
+        多库部署下逐库执行;单库模式 provider 为 None 直接执行一次。
+        """
+        if self._scan_pools_provider is None:
+            await self._log_unknown_in_uow(self._control_uow_factory)
+            return
+        pools = await self._scan_pools_provider()
+        for pool in pools or [self._pool]:
+            try:
+                await self._log_unknown_in_uow(lambda p=pool: _PoolUoW(p))  # type: ignore[misc]
+            except Exception:
+                LOGGER.exception("RecoveryScanner 单库 UNKNOWN 扫描异常，跳过该库")
+
+    async def _log_unknown_in_uow(self, uow_factory: Callable[[], UnitOfWork]) -> None:
+        uow = uow_factory()
         async with uow as u:
             unknown_ops = await u.operations.list_unknown(limit=50)
 
@@ -125,3 +160,10 @@ class RecoveryScanner:
 
     def stop(self) -> None:
         self._running = False
+
+
+def _PoolUoW(pool: asyncpg.Pool):  # type: ignore[no-untyped-def]
+    """按显式池构建 UoW(多库恢复扫描;控制面连接应具备 BYPASSRLS)。"""
+    from agentos.infrastructure.postgres.unit_of_work import PostgresUnitOfWork
+
+    return PostgresUnitOfWork(pool)
