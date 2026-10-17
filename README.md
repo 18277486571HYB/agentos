@@ -292,6 +292,16 @@ uv run python scripts/migrate.py upgrade --all-tenants
 
 读注册表逐库 `upgrade`（控制库单独先升级），单库库升级失败不影响其余，最后汇总报告失败数。
 
+### 内置插件在租户库中的分布
+
+平台内置插件/工具/技能的 `tenant_id` 是哨兵值 `__platform__`，RLS 让所有租户都可读。拆库后这些行必须**在每个租户库中各有一份**（平台作用域的数据不可跨库读取），因此：
+
+- **Worker 启动时**逐租户库执行一次幂等引导，补齐历史租户库缺失的内置行（失败只记日志，下轮启动重试）；
+- **运维新建租户时**（`POST /v1/tenants` 且配置了分库模板）在注册完成后立即引导该租户库，无需重启 Worker 即可使用文档类工具；
+- 引导失败不会回滚租户创建——租户本身可用，缺失的内置行由下一次 Worker 启动兜底补齐。
+
+租户库的 `tool_registry` 为空会让该租户会话的全部工具在任务执行时被跳过注入（Worker 日志「部分工具不存在或不可调用，跳过注入」），模型因此看不到工具却能正常生成文本回复。排查时可直接核对：`SELECT count(*) FROM tool_registry;` 应为内置工具总数（当前 11）。
+
 ## 可靠事件流与 Worker 运行语义
 
 - PostgreSQL `agent_events` 是事件事实源；同一 Session 的 `sessions` 行在追加事件时先加 `FOR UPDATE`，再读取 `MAX(sequence)`、插入事件和索引 Outbox。sequence 表示已提交事件的 Session 内顺序；并发事件按取得数据库锁并提交的顺序编号，不表示协程创建顺序。
