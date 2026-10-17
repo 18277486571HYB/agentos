@@ -128,6 +128,28 @@ async def _migrate_table(
         raise RuntimeError(
             f"表 {table} 行数核对失败：源 {len(records)} vs 目标 {target_count}"
         )
+    # COPY 显式携带主键列，不经过序列；搬迁后必须把序列推到 max(id)，
+    # 否则目标库后续 INSERT 会与已复制行撞主键。
+    await _resync_sequences(target, table)
+
+
+async def _resync_sequences(target: asyncpg.Connection, table: str) -> None:  # type: ignore[type-arg]
+    """把目标库该表所有序列重置到当前列最大值（setval ... true，下次分配 max+1）。"""
+    seqs = await target.fetch(
+        """
+        SELECT pg_get_serial_sequence($1, a.attname) AS seq, a.attname AS col
+        FROM pg_attribute a
+        WHERE a.attrelid = $1::regclass AND a.attnum > 0 AND NOT a.attisdropped
+          AND pg_get_serial_sequence($1, a.attname) IS NOT NULL
+        """,
+        f"public.{table}",
+    )
+    for row in seqs:
+        seq, col = str(row["seq"]), str(row["col"])
+        max_val = await target.fetchval(f'SELECT max("{col}") FROM "{table}"')
+        if max_val is None:
+            continue
+        await target.execute(f"SELECT setval('{seq}', $1, true)", max_val)
 
 
 async def _distinct_tenants(source: asyncpg.Connection) -> list[str]:  # type: ignore[type-arg]

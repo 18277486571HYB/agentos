@@ -13,7 +13,6 @@ import logging
 import time
 from typing import Any
 
-import httpx
 import jwt
 from jwt import PyJWKClient, PyJWKClientConnectionError
 
@@ -23,8 +22,22 @@ LOGGER = logging.getLogger(__name__)
 
 # 机器令牌声明中的 app_id 字段名（与 chat-auth 约定一致）
 _CLAIM_APP_ID = "app_id"
-_CLAIM_SCOPES = "scopes"
 _CLAIM_IS_MACHINE = "is_machine"
+_CLAIM_SCOPES = "scopes"
+# chat-auth 机器令牌（client_credentials）把授权 scope 写在 authorities 列表
+# （见 chat-auth AuthorizationDataConfig.machineTokenCustomizer）；用户令牌用
+# scopes。两种 claim 都读取并取并集，机器与用户令牌的行为保持一致。
+_CLAIM_AUTHORITIES = "authorities"
+
+
+def _extract_scopes(payload: dict[str, Any]) -> frozenset[str]:
+    """从 JWT payload 提取授权 scope：scopes 与 authorities 并集。"""
+    merged: set[str] = set()
+    for claim in (_CLAIM_SCOPES, _CLAIM_AUTHORITIES):
+        raw = payload.get(claim)
+        if isinstance(raw, list):
+            merged.update(str(item) for item in raw)
+    return frozenset(merged)
 
 
 class JwtVerifier:
@@ -119,8 +132,7 @@ def _extract_principal(payload: dict[str, Any]) -> Principal:
     sub: str = payload["sub"]
     is_machine: bool = bool(payload.get(_CLAIM_IS_MACHINE, False))
     app_id: str | None = payload.get(_CLAIM_APP_ID)
-    raw_scopes = payload.get(_CLAIM_SCOPES, [])
-    scopes: frozenset[str] = frozenset(raw_scopes) if isinstance(raw_scopes, list) else frozenset()
+    scopes = _extract_scopes(payload)
 
     # tenant_id 可从独立 claim 或 sub 前缀获取
     tenant_id: str = payload.get("tenant_id", "")
