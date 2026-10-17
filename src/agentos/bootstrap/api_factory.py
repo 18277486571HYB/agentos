@@ -34,6 +34,7 @@ from agentos.domain.event import AgentEvent
 from agentos.domain.ports import UnitOfWork
 from agentos.infrastructure.postgres.run_repository import PostgresRunRepository
 from agentos.interface.errors import (
+    handle_agent_os_error,
     handle_authentication_error,
     handle_authorization_error,
     handle_run_already_terminal,
@@ -301,6 +302,40 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         from agentos.bootstrap.builtin_plugins import bootstrap_builtin_plugins
 
         await bootstrap_builtin_plugins(typed_uow_factory)
+
+        # 租户管理（控制面）：tenants 注册表在控制库（未单独配置控制 DSN 时
+        # 即主库），UoW 必须固定控制池，不能用按租户头路由的默认
+        # uow_factory——否则分库模式下会路由到租户库，查不到注册表。
+        # 配置了分库模板时注入 TenantProvisioner，创建租户即建库。
+        from agentos.application.tenant_manager import TenantManager
+
+        control_pool = metrics_pool or pool
+        provisioner = None
+        if config.tenant_database_url_template.strip():
+            from agentos.infrastructure.postgres.provisioner import TenantProvisioner
+
+            # 管理连接用控制通道 DSN（BYPASSRLS，建库需要）；未单独配置时
+            # 回落主库 DSN（本地超级用户天然可建库）。
+            admin_dsn = config.control_database_url.strip() or config.database_url
+            provisioner = TenantProvisioner(
+                template=config.tenant_database_url_template,
+                admin_dsn=admin_dsn,
+            )
+        # 与默认 uow_factory 同款的 cast：PostgresUnitOfWork 的 __aexit__ 签名
+        # 与 UnitOfWork Port 存在既有的协变差异，组装点统一 cast 收口。
+        tenant_uow_factory = cast(
+            Callable[[], UnitOfWork],
+            lambda: PostgresUnitOfWork(control_pool),
+        )
+        tenant_manager = TenantManager(
+            uow_factory=tenant_uow_factory,
+            provisioner=provisioner,
+        )
+        app.state.container = replace(app.state.container, tenant_manager=tenant_manager)
+        LOGGER.info(
+            "租户管理服务已就绪（provisioner=%s）",
+            "已配置" if provisioner is not None else "未配置（单库模式）",
+        )
     else:
         LOGGER.warning("未配置 AGENTOS_DATABASE_URL，数据库功能不可用（仅本地开发模式）")
 
@@ -405,12 +440,27 @@ def create_app(
     app.include_router(sessions_router.router)
     app.include_router(plugins_router.router)
     app.include_router(settings_router.router)
+    from agentos.interface.routes import admin as admin_router
+    from agentos.interface.routes import tenants as tenants_router
+
+    app.include_router(tenants_router.router)
+    app.include_router(admin_router.router)
 
     app.add_exception_handler(AuthenticationError, handle_authentication_error)  # type: ignore[arg-type]
     app.add_exception_handler(AuthorizationError, handle_authorization_error)  # type: ignore[arg-type]
     app.add_exception_handler(RunNotFoundError, handle_run_not_found)  # type: ignore[arg-type]
     app.add_exception_handler(RunAlreadyTerminalError, handle_run_already_terminal)  # type: ignore[arg-type]
     app.add_exception_handler(RunNotActiveError, handle_run_not_active)  # type: ignore[arg-type]
+    # 平台管理域：X-AgentOS-Tenant 头缺失/非法 → 400 VALIDATION_ERROR；
+    # 领域错误（AgentOSError 子类）→ 统一 ErrorResponse 映射。
+    from agentos.domain.errors import AgentOSError
+    from agentos.interface.platform_auth import (
+        InvalidTenantHeaderError,
+        handle_invalid_tenant_header,
+    )
+
+    app.add_exception_handler(InvalidTenantHeaderError, handle_invalid_tenant_header)  # type: ignore[arg-type]
+    app.add_exception_handler(AgentOSError, handle_agent_os_error)  # type: ignore[arg-type]
     from agentos.infrastructure.throttling.dependency import (
         RateLimitExceededError,
         rate_limit_response,

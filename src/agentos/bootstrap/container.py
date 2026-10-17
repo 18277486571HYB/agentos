@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from agentos.application.run_repository import RunRepository
     from agentos.application.run_service import RunApplicationService
     from agentos.application.settings_service import SettingsApplicationService
+    from agentos.application.tenant_manager import TenantManager
     from agentos.domain.ports import EventStore
     from agentos.domain.ports_settings import SettingsResolver, SettingsSnapshot
     from agentos.infrastructure.postgres.unit_of_work import PostgresUnitOfWork
@@ -65,6 +66,9 @@ class ApplicationContainer:
     settings_service: SettingsApplicationService | None = None
     # 文件层默认快照：设置解析器缺失或异常时，路由层据此兜底（来自 .env）。
     settings_defaults: SettingsSnapshot | None = None
+    # 租户管理应用服务（控制面）：固定主池/控制库 UoW，有 provisioner 时注入。
+    # tenants 注册表在控制库，不能用按租户路由的默认 uow_factory。
+    tenant_manager: TenantManager | None = None
 
 
 def build_container(config: AppConfig) -> ApplicationContainer:
@@ -95,4 +99,5 @@ def build_container(config: AppConfig) -> ApplicationContainer:
         settings_invalidation_bus=None,
         settings_service=None,
         settings_defaults=None,
+        tenant_manager=None,
     )

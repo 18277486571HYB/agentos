@@ -35,6 +35,9 @@ async def get_principal(request: Request) -> Principal:
     """从 Authorization: Bearer <token> 提取 Principal。
 
     认证失败时抛出 AuthenticationError，由全局错误处理器映射为 401。
+    平台管理员可携带 X-AgentOS-Tenant 头切换设置作用域（0.11.0）：
+    认证通过后若判定为平台管理员且头非空，则以头值 bind_tenant 覆盖
+    默认的 principal.tenant_id 绑定；普通租户携带该头一律 403。
     """
     auth_header = request.headers.get("Authorization", "")
     if not auth_header.startswith("Bearer "):
@@ -48,6 +51,17 @@ async def get_principal(request: Request) -> Principal:
     from agentos.infrastructure.throttling.dependency import enforce
 
     enforce(principal, get_rate_limiter())
+
+    from agentos.interface.platform_auth import TENANT_HEADER, is_platform_admin
+    from agentos.security.ports import AuthorizationError
+
+    header_tenant = (request.headers.get(TENANT_HEADER) or "").strip()
+    if header_tenant:
+        if not is_platform_admin(principal):
+            raise AuthorizationError("仅平台管理员可使用租户指定头")
+        bind_tenant(header_tenant)
+        return principal
+
     bind_tenant(principal.tenant_id)
     return principal
 
@@ -110,6 +124,16 @@ def _parse_if_match(raw: str | None) -> int | None:
 # ---------------------------------------------------------------------------
 
 
+def _bound_tenant_id(principal: Principal) -> str:
+    """取本请求生效的租户作用域：平台管理员带头时为头值，否则为令牌租户。
+
+    get_principal 已完成 bind_tenant，这里读取绑定结果作为设置作用域。
+    """
+    from agentos.infrastructure.postgres.tenant_context import current_tenant_id
+
+    return current_tenant_id() or principal.tenant_id
+
+
 @router.get(
     "",
     summary="列出平台设置",
@@ -117,7 +141,9 @@ def _parse_if_match(raw: str | None) -> int | None:
         "列出全部已知设置键在当前租户下的有效值。\n\n"
         "- 租户范围取自认证令牌。\n"
         "- `source` 标明取值来自租户覆盖（tenant）、全局默认（global）"
-        "还是文件默认（default，来自 `.env`，数据库无对应行时的兜底）。"
+        "还是文件默认（default，来自 `.env`，数据库无对应行时的兜底）。\n"
+        "- 平台管理员可携带 `X-AgentOS-Tenant: <slug>` 头切换目标租户（0.11.0）；"
+        "普通租户携带该头返回 403。"
     ),
     response_model=list[SettingResponse],
 )
@@ -127,7 +153,8 @@ async def list_settings(
 ) -> list[SettingResponse]:
     """列出全部设置的当前有效值。"""
     service = _get_service(request)
-    resolved = await service.list_settings(principal.tenant_id)
+    tenant_id = _bound_tenant_id(principal)
+    resolved = await service.list_settings(tenant_id)
     return [_to_response(item) for item in resolved]
 
 
@@ -145,7 +172,7 @@ async def get_setting(
     """按 key 查询设置有效值。"""
     service = _get_service(request)
     try:
-        resolved = await service.get_setting(principal.tenant_id, key)
+        resolved = await service.get_setting(_bound_tenant_id(principal), key)
     except NotFoundError as exc:
         raise HTTPException(status_code=404, detail="设置项不存在") from exc
     return _to_response(resolved)
@@ -175,7 +202,7 @@ async def update_setting(
     service = _get_service(request)
     try:
         resolved = await service.update_setting(
-            tenant_id=principal.tenant_id,
+            tenant_id=_bound_tenant_id(principal),
             key=key,
             value=body.value,
             actor=principal.user_id,

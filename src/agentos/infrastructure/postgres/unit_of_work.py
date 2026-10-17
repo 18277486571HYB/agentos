@@ -21,6 +21,7 @@ from types import TracebackType
 
 import asyncpg  # type: ignore[import-untyped]
 
+from agentos.infrastructure.postgres.admin_query_repository import PostgresAdminQueryRepository
 from agentos.infrastructure.postgres.approval_repository import PostgresApprovalRepository
 from agentos.infrastructure.postgres.artifact_repository import PostgresArtifactRepository
 from agentos.infrastructure.postgres.event_store import PostgresEventStore
@@ -69,6 +70,7 @@ class PostgresUnitOfWork:
         self.tools: PostgresToolRepository
         self.plugins: PostgresPluginRepository
         self.settings: PostgresSettingsRepository
+        self.admin_queries: PostgresAdminQueryRepository
 
     async def __aenter__(self) -> PostgresUnitOfWork:
         pool = await self._resolve_pool()
@@ -95,6 +97,7 @@ class PostgresUnitOfWork:
         self.tools = PostgresToolRepository(self._conn)
         self.plugins = PostgresPluginRepository(self._conn)
         self.settings = PostgresSettingsRepository(self._conn)
+        self.admin_queries = PostgresAdminQueryRepository(self._conn)
         return self
 
     async def lock_task_lease(

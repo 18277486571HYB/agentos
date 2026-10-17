@@ -15,6 +15,7 @@ from fastapi.responses import JSONResponse
 from agentos.application.run_repository import RunNotFoundError
 from agentos.application.use_cases.create_step import RunNotActiveError
 from agentos.application.use_cases.update_run_status import RunAlreadyTerminalError
+from agentos.domain.errors import AgentOSError, ErrorCode
 from agentos.interface.dto import ErrorResponse
 from agentos.security.ports import AuthenticationError, AuthorizationError
 
@@ -29,6 +30,54 @@ def _make_error(code: str, message: str, request_id: str | None = None) -> dict[
 def _request_id(request: Request) -> str:
     """从请求状态中取出中间件注入的 request_id；如果中间件未运行则生成新 ID。"""
     return getattr(request.state, "request_id", None) or str(uuid.uuid4())
+
+
+async def handle_agent_os_error(request: Request, exc: AgentOSError) -> JSONResponse:
+    """领域错误统一映射：AgentOSError 子类按 error_code 归位 HTTP 状态码。
+
+    覆盖平台管理域新增路由（tenants/admin）抛出的领域错误，使其与既有
+    端点一样返回统一 ErrorResponse；各路由内已就地映射的仍以路由为准。
+    """
+    rid = _request_id(request)
+    status_code = _HTTP_STATUS_BY_CODE.get(exc.code, 500)
+    if status_code >= 500:
+        LOGGER.exception("领域错误按内部错误处理", extra={"request_id": rid})
+    else:
+        LOGGER.info(
+            "请求被领域规则拒绝",
+            extra={"request_id": rid, "path": request.url.path, "error_code": str(exc.code)},
+        )
+    return JSONResponse(
+        status_code=status_code,
+        content=_make_error(str(exc.code).upper(), str(exc), rid),
+    )
+
+
+# ErrorCode → HTTP 状态码；未列出的按 500 兜底（handle_unhandled_exception 语义）。
+_HTTP_STATUS_BY_CODE: dict[ErrorCode, int] = {
+    ErrorCode.INVALID_ARGUMENT: 422,
+    ErrorCode.MISSING_REQUIRED_FIELD: 422,
+    ErrorCode.VALUE_OUT_OF_RANGE: 422,
+    ErrorCode.UNAUTHENTICATED: 401,
+    ErrorCode.TOKEN_EXPIRED: 401,
+    ErrorCode.TOKEN_INVALID: 401,
+    ErrorCode.FORBIDDEN: 403,
+    ErrorCode.TENANT_MISMATCH: 403,
+    ErrorCode.RESOURCE_NOT_OWNED: 403,
+    ErrorCode.POLICY_VIOLATION: 422,
+    ErrorCode.QUOTA_EXCEEDED: 429,
+    ErrorCode.CAPABILITY_DISABLED: 422,
+    ErrorCode.CONFLICT: 409,
+    ErrorCode.ALREADY_EXISTS: 409,
+    ErrorCode.ALREADY_TERMINAL: 409,
+    ErrorCode.OPTIMISTIC_LOCK_FAILURE: 409,
+    ErrorCode.NOT_FOUND: 404,
+    ErrorCode.DEADLINE_EXCEEDED: 504,
+    ErrorCode.TOOL_TIMEOUT: 504,
+    ErrorCode.UNKNOWN_SIDE_EFFECT: 500,
+    ErrorCode.EXTERNAL_DEPENDENCY_FAILED: 502,
+    ErrorCode.INTERNAL_ERROR: 500,
+}
 
 
 async def handle_authentication_error(request: Request, exc: AuthenticationError) -> JSONResponse:

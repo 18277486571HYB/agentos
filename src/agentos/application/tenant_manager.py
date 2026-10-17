@@ -73,6 +73,14 @@ class TenantManager:
             raise NotFoundError("Tenant", str(tenant_id))
         return tenant
 
+    async def list_tenants(self) -> list[Tenant]:
+        """列出全部租户（按 created_at 降序），供平台管理控制台使用。
+
+        结果不携带 DSN（持久层列表 SQL 即不检索该列）。
+        """
+        async with self._uow_factory() as uow:
+            return list(await uow.tenants.list_all())
+
     async def suspend_tenant(self, *, tenant_id: uuid.UUID) -> Tenant:
         """暂停租户（ACTIVE → SUSPENDED）；暂停期间 API 调用均被拒绝。"""
         async with self._uow_factory() as uow:

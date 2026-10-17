@@ -1,0 +1,181 @@
+"""PostgresAdminQueryRepository：平台管理控制台只读查询的实现。
+
+规则：
+- 所有 SQL 从 sql/ 目录加载，禁止在 Python 中硬编码 SQL。
+- 接受 Connection，由 UnitOfWork 统一管理事务；只读查询，不显式提交。
+- tenant_id 由管理面（请求头解析出的目标租户）显式传入，配合 RLS。
+- 不引入任何 ORM，仅使用 asyncpg 原生连接。
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import asyncpg  # type: ignore[import-untyped]
+
+from agentos.domain.admin_view import (
+    AdminEventSummary,
+    AdminPageView,
+    AdminRunSummary,
+    AdminSessionSummary,
+    AdminTaskSummary,
+)
+
+_SQL_DIR = Path(__file__).parent / "sql"
+
+
+def _load_sql(name: str) -> str:
+    return (_SQL_DIR / name).read_text(encoding="utf-8")
+
+
+_SQL_SESSION_LIST = _load_sql("admin_session_list.sql")
+_SQL_TASK_LIST = _load_sql("admin_task_list.sql")
+_SQL_RUN_LIST = _load_sql("admin_run_list.sql")
+_SQL_EVENT_LIST = _load_sql("admin_event_list.sql")
+
+
+def _utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt
+
+
+def _total(rows: list[asyncpg.Record]) -> int:
+    """从窗口计数列取过滤后总行数；空页（0 行）时 count() OVER () 无行输出。"""
+    return int(rows[0]["total_count"]) if rows else 0
+
+
+class PostgresAdminQueryRepository:
+    """asyncpg 实现的 AdminQueryRepository。接受 Connection，由 UnitOfWork 管理事务。"""
+
+    def __init__(self, conn: asyncpg.Connection) -> None:
+        self._conn = conn
+
+    async def list_sessions(
+        self,
+        *,
+        tenant_id: str,
+        status: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> AdminPageView[AdminSessionSummary]:
+        rows = await self._conn.fetch(_SQL_SESSION_LIST, tenant_id, status, limit, offset)
+        items = [
+            AdminSessionSummary(
+                id=uuid.UUID(str(row["id"])),
+                user_id=str(row["user_id"]),
+                title=str(row["title"]),
+                status=str(row["status"]),
+                created_at=_utc(row["created_at"]) or datetime.now(UTC),
+                updated_at=_utc(row["updated_at"]) or datetime.now(UTC),
+            )
+            for row in rows
+        ]
+        return AdminPageView(items=items, total=_total(rows))
+
+    async def list_tasks(
+        self,
+        *,
+        tenant_id: str,
+        status: str | None = None,
+        session_id: uuid.UUID | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> AdminPageView[AdminTaskSummary]:
+        rows = await self._conn.fetch(
+            _SQL_TASK_LIST, tenant_id, status, session_id, limit, offset
+        )
+        items = [
+            AdminTaskSummary(
+                id=uuid.UUID(str(row["id"])),
+                session_id=uuid.UUID(str(row["session_id"])),
+                agent_run_id=(
+                    uuid.UUID(str(row["agent_run_id"])) if row["agent_run_id"] else None
+                ),
+                status=str(row["status"]),
+                input_preview=row["input_preview"],
+                output_preview=row["output_preview"],
+                error_message=row["error_message"],
+                created_at=_utc(row["created_at"]) or datetime.now(UTC),
+                updated_at=_utc(row["updated_at"]) or datetime.now(UTC),
+                finished_at=_utc(row["finished_at"]),
+            )
+            for row in rows
+        ]
+        return AdminPageView(items=items, total=_total(rows))
+
+    async def list_runs(
+        self,
+        *,
+        tenant_id: str,
+        status: str | None = None,
+        session_id: uuid.UUID | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> AdminPageView[AdminRunSummary]:
+        rows = await self._conn.fetch(
+            _SQL_RUN_LIST, tenant_id, status, session_id, limit, offset
+        )
+        items = [
+            AdminRunSummary(
+                id=uuid.UUID(str(row["id"])),
+                agent_id=str(row["agent_id"]),
+                status=str(row["status"]),
+                metadata=self._json_or_empty(row["metadata"]),
+                created_at=_utc(row["created_at"]) or datetime.now(UTC),
+                updated_at=_utc(row["updated_at"]) or datetime.now(UTC),
+                finished_at=_utc(row["finished_at"]),
+            )
+            for row in rows
+        ]
+        return AdminPageView(items=items, total=_total(rows))
+
+    async def list_events(
+        self,
+        *,
+        tenant_id: str,
+        session_id: uuid.UUID | None = None,
+        event_type: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        q: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> AdminPageView[AdminEventSummary]:
+        rows = await self._conn.fetch(
+            _SQL_EVENT_LIST,
+            tenant_id,
+            session_id,
+            event_type,
+            since,
+            until,
+            q,
+            limit,
+            offset,
+        )
+        items = [
+            AdminEventSummary(
+                id=uuid.UUID(str(row["id"])),
+                session_id=uuid.UUID(str(row["session_id"])),
+                sequence=int(row["sequence"]),
+                event_type=str(row["event_type"]),
+                occurred_at=_utc(row["occurred_at"]) or datetime.now(UTC),
+                payload_preview=str(row["payload_preview"] or ""),
+            )
+            for row in rows
+        ]
+        return AdminPageView(items=items, total=_total(rows))
+
+    @staticmethod
+    def _json_or_empty(raw: Any) -> dict[str, Any]:
+        """JSONB 列可能以 str（文本模式）或 dict（自动解析）返回。"""
+        if isinstance(raw, str):
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {}
+        if isinstance(raw, dict):
+            return raw
+        return {}

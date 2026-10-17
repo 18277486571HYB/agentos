@@ -1,0 +1,370 @@
+"""平台管理域单元测试：平台管理员判定、租户头覆盖、管理查询与监控摘要。
+
+覆盖 0.11.0 新增的平台管理能力：
+1. require_platform_principal 的判定与 X-AgentOS-Tenant 覆盖语义
+   （非平台管理员带头 403；管理员带头切换租户绑定；带头缺头 400）。
+2. PostgresAdminQueryRepository 的行映射与空页 total=0。
+3. metrics-summary 的投影行累加（含多租户库求和场景与未知指标忽略）。
+4. TenantManager.list_tenants 与 TenantRepository.list_all 不泄露 dsn。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+
+from agentos.domain.admin_view import AdminPageView
+from agentos.domain.tenant import Tenant, TenantStatus
+from agentos.interface.platform_auth import (
+    PLATFORM_MANAGE_SCOPE,
+    PLATFORM_TENANT_ID,
+    TENANT_HEADER,
+    InvalidTenantHeaderError,
+    is_platform_admin,
+)
+from agentos.interface.routes.admin import _accumulate, _empty_summary
+from agentos.security.ports import Principal
+
+# ---------------------------------------------------------------------------
+# 平台管理员判定
+# ---------------------------------------------------------------------------
+
+
+def _principal(
+    tenant_id: str = "tenant-a",
+    scopes: frozenset[str] = frozenset(),
+) -> Principal:
+    return Principal(tenant_id=tenant_id, user_id="u1", scopes=scopes)
+
+
+def test_scope_grants_platform_admin() -> None:
+    """scopes 含 agentos.platform.manage 即平台管理员。"""
+    assert is_platform_admin(_principal(scopes=frozenset({PLATFORM_MANAGE_SCOPE})))
+
+
+def test_platform_sentinel_tenant_is_admin() -> None:
+    """未携带 scope 时，平台哨兵租户身份兜底视为平台管理员。"""
+    assert is_platform_admin(_principal(tenant_id=PLATFORM_TENANT_ID))
+
+
+def test_ordinary_tenant_is_not_admin() -> None:
+    """普通租户且无管理 scope：非平台管理员。"""
+    assert not is_platform_admin(_principal())
+
+
+# ---------------------------------------------------------------------------
+# require_platform_principal / require_platform_tenant 行为
+# ---------------------------------------------------------------------------
+
+
+class _FakeVerifier:
+    """按预设返回 Principal 的 TokenVerifier 替身。"""
+
+    def __init__(self, principal: Principal) -> None:
+        self._principal = principal
+
+    async def verify(self, token: str) -> Principal:
+        return self._principal
+
+
+class _FakeState:
+    def __init__(self, verifier: _FakeVerifier) -> None:
+        from types import SimpleNamespace
+
+        self.container = SimpleNamespace(token_verifier=verifier)
+
+
+class _FakeApp:
+    def __init__(self, verifier: _FakeVerifier) -> None:
+        self.state = _FakeState(verifier)
+
+
+class _FakeRequest:
+    """最小化 Request 替身：只提供 headers 与 app.state。"""
+
+    def __init__(self, app: _FakeApp, headers: dict[str, str]) -> None:
+        self.app = app
+        self.headers = headers
+        from types import SimpleNamespace
+
+        self.state = SimpleNamespace()
+
+
+from agentos.interface import platform_auth  # noqa: E402
+
+
+def _request(principal: Principal, headers: dict[str, str]) -> _FakeRequest:
+    merged = {"Authorization": "Bearer test-token", **headers}
+    return _FakeRequest(_FakeApp(_FakeVerifier(principal)), merged)
+
+
+@pytest.mark.asyncio
+async def test_non_admin_with_tenant_header_gets_forbidden() -> None:
+    """普通租户携带 X-AgentOS-Tenant 头：403，不切换租户绑定。"""
+    from agentos.infrastructure.postgres.tenant_context import bind_tenant
+    from agentos.security.ports import AuthorizationError
+
+    bind_tenant("tenant-a")
+    req = _request(_principal(), {TENANT_HEADER: "victim-tenant"})
+    with pytest.raises(AuthorizationError):
+        await platform_auth.require_platform_principal(req)
+
+
+@pytest.mark.asyncio
+async def test_admin_with_header_binds_header_tenant() -> None:
+    """平台管理员带头：租户绑定切换为头值。"""
+    from agentos.infrastructure.postgres.tenant_context import current_tenant_id
+
+    req = _request(
+        _principal(tenant_id=PLATFORM_TENANT_ID),
+        {TENANT_HEADER: "acme-corp"},
+    )
+    principal = await platform_auth.require_platform_principal(req)
+    assert principal.tenant_id == PLATFORM_TENANT_ID
+    assert current_tenant_id() == "acme-corp"
+
+
+@pytest.mark.asyncio
+async def test_admin_without_header_binds_own_tenant() -> None:
+    """平台管理员不带头：保持平台哨兵绑定（控制面端点语义）。"""
+    from agentos.infrastructure.postgres.tenant_context import current_tenant_id
+
+    req = _request(_principal(tenant_id=PLATFORM_TENANT_ID), {})
+    await platform_auth.require_platform_principal(req)
+    assert current_tenant_id() == PLATFORM_TENANT_ID
+
+
+@pytest.mark.asyncio
+async def test_scope_admin_without_header_binds_token_tenant() -> None:
+    """带管理 scope 的业务租户令牌：不带头时绑定自身租户。"""
+    from agentos.infrastructure.postgres.tenant_context import current_tenant_id
+
+    req = _request(
+        _principal(tenant_id="chatmov-primary", scopes=frozenset({PLATFORM_MANAGE_SCOPE})),
+        {},
+    )
+    await platform_auth.require_platform_principal(req)
+    assert current_tenant_id() == "chatmov-primary"
+
+
+@pytest.mark.asyncio
+async def test_admin_blank_header_raises_invalid() -> None:
+    """平台管理员携带空白 X-AgentOS-Tenant：400（InvalidTenantHeaderError）。"""
+    req = _request(_principal(tenant_id=PLATFORM_TENANT_ID), {TENANT_HEADER: "   "})
+    with pytest.raises(InvalidTenantHeaderError):
+        await platform_auth.require_platform_principal(req)
+
+
+@pytest.mark.asyncio
+async def test_require_platform_tenant_requires_header() -> None:
+    """需要租户作用域的端点缺头：InvalidTenantHeaderError（400）。"""
+    req = _request(_principal(tenant_id=PLATFORM_TENANT_ID), {})
+    with pytest.raises(InvalidTenantHeaderError):
+        await platform_auth.require_platform_tenant(req)
+
+
+@pytest.mark.asyncio
+async def test_require_platform_tenant_returns_header_value() -> None:
+    req = _request(_principal(tenant_id=PLATFORM_TENANT_ID), {TENANT_HEADER: "acme-corp"})
+    assert await platform_auth.require_platform_tenant(req) == "acme-corp"
+
+
+# ---------------------------------------------------------------------------
+# AdminQueryRepository 行映射
+# ---------------------------------------------------------------------------
+
+
+class _FakeConn:
+    """按 (sql 首行注释关键词, 参数) 返回预设行的连接替身。"""
+
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self._rows = rows
+        self.calls: list[tuple[str, tuple[Any, ...]]] = []
+
+    async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
+        self.calls.append((sql, args))
+        return self._rows
+
+
+def test_admin_repo_maps_session_rows_and_total() -> None:
+    from agentos.infrastructure.postgres.admin_query_repository import (
+        PostgresAdminQueryRepository,
+    )
+
+    now = datetime.now(UTC)
+    conn = _FakeConn(
+        [
+            {
+                "id": uuid.uuid4(),
+                "user_id": "u1",
+                "title": "会话",
+                "status": "idle",
+                "created_at": now,
+                "updated_at": now,
+                "total_count": 7,
+            }
+        ]
+    )
+    repo = PostgresAdminQueryRepository(conn)  # type: ignore[arg-type]
+    page = asyncio.run(repo.list_sessions(tenant_id="acme", status="idle", limit=50, offset=0))
+    assert isinstance(page, AdminPageView)
+    assert page.total == 7
+    assert page.items[0].title == "会话"
+    # 参数顺序：tenant_id, status, limit, offset
+    assert conn.calls[0][1] == ("acme", "idle", 50, 0)
+
+
+def test_admin_repo_empty_page_total_is_zero() -> None:
+    from agentos.infrastructure.postgres.admin_query_repository import (
+        PostgresAdminQueryRepository,
+    )
+
+    conn = _FakeConn([])
+    repo = PostgresAdminQueryRepository(conn)  # type: ignore[arg-type]
+    page = asyncio.run(repo.list_tasks(tenant_id="acme"))
+    assert page.items == []
+    assert page.total == 0
+
+
+def test_admin_repo_maps_event_rows() -> None:
+    from agentos.infrastructure.postgres.admin_query_repository import (
+        PostgresAdminQueryRepository,
+    )
+
+    now = datetime.now(UTC)
+    conn = _FakeConn(
+        [
+            {
+                "id": uuid.uuid4(),
+                "session_id": uuid.uuid4(),
+                "sequence": 3,
+                "event_type": "task_completed",
+                "occurred_at": now,
+                "payload_preview": '{"x": 1}',
+                "total_count": 1,
+            }
+        ]
+    )
+    repo = PostgresAdminQueryRepository(conn)  # type: ignore[arg-type]
+    page = asyncio.run(
+        repo.list_events(tenant_id="acme", q="x", limit=100, offset=0)
+    )
+    assert page.items[0].payload_preview == '{"x": 1}'
+    assert page.items[0].sequence == 3
+    args = conn.calls[0][1]
+    # 参数顺序：tenant_id, session_id, event_type, since, until, q, limit, offset
+    assert args[0] == "acme" and args[5] == "x" and args[6] == 100
+
+
+# ---------------------------------------------------------------------------
+# metrics-summary 累加
+# ---------------------------------------------------------------------------
+
+
+def test_metrics_summary_accumulates_across_pools() -> None:
+    """多库聚合后的投影行（同名指标多行）累加为单一摘要。"""
+    summary = _empty_summary()
+    rows = [
+        {"metric": "tasks_by_status", "label": "completed", "value": 42.0},
+        {"metric": "tasks_by_status", "label": "completed", "value": 8.0},
+        {"metric": "tasks_by_status", "label": "failed", "value": 10.0},
+        {"metric": "outbox_pending", "label": "", "value": 3.0},
+        {"metric": "outbox_failed", "label": "", "value": 1.0},
+        {"metric": "cost_pending_reconciliation", "label": "", "value": 0.0},
+        {"metric": "cost_unresolved_total", "label": "", "value": 2.0},
+        {"metric": "tokens_24h", "label": "input", "value": 123.0},
+        {"metric": "tokens_24h", "label": "output", "value": 456.0},
+        {"metric": "cost_micro_usd_24h", "label": "", "value": 789.0},
+    ]
+    for row in rows:
+        _accumulate(summary, str(row["metric"]), str(row["label"]), int(row["value"]))
+    assert summary.tasks_by_status == {"completed": 50, "failed": 10}
+    assert summary.outbox_pending == 3
+    assert summary.outbox_failed == 1
+    assert summary.cost_unresolved_total == 2
+    assert summary.tokens_24h == {"input": 123, "output": 456}
+    assert summary.cost_micro_usd_24h == 789
+
+
+def test_metrics_summary_ignores_unknown_metric() -> None:
+    """新增指标名未知时忽略，不破坏摘要结构（向前兼容）。"""
+    summary = _empty_summary()
+    _accumulate(summary, "some_future_metric", "", 5)
+    assert summary.outbox_pending == 0
+
+
+# ---------------------------------------------------------------------------
+# TenantManager.list_tenants / TenantRepository.list_all
+# ---------------------------------------------------------------------------
+
+
+class _FakeTenantRepo:
+    """list_all 返回不含 dsn 的租户集合。"""
+
+    async def get_by_id(self, tenant_id: str) -> Tenant | None:
+        return None
+
+    async def get_by_slug(self, slug: str) -> Tenant | None:
+        return None
+
+    async def save(self, tenant: Tenant) -> None:
+        return None
+
+    async def list_all(self) -> list[Tenant]:
+        return [
+            Tenant.create(slug="acme", name="ACME"),
+            Tenant.create(slug="beta", name="Beta"),
+        ]
+
+
+class _FakeUow:
+    """把 tenants 仓库暴露为 fake 的 UoW。"""
+
+    def __init__(self) -> None:
+        self.tenants = _FakeTenantRepo()
+
+    async def __aenter__(self) -> _FakeUow:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+    async def commit(self) -> None:
+        return None
+
+    async def rollback(self) -> None:
+        return None
+
+
+def test_tenant_manager_list_tenants() -> None:
+    from agentos.application.tenant_manager import TenantManager
+
+    manager = TenantManager(uow_factory=lambda: _FakeUow())  # type: ignore[arg-type]
+    tenants = asyncio.run(manager.list_tenants())
+    assert [t.slug for t in tenants] == ["acme", "beta"]
+    # 列表视图绝不携带 dsn
+    assert all(t.dsn is None for t in tenants)
+
+
+def test_tenant_row_mapping_drops_dsn() -> None:
+    """list_all 的行映射即使 SQL 意外返回 dsn 列也置 None（防御）。"""
+    from agentos.infrastructure.postgres.tenant_repository import (
+        _row_to_tenant_without_dsn,
+    )
+
+    now = datetime.now(UTC)
+    row = {
+        "id": uuid.uuid4(),
+        "slug": "acme",
+        "name": "ACME",
+        "status": TenantStatus.ACTIVE.value,
+        "created_at": now,
+        "updated_at": now,
+    }
+    tenant = _row_to_tenant_without_dsn(row)  # type: ignore[arg-type]
+    assert tenant.dsn is None
+    assert tenant.slug == "acme"

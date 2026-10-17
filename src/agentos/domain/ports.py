@@ -13,6 +13,13 @@ from collections.abc import AsyncIterator
 from datetime import datetime
 from typing import Protocol, runtime_checkable
 
+from agentos.domain.admin_view import (
+    AdminEventSummary,
+    AdminPageView,
+    AdminRunSummary,
+    AdminSessionSummary,
+    AdminTaskSummary,
+)
 from agentos.domain.approval import Approval
 from agentos.domain.artifact import Artifact
 from agentos.domain.event import AgentEvent
@@ -73,6 +80,10 @@ class TenantRepository(Protocol):
 
     async def save(self, tenant: Tenant) -> None:
         """新增或更新租户（幂等）。"""
+        ...
+
+    async def list_all(self) -> list[Tenant]:
+        """列出全部租户（平台管理控制面用），按 created_at 降序。"""
         ...
 
 
@@ -207,6 +218,65 @@ class EventStore(Protocol):
         after_sequence: int | None = None,
     ) -> list[AgentEvent]:
         """加载 Session 的事件流，可从指定 sequence 后分页加载。"""
+        ...
+
+
+@runtime_checkable
+class AdminQueryRepository(Protocol):
+    """平台管理控制台只读查询端口（运行监控 / 事件日志）。
+
+    这些查询按 tenant_id 显式寻址（管理面从请求头解析目标租户），
+    只读不写；分页语义统一 limit/offset，total 为过滤后总行数。
+    """
+
+    async def list_sessions(
+        self,
+        *,
+        tenant_id: str,
+        status: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> AdminPageView[AdminSessionSummary]:
+        """分页列出 Session，按 created_at 降序。"""
+        ...
+
+    async def list_tasks(
+        self,
+        *,
+        tenant_id: str,
+        status: str | None = None,
+        session_id: uuid.UUID | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> AdminPageView[AdminTaskSummary]:
+        """分页列出 Task（消息为截断预览），按 created_at 降序。"""
+        ...
+
+    async def list_runs(
+        self,
+        *,
+        tenant_id: str,
+        status: str | None = None,
+        session_id: uuid.UUID | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> AdminPageView[AdminRunSummary]:
+        """分页列出 AgentRun，按 created_at 降序。"""
+        ...
+
+    async def list_events(
+        self,
+        *,
+        tenant_id: str,
+        session_id: uuid.UUID | None = None,
+        event_type: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        q: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> AdminPageView[AdminEventSummary]:
+        """分页查询事件（payload 为截断预览），按 occurred_at 降序。"""
         ...
 
 
@@ -365,6 +435,7 @@ class UnitOfWork(Protocol):
     plugins: PluginRepository
     settings: SettingsRepository
     outbox: OutboxPort
+    admin_queries: AdminQueryRepository
 
     async def lock_task_lease(
         self,

@@ -31,8 +31,9 @@
 
 | HTTP 状态码 | code | 触发条件 |
 |------------|------|---------|
+| 400 | `VALIDATION_ERROR` | 平台管理端点缺少或携带空白的 `X-AgentOS-Tenant` 请求头 |
 | 401 | `UNAUTHENTICATED` | Bearer Token 缺失、无效或已过期 |
-| 403 | `FORBIDDEN` | Token 有效但权限不足 |
+| 403 | `FORBIDDEN` | Token 有效但权限不足（含非平台管理员携带租户指定头） |
 | 404 | `NOT_FOUND` | 资源不存在或跨租户访问 |
 | 409 | `RUN_ALREADY_TERMINAL` | 尝试迁移已处于终态的 Run |
 | 409 | `RUN_NOT_ACTIVE` | 向终态 Run 追加步骤 |
@@ -537,6 +538,150 @@ active → archived
 
 ---
 
+## 平台管理域接口（0.11.0 新增）
+
+供管理控制台（chat-console）使用的平台管理面，全部要求**平台管理员**身份。
+
+### 平台管理员判定与租户指定头
+
+- **平台管理员判定**：JWT `scopes` 含 `agentos.platform.manage`，**或**令牌 `tenant_id` 为平台哨兵租户 `__platform__`（当前签发体系下 scopes 缺省为空集，平台控制台进程令牌以 `__platform__` 租户身份签发即视为平台管理员；两条件满足其一即可，后续令牌统一携带 scope 后哨兵判定自然退役）。
+- 非平台管理员访问任意 `/v1/tenants`、`/v1/admin` 端点 → 403 `FORBIDDEN`。
+- **租户指定头 `X-AgentOS-Tenant: <slug>`**：仅平台管理员的请求生效（数据作用域切换到该租户）；非平台管理员携带此头一律 403（防止普通租户令牌冒用他租户身份）。
+- 需要租户上下文的 admin 端点（`/v1/admin/sessions|tasks|runs|events` 及带头的 `/v1/settings`）缺头返回 400 `VALIDATION_ERROR`。
+
+### 租户管理（控制面，无需租户头）
+
+tenants 注册表在控制库；分库部署下这些端点始终作用于控制库，不随 `X-AgentOS-Tenant` 头路由。
+
+#### GET /v1/tenants — 列出全部租户
+
+**响应（200）**
+
+```json
+[
+  {
+    "id": "550e8400-e29b-41d4-a716-446655440000",
+    "slug": "acme-corp",
+    "name": "ACME 公司",
+    "status": "active",
+    "created_at": "2026-10-17T10:00:00Z",
+    "updated_at": "2026-10-17T10:00:00Z"
+  }
+]
+```
+
+按 `created_at` 降序；**响应绝不包含 `dsn`**。
+
+#### POST /v1/tenants — 创建租户
+
+**请求体**
+
+```json
+{ "slug": "acme-corp", "name": "ACME 公司" }
+```
+
+| 字段 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `slug` | string | 是 | 租户短标识，全局唯一，1~128 字符 |
+| `name` | string | 是 | 显示名称，1~256 字符 |
+
+配置了租户分库模板（`AGENTOS_TENANT_DATABASE_URL_TEMPLATE`）时：先经 TenantProvisioner 建库并初始化 schema，再把 DSN 写入注册表；供给失败则中止，不留半成品注册行。未配置模板（单库模式）时仅写注册表（`dsn` 为空）。
+
+**响应（201）**：同列表项结构（`status` 为 `active`）。slug 冲突 → 409 `CONFLICT`。
+
+#### GET /v1/tenants/{id} — 查询单个租户
+
+按 UUID 查询；不存在 → 404。**响应（200）**：同列表项结构，不含 DSN。
+
+#### POST /v1/tenants/{id}/suspend — 暂停租户
+
+`active → suspended`；暂停期间该租户的 API 调用被拒绝。**响应（200）**：租户结构（`status` 为 `suspended`）。
+
+#### POST /v1/tenants/{id}/reactivate — 恢复租户
+
+`suspended → active`；非 `suspended` 状态 → 409 `CONFLICT`。**响应（200）**：租户结构。
+
+#### DELETE /v1/tenants/{id} — 软删除租户
+
+状态迁移到 `deleted`（软删除终态，数据保留供审计，不可恢复）；对已 `deleted` 的租户再删 → 409。**响应（200）**：租户结构。
+
+### 数据监控摘要
+
+#### GET /v1/admin/metrics-summary — 业务快照
+
+**响应（200）**
+
+```json
+{
+  "outbox_pending": 0,
+  "outbox_failed": 0,
+  "tasks_by_status": {"completed": 42, "failed": 10},
+  "cost_pending_reconciliation": 0,
+  "cost_unresolved_total": 0,
+  "tokens_24h": {"input": 123, "output": 456},
+  "cost_micro_usd_24h": 789
+}
+```
+
+数据源与 `GET /metrics` 业务投影段相同（分库部署下逐租户库求和的全局视角）；与 `/metrics` 不同，本端点**需要认证与平台管理员权限**。投影暂不可用（池未就绪/查询失败）时返回全 0 快照而非 500。
+
+### 运行监控列表（需 X-AgentOS-Tenant）
+
+分页参数统一：`limit`（默认 50，上限 200）、`offset`（默认 0）；响应统一 `{items: [...], total}`，`total` 为过滤后总行数。查询作用于租户头指定租户的租户库（RLS 隔离）。
+
+#### GET /v1/admin/sessions
+
+| 查询参数 | 类型 | 说明 |
+|---|---|---|
+| `status` | string | 可选，按状态过滤 |
+| `limit` / `offset` | int | 分页 |
+
+**items 元素**：`{id, user_id, title, status, created_at, updated_at}`。
+
+#### GET /v1/admin/tasks
+
+| 查询参数 | 类型 | 说明 |
+|---|---|---|
+| `status` | string | 可选，按状态过滤 |
+| `session_id` | UUID | 可选，按 Session 过滤 |
+| `limit` / `offset` | int | 分页 |
+
+**items 元素**：`{id, session_id, agent_run_id, status, input_preview, output_preview, error_message, created_at, updated_at, finished_at}`。`input_preview` / `output_preview` 为消息截断预览（≤200 字符）。
+
+#### GET /v1/admin/runs
+
+| 查询参数 | 类型 | 说明 |
+|---|---|---|
+| `session_id` | UUID | 可选，经 Task 关联过滤（agent_runs 表无 session 列） |
+| `status` | string | 可选，按状态过滤 |
+| `limit` / `offset` | int | 分页 |
+
+**items 元素**：`{id, agent_id, status, metadata, created_at, updated_at, finished_at}`。
+
+### 事件 / 日志查询（需 X-AgentOS-Tenant）
+
+#### GET /v1/admin/events
+
+| 查询参数 | 类型 | 说明 |
+|---|---|---|
+| `session_id` | UUID | 可选，按 Session 过滤 |
+| `type` | string | 可选，按事件类型过滤 |
+| `since` / `until` | ISO 8601 时间戳 | 可选，occurred_at 范围（含边界；可裁剪按月分区） |
+| `q` | string | 可选，payload 文本 ILIKE 模糊匹配（不依赖 Elasticsearch） |
+| `limit` / `offset` | int | 分页（limit 默认 100，上限 200） |
+
+按 `occurred_at` 降序。**items 元素**：`{id, session_id, sequence, type, occurred_at, payload_preview}`，`payload_preview` 为 payload 文本的截断预览（≤512 字符）。
+
+#### GET /v1/admin/events/{id}
+
+**响应（200）**：`{id, session_id, sequence, type, occurred_at, payload}`，`payload` 为原始 JSON 原样返回。不存在（或不在目标租户）→ 404。
+
+### 平台设置接口的租户覆盖（0.11.0 增强）
+
+`GET /v1/settings`、`GET /v1/settings/{key}`、`PUT /v1/settings/{key}` 支持平台管理员携带 `X-AgentOS-Tenant: <slug>` 头切换目标租户：带头时读写**该租户**的设置（含 `If-Match` 乐观并发与审计，`actor` 仍取令牌用户）；普通租户携带该头 → 403。未带头时行为与 0.6.0 一致（作用域为令牌租户）。
+
+---
+
 ## 接口变更记录
 
 | 版本 | 日期 | 变更说明 |
@@ -554,3 +699,4 @@ active → archived
 | 0.9.0 | 2026-10-15 | 可观测性：新增 `GET /metrics`（Prometheus 文本格式，零依赖）：HTTP 请求计数/延迟/进行中 + Outbox 积压、Task 状态、对账 pending/unresolved、近 24h token 与费用投影；业务段抓取失败仅丢段不 500 |
 | 0.9.1 | 2026-10-15 | 入口限流：每租户令牌桶（`AGENTOS_RATE_LIMIT_PER_MINUTE` / `AGENTOS_RATE_LIMIT_BURST`，缺省关闭），按已验证租户限流，超限 429 `RATE_LIMITED` + `Retry-After` |
 | 0.10.0 | 2026-10-15 | 分层存储（无接口签名变更）：`agent_events` / `usage_records` 改为按月原生分区（`PARTITION BY RANGE (occurred_at)`）；计费幂等改由不分区全局小表 `usage_idempotency_keys(tenant_id, correlation_id, category)` 承担（分区表无法承载跨时间的唯一仲裁）；新增全租户独立库分库路由（`AGENTOS_TENANT_DATABASE_URL_TEMPLATE`，留空 = 单库兼容模式）与 `AGENTOS_TENANT_POOL_CACHE_SIZE` / `AGENTOS_TENANT_POOL_IDLE_SECONDS`；控制面（Outbox/Recovery/对账/租约/分区维护）与 `GET /metrics` 业务投影改为逐租户库扇出聚合；新增 `AGENTOS_PARTITION_CREATE_AHEAD_MONTHS` / `AGENTOS_EVENT_RETENTION_DAYS` / `AGENTOS_USAGE_RETENTION_DAYS` / `AGENTOS_USAGE_IDEMPOTENCY_RETENTION_DAYS` |
+| 0.11.0 | 2026-10-17 | 平台管理域：新增租户管理（`GET/POST /v1/tenants`、`GET /v1/tenants/{id}`、`POST /v1/tenants/{id}/suspend|reactivate`、`DELETE /v1/tenants/{id}`，软删除、slug 冲突 409，配置分库模板时创建即建库）；数据监控摘要 `GET /v1/admin/metrics-summary`；运行监控 `GET /v1/admin/sessions|tasks|runs`（分页 items/total）；事件查询 `GET /v1/admin/events`（payload 预览 ≤512 字符）与 `GET /v1/admin/events/{id}`（payload 原样）；`/v1/settings` 支持平台管理员 `X-AgentOS-Tenant` 头切换目标租户。平台管理员判定：scopes 含 `agentos.platform.manage` 或令牌租户为 `__platform__`；非平台管理员携带该头一律 403，需租户作用域的端点缺头 400 `VALIDATION_ERROR` |
