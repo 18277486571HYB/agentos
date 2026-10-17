@@ -308,6 +308,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         # uow_factory——否则分库模式下会路由到租户库，查不到注册表。
         # 配置了分库模板时注入 TenantProvisioner，创建租户即建库。
         from agentos.application.tenant_manager import TenantManager
+        from agentos.bootstrap.tenant_bootstrap import TenantBuiltinBootstrap
 
         control_pool = metrics_pool or pool
         provisioner = None
@@ -330,6 +331,12 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         tenant_manager = TenantManager(
             uow_factory=tenant_uow_factory,
             provisioner=provisioner,
+            # 分库模式：新建租户即向该租户库预装内置插件/工具，无需重启 worker。
+            bootstrapper=(
+                TenantBuiltinBootstrap(tenant_pools)
+                if provisioner is not None
+                else None
+            ),
         )
         app.state.container = replace(app.state.container, tenant_manager=tenant_manager)
         LOGGER.info(

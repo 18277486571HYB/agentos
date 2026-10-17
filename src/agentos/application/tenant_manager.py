@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Protocol
@@ -18,11 +19,19 @@ from agentos.domain.tenant import Tenant, TenantStatus
 if TYPE_CHECKING:
     from agentos.domain.ports import UnitOfWork
 
+LOGGER = logging.getLogger(__name__)
+
 
 class TenantProvisionerPort(Protocol):
     """租户库供给端口：建库并初始化，返回该库 DSN。"""
 
     async def provision(self, tenant_id: str) -> str: ...
+
+
+class TenantBootstrapPort(Protocol):
+    """租户库内置数据引导端口：幂等预装平台内置插件/工具。"""
+
+    async def bootstrap(self, tenant_id: str) -> None: ...
 
 
 class TenantManager:
@@ -38,9 +47,11 @@ class TenantManager:
         uow_factory: Callable[[], UnitOfWork],
         *,
         provisioner: TenantProvisionerPort | None = None,
+        bootstrapper: TenantBootstrapPort | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._provisioner = provisioner
+        self._bootstrapper = bootstrapper
 
     async def create_tenant(
         self,
@@ -52,6 +63,8 @@ class TenantManager:
 
         配置了 provisioner 时：先供给专属库（建库 + schema + 基线），
         取得 DSN 后连同租户一起写入注册表；供给失败则中止，不落半成品注册行。
+        配置了 bootstrapper 时：注册完成后立即向该租户库预装内置插件/工具，
+        保证不重启 worker 也能使用文档类工具。
         """
         dsn: str | None = None
         if self._provisioner is not None:
@@ -63,6 +76,13 @@ class TenantManager:
             tenant = Tenant.create(slug=slug, name=name, dsn=dsn)
             await uow.tenants.save(tenant)
             await uow.commit()
+        if self._bootstrapper is not None and dsn is not None:
+            # 注册行已落库；内置数据引导失败不应回滚租户创建（租户本身可用），
+            # 但必须让运维可见——worker 下次启动会兜底重试。
+            try:
+                await self._bootstrapper.bootstrap(slug)
+            except Exception:
+                LOGGER.exception("新租户库内置数据引导失败，待 worker 启动时补齐：%s", slug)
         return tenant
 
     async def get_tenant(self, *, tenant_id: uuid.UUID) -> Tenant:

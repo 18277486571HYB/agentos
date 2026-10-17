@@ -168,6 +168,31 @@ async def run_worker(config: AppConfig) -> None:
         worker_id = f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
         LOGGER.info("Worker 启动，worker_id=%s", worker_id)
 
+        # 多库模式：把内置插件/工具预装进每个租户库（幂等）。
+        # 平台内置行落在 __platform__ 租户作用域，RLS 让所有租户可读；但拆库后
+        # 平台行只存在于控制库，租户库的 tool_registry 为空会导致会话工具全部
+        # 无法注入（worker 日志「部分工具不存在」），因此每个租户库都要引导。
+        if tenant_pools.multi_db_enabled:
+            from agentos.bootstrap.builtin_plugins import bootstrap_builtin_plugins
+
+            async def _bootstrap_tenant_dbs() -> None:
+                for tenant_id, tenant_pool in await tenant_pools.known_tenant_pools():
+                    try:
+                        await bootstrap_builtin_plugins(
+                            cast(
+                                Callable[[], UnitOfWork],
+                                lambda p=tenant_pool: PostgresUnitOfWork(p),
+                            )
+                        )
+                    except Exception:
+                        LOGGER.exception(
+                            "租户库内置插件引导失败（跳过，下轮启动重试）",
+                            extra={"tenant_id": tenant_id},
+                        )
+                LOGGER.info("租户库内置插件引导完成")
+
+            await _bootstrap_tenant_dbs()
+
         queue_producer = _build_queue_producer(config)
         import httpx
 
