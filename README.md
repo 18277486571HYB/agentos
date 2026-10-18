@@ -75,7 +75,7 @@ uv run mypy src
 | RabbitMQ | `127.0.0.1:5672` | 用户 `guest`，密码 `guest`，vhost `/` | Task 和事件索引消息 |
 | Elasticsearch | `http://127.0.0.1:9200` | 本地无认证 | 事件向量/检索派生索引 |
 | chat-auth | `http://127.0.0.1:9100` | 由认证中心提供 | JWKS 和平台权限 |
-| Redis | `redis://127.0.0.1:56379/0` | 本地无认证 | 模型 token 实时增量中继（可选，见下） |
+| Redis | `redis://127.0.0.1:56379/0` | 本地无认证 | 模型 token 实时增量中继（可选，见下）。本机以 `D:\ChatMov\.runtime\redis\redis-server.exe D:\ChatMov\.runtime\redis-stream-56379\redis.conf` 启动；未启动时 SSE 自动退化为 EventStore 轮询（15 秒一批），回答会整段一次性出现 |
 | New API | `http://127.0.0.1:3000/v1` | 本地可写入 `.env`；同名进程环境变量或 Secret 优先 | Chat Completions、Embedding、可选 Rerank 与上下文压缩 |
 
 文档附件**不落盘、不落库**：文件与任务在同一次 `multipart/form-data` 请求内提交，字节只随执行消息经 Outbox → RabbitMQ 传到 Worker，在本次 Task 执行期间以内存解析器提供，任务结束即释放。提交期单文件校验（大小与扩展名）依据本租户解析后的 Settings（`attachment.max_bytes` / `attachment.allowed_extensions`）；数据库无对应行时回落到**文件层默认值**（`.env` 的 `AGENTOS_ATTACHMENT_MAX_BYTES` / `AGENTOS_ATTACHMENT_ALLOWED_EXTENSIONS` / `AGENTOS_ATTACHMENT_NATIVE_IMAGES_ENABLED`），值域上界始终是代码内 Catalog。由于不做存储，崩溃后被 Recovery 接管的任务不携带文件字节，会在解析前以“附件不可用”失败。存储由业务侧负责，AgentOS 不参与。
