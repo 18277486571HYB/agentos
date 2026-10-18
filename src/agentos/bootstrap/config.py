@@ -41,6 +41,9 @@ _DEFAULT_PARTITION_CREATE_AHEAD_MONTHS = 2
 _DEFAULT_EVENT_RETENTION_DAYS = 0
 _DEFAULT_USAGE_RETENTION_DAYS = 0
 _DEFAULT_USAGE_IDEMPOTENCY_RETENTION_DAYS = 90
+# 产物存储：模型通过内置工具写出的文件落在本机受控目录（storage_uri 为
+# file:// 绝对路径，绝不暴露给客户端）。留空 = 关闭产物写入工具。
+_DEFAULT_ARTIFACT_STORAGE_DIR = ""
 
 
 class ConfigurationError(ValueError):
@@ -125,6 +128,9 @@ class AppConfig:
     event_retention_days: int = _DEFAULT_EVENT_RETENTION_DAYS
     usage_retention_days: int = _DEFAULT_USAGE_RETENTION_DAYS
     usage_idempotency_retention_days: int = _DEFAULT_USAGE_IDEMPOTENCY_RETENTION_DAYS
+    # 产物存储目录：内置文档写入工具的落盘根目录（按租户/任务分目录）。
+    # 留空 = 不启用产物写入（document.write_* 工具回报不可用）。
+    artifact_storage_dir: str = _DEFAULT_ARTIFACT_STORAGE_DIR
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> AppConfig:
@@ -302,6 +308,9 @@ class AppConfig:
                 _DEFAULT_USAGE_IDEMPOTENCY_RETENTION_DAYS,
                 minimum=0,
                 maximum=36500,
+            ),
+            artifact_storage_dir=source.get(
+                "AGENTOS_ARTIFACT_STORAGE_DIR", _DEFAULT_ARTIFACT_STORAGE_DIR
             ),
         )
         config.validate()

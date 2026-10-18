@@ -40,6 +40,9 @@ frames.json
 # 本地运行时日志
 logs/
 
+# 模型写出的文件（AGENTOS_ARTIFACT_STORAGE_DIR 默认指向此处）
+.artifacts/
+
 # 本地 Claude Code 工具配置与工作树
 .claude/
 

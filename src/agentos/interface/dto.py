@@ -12,6 +12,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from agentos.domain.artifact import Artifact, ArtifactStatus, ArtifactType
 from agentos.domain.run import AgentRun, AgentStep, RunStatus, StepStatus
 from agentos.domain.session import Session, SessionStatus
 from agentos.domain.task import Task, TaskStatus
@@ -229,4 +230,30 @@ class TaskResponse(_BaseDTO):
             created_at=task.created_at,
             updated_at=task.updated_at,
             finished_at=task.finished_at,
+        )
+
+
+class ArtifactResponse(_BaseDTO):
+    """模型产出的文件（会话中可预览/下载）。storage_uri 不对外暴露。"""
+
+    id: uuid.UUID = Field(description="产物唯一标识")
+    task_id: uuid.UUID = Field(description="产出该文件的 Task 标识")
+    artifact_type: ArtifactType = Field(description="产物类型")
+    display_name: str = Field(description="展示文件名")
+    mime_type: str = Field(description="MIME 类型")
+    size_bytes: int = Field(description="文件大小（字节）")
+    status: ArtifactStatus = Field(description="产物状态，仅 ready 可读取")
+    created_at: datetime = Field(description="创建时间（UTC）")
+
+    @classmethod
+    def from_domain(cls, artifact: Artifact) -> ArtifactResponse:
+        return cls(
+            id=artifact.id,
+            task_id=artifact.task_id,
+            artifact_type=artifact.artifact_type,
+            display_name=artifact.display_name,
+            mime_type=artifact.mime_type,
+            size_bytes=artifact.size_bytes,
+            status=artifact.status,
+            created_at=artifact.created_at,
         )

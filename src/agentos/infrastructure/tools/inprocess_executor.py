@@ -22,6 +22,7 @@ from agentos.application.ports.tool_executor import (
 from agentos.domain.inline_attachment import InlineAttachment
 from agentos.domain.loop import ToolCall, ToolResult
 from agentos.infrastructure.tools.tool_context import (
+    ArtifactSinkFactory,
     AttachmentResolverFactory,
     ToolInvocationContext,
 )
@@ -52,9 +53,12 @@ class InProcessToolExecutor:
     """执行 runtime_endpoint='inprocess://...' 的内置工具，不走网络。"""
 
     def __init__(
-        self, attachment_resolver_factory: AttachmentResolverFactory | None = None
+        self,
+        attachment_resolver_factory: AttachmentResolverFactory | None = None,
+        artifact_sink_factory: ArtifactSinkFactory | None = None,
     ) -> None:
         self._attachment_resolver_factory = attachment_resolver_factory
+        self._artifact_sink_factory = artifact_sink_factory
 
     async def execute(
         self,
@@ -78,11 +82,23 @@ class InProcessToolExecutor:
             if self._attachment_resolver_factory is not None
             else None
         )
+        sink = (
+            self._artifact_sink_factory.build(
+                tenant_id=tenant_id,
+                session_id=session_id,
+                task_id=task_id,
+                run_id=run_id,
+                step_id=step_id,
+            )
+            if self._artifact_sink_factory is not None
+            else None
+        )
         ctx = ToolInvocationContext(
             tenant_id=tenant_id,
             session_id=session_id,
             task_id=task_id,
             attachment_resolver=resolver,
+            artifact_sink=sink,
         )
         try:
             output = await asyncio.wait_for(fn(call.args, ctx), timeout=timeout_seconds)

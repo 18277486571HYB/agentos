@@ -43,6 +43,7 @@ from agentos.interface.errors import (
     handle_unhandled_exception,
 )
 from agentos.interface.middleware import RequestIdMiddleware
+from agentos.interface.routes import artifacts as artifacts_router
 from agentos.interface.routes import health as health_router
 from agentos.interface.routes import metrics as metrics_router
 from agentos.interface.routes import plugins as plugins_router
@@ -445,6 +446,7 @@ def create_app(
     app.include_router(metrics_router.router)
     app.include_router(runs_router.router)
     app.include_router(sessions_router.router)
+    app.include_router(artifacts_router.router)
     app.include_router(plugins_router.router)
     app.include_router(settings_router.router)
     from agentos.interface.routes import admin as admin_router

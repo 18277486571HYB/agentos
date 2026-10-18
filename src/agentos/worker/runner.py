@@ -222,7 +222,10 @@ async def run_worker(config: AppConfig) -> None:
 
         from agentos.capability.attachment_catalog import DEFAULT_CATALOG
 
-        tool_executor = _build_tool_executor()
+        tool_executor = _build_tool_executor(
+            uow_factory=typed_uow_factory,
+            artifact_storage_dir=config.artifact_storage_dir,
+        )
         settings_defaults = SettingsDefaults.from_config(config)
         settings_resolver = _build_settings_resolver(pool, settings_defaults)
         # Worker 与 API 是不同进程，各自持有设置解析器缓存：必须同样订阅 Redis 失效广播，
@@ -512,7 +515,11 @@ def _build_settings_resolver(pool: asyncpg.Pool, defaults: SettingsDefaults) -> 
     )
 
 
-def _build_tool_executor() -> object:
+def _build_tool_executor(
+    *,
+    uow_factory: Callable[[], UnitOfWork],
+    artifact_storage_dir: str,
+) -> object:
     from agentos.infrastructure.tools.builtin_tools import register_all_builtin_tools
     from agentos.infrastructure.tools.inline_attachment_resolver import (
         InlineAttachmentResolverFactory,
@@ -520,7 +527,23 @@ def _build_tool_executor() -> object:
     from agentos.infrastructure.tools.inprocess_executor import InProcessToolExecutor
 
     register_all_builtin_tools()
-    return InProcessToolExecutor(InlineAttachmentResolverFactory())
+    sink_factory = None
+    if artifact_storage_dir.strip():
+        from agentos.infrastructure.storage.local_artifact_store import (
+            LocalArtifactSinkFactory,
+        )
+
+        sink_factory = LocalArtifactSinkFactory(
+            root=artifact_storage_dir,
+            uow_factory=uow_factory,
+        )
+        LOGGER.info("产物写入已启用，存储目录=%s", artifact_storage_dir)
+    else:
+        LOGGER.info("未配置 AGENTOS_ARTIFACT_STORAGE_DIR，文档写入工具不启用")
+    return InProcessToolExecutor(
+        InlineAttachmentResolverFactory(),
+        artifact_sink_factory=sink_factory,
+    )
 
 
 def _build_context_adapters(

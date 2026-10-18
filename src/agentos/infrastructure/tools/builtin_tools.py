@@ -18,8 +18,9 @@ from datetime import UTC, datetime
 from typing import Any
 
 from agentos.capability.attachment_catalog import DEFAULT_CATALOG
+from agentos.domain.artifact import ArtifactType
 from agentos.infrastructure.tools.inprocess_executor import register_tool
-from agentos.infrastructure.tools.tool_context import ToolInvocationContext
+from agentos.infrastructure.tools.tool_context import ToolInvocationContext, WrittenArtifact
 
 _ATTACHMENT_ONLY_NOTE = (
     "[错误] 该版本 document.read_text 不再接受 content_base64。"
@@ -160,6 +161,140 @@ async def document_extract_json(args: dict[str, Any], ctx: ToolInvocationContext
         return json.dumps({"found": True, "result": parsed}, ensure_ascii=False)
     except json.JSONDecodeError:
         return json.dumps({"found": False, "error": "JSON 解析失败"})
+
+
+# ── 文档写入工具 ──────────────────────────────────────────────────────────
+
+# 扩展名 → (MIME, ArtifactType)。写入只支持文本类与 docx；物理位置由
+# ctx.artifact_sink 决定，模型只提供展示名与内容。
+_WRITE_TEXT_TYPES: dict[str, tuple[str, ArtifactType]] = {
+    "md": ("text/markdown; charset=utf-8", ArtifactType.DOCUMENT),
+    "markdown": ("text/markdown; charset=utf-8", ArtifactType.DOCUMENT),
+    "txt": ("text/plain; charset=utf-8", ArtifactType.TEXT),
+    "json": ("application/json", ArtifactType.DATA),
+    "csv": ("text/csv; charset=utf-8", ArtifactType.DATA),
+    "html": ("text/html; charset=utf-8", ArtifactType.DOCUMENT),
+}
+_DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+_NO_SINK_NOTE = (
+    "[错误] 当前运行环境未启用产物写入（AGENTOS_ARTIFACT_STORAGE_DIR 未配置），"
+    "无法把内容保存为文件。请直接在回复中给出内容。"
+)
+
+
+@register_tool("document.write_text")
+async def document_write_text(args: dict[str, Any], ctx: ToolInvocationContext) -> str:
+    """把模型生成的文本保存为任务产物（md/txt/json/csv/html）。"""
+    if ctx.artifact_sink is None:
+        return _NO_SINK_NOTE
+    content = str(args.get("content", ""))
+    if not content.strip():
+        return "[错误] content 为空，未写入文件。"
+    display_name = str(args.get("display_name", "")).strip() or "artifact.md"
+    extension = display_name.rpartition(".")[2].lower() if "." in display_name else ""
+    mime_type, artifact_type = _WRITE_TEXT_TYPES.get(
+        extension, ("text/plain; charset=utf-8", ArtifactType.TEXT)
+    )
+    try:
+        written = await ctx.artifact_sink.write(
+            display_name=display_name,
+            content=content.encode("utf-8"),
+            mime_type=mime_type,
+            artifact_type=artifact_type,
+        )
+    except Exception as exc:  # 需给模型可读原因，便于它告知用户而非静默失败
+        return f"[错误] 写入文件失败：{exc}"
+    return _written_artifact_result(written)
+
+
+@register_tool("document.write_docx")
+async def document_write_docx(args: dict[str, Any], ctx: ToolInvocationContext) -> str:
+    """把模型生成的 Markdown 风格文本保存为 .docx 文档。"""
+    if ctx.artifact_sink is None:
+        return _NO_SINK_NOTE
+    content = str(args.get("content", ""))
+    if not content.strip():
+        return "[错误] content 为空，未写入文件。"
+    display_name = str(args.get("display_name", "")).strip() or "artifact.docx"
+    if not display_name.lower().endswith(".docx"):
+        display_name += ".docx"
+    title = str(args.get("title", "")).strip()
+    try:
+        payload = _build_docx(content, title=title)
+    except ImportError:
+        return (
+            "[错误] 当前环境缺少 python-docx，无法生成 .docx；"
+            "请改用 document.write_text 写 .md。"
+        )
+    except Exception as exc:
+        return f"[错误] 生成 .docx 失败：{exc}"
+    try:
+        written = await ctx.artifact_sink.write(
+            display_name=display_name,
+            content=payload,
+            mime_type=_DOCX_MIME,
+            artifact_type=ArtifactType.DOCUMENT,
+        )
+    except Exception as exc:
+        return f"[错误] 写入文件失败：{exc}"
+    return _written_artifact_result(written)
+
+
+def _written_artifact_result(written: WrittenArtifact) -> str:
+    return json.dumps(
+        {
+            "saved": True,
+            "artifact_id": written.artifact_id,
+            "display_name": written.display_name,
+            "mime_type": written.mime_type,
+            "size_bytes": written.size_bytes,
+            "note": "文件已生成，用户可在会话中点击预览或下载；无需在回复里重复全文。",
+        },
+        ensure_ascii=False,
+    )
+
+
+def _build_docx(markdown_text: str, *, title: str = "") -> bytes:
+    """把简化的 Markdown 行转换为 docx 段落（标题/列表/普通段落）。"""
+    import io
+
+    import docx
+
+    document = docx.Document()
+    if title:
+        document.add_heading(title, level=0)
+    in_code_block = False
+    for raw_line in markdown_text.splitlines():
+        line = raw_line.rstrip()
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_code_block = not in_code_block
+            if stripped[3:].strip():
+                document.add_paragraph(stripped[3:].strip(), style="Intense Quote")
+            continue
+        if in_code_block:
+            document.add_paragraph(line, style="No Spacing")
+        elif not stripped:
+            continue
+        elif stripped.startswith("#"):
+            level = len(stripped) - len(stripped.lstrip("#"))
+            document.add_heading(stripped[level:].strip(), level=min(level, 4))
+        elif stripped.startswith(("- ", "* ", "+ ")):
+            document.add_paragraph(stripped[2:].strip(), style="List Bullet")
+        elif re.match(r"^\d+[.)]\s+", stripped):
+            document.add_paragraph(re.sub(r"^\d+[.)]\s+", "", stripped), style="List Number")
+        else:
+            document.add_paragraph(_strip_inline_markdown(stripped))
+    buffer = io.BytesIO()
+    document.save(buffer)
+    return buffer.getvalue()
+
+
+def _strip_inline_markdown(text: str) -> str:
+    text = re.sub(r"\*\*([^*]+)\*\*", r"\1", text)
+    text = re.sub(r"\*([^*]+)\*", r"\1", text)
+    text = re.sub(r"`([^`]+)`", r"\1", text)
+    return re.sub(r"\[([^\]]+)\]\([^\)]+\)", r"\1", text)
 
 
 # ── 文本处理工具 ──────────────────────────────────────────────────────────

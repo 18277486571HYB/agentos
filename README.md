@@ -112,6 +112,17 @@ AgentOS 不负责启动 PostgreSQL、RabbitMQ、Elasticsearch、chat-auth 或 Ne
 
 Redis 只承载 SSE 的 `event: delta` 瞬时增量（reasoning / content token），**不是事实源**：最终回答始终以 PostgreSQL EventStore 的 `model_response` 为准。未配置 `AGENTOS_REDIS_URL` 或 `AGENTOS_ENABLE_TOKEN_STREAMING=false` 时，SSE 自动退化为 EventStore 轮询，任务执行与最终结果不受影响。
 
+### 模型写出的文件（产物）
+
+内置工具 `document.write_text`（md / txt / json / csv / html）与 `document.write_docx` 让模型把生成内容保存为 **Task 产物**，客户端可按任务列出并点击预览或下载。
+
+- **写入位置由服务端决定**：模型只提交 `display_name` 与内容；租户、Session、Task、Run 由执行器注入的受信任上下文提供，`display_name` 经安全化后仅作展示名，不参与路径拼接。落盘路径为 `root/<tenant_id>/<task_id>/<artifact_id>.<ext>`。
+- **开关**：`AGENTOS_ARTIFACT_STORAGE_DIR` 指向本地存储根目录（本地开发为 `agentos/.artifacts`，已在 `.gitignore` 中忽略）。留空则文档写入工具向模型返回「未启用产物写入」，读取接口返回 503。
+- **一致性**：先写临时文件并 `os.replace` 原子落盘，再登记 `artifacts` 行为 `ready`；登记失败时删除文件，不留孤儿。`storage_uri`（`file://` 绝对路径）只在服务端内部使用，不返回客户端。
+- **读取**：`GET /v1/sessions/{id}/tasks/{id}/artifacts` 列出，`GET /v1/sessions/{id}/artifacts/{id}/content` 取字节（`download=true` 切为附件下载）。归属校验由服务端完成，跨租户/跨会话一律 404。
+
+接口契约见 [`docs/api/README.md`](docs/api/README.md)。
+
 ### 用量与计费上报
 
 基座**只上报用掉了多少钱，不关心计费策略与配额**（那是业务侧的事）。对**每次模型调用**，基座通过 SSE 的 `usage_recorded` 事件向客户端（如 console）下发：
@@ -300,7 +311,7 @@ uv run python scripts/migrate.py upgrade --all-tenants
 - **运维新建租户时**（`POST /v1/tenants` 且配置了分库模板）在注册完成后立即引导该租户库，无需重启 Worker 即可使用文档类工具；
 - 引导失败不会回滚租户创建——租户本身可用，缺失的内置行由下一次 Worker 启动兜底补齐。
 
-租户库的 `tool_registry` 为空会让该租户会话的全部工具在任务执行时被跳过注入（Worker 日志「部分工具不存在或不可调用，跳过注入」），模型因此看不到工具却能正常生成文本回复。排查时可直接核对：`SELECT count(*) FROM tool_registry;` 应为内置工具总数（当前 11）。
+租户库的 `tool_registry` 为空会让该租户会话的全部工具在任务执行时被跳过注入（Worker 日志「部分工具不存在或不可调用，跳过注入」），模型因此看不到工具却能正常生成文本回复。排查时可直接核对：`SELECT count(*) FROM tool_registry;` 应为内置工具总数（当前 13）。
 
 ## 可靠事件流与 Worker 运行语义
 

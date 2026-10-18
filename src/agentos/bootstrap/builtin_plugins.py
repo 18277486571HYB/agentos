@@ -102,6 +102,51 @@ _BUILTIN_PLUGINS = [
                     "required": ["text"],
                 },
             },
+            {
+                "name": "document.write_text",
+                "description": (
+                    "把你生成的文本保存为文件，用户可在会话中点击预览或下载。"
+                    "支持 .md（推荐，适合报告/文档）、.txt、.json、.csv、.html。"
+                    "当用户要求「生成/导出/保存一份文档」时使用，而不是把长文直接写在回复里。"
+                ),
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "display_name": {
+                            "type": "string",
+                            "description": "文件展示名（含扩展名），如 季度报告.md",
+                        },
+                        "content": {
+                            "type": "string",
+                            "description": "完整文件内容（UTF-8 文本）",
+                        },
+                    },
+                    "required": ["display_name", "content"],
+                },
+            },
+            {
+                "name": "document.write_docx",
+                "description": (
+                    "把内容保存为 Word 文档（.docx），用户可下载。"
+                    "content 支持简化 Markdown（# 标题、- 列表、**加粗**、代码块），"
+                    "会转换为 Word 标题/列表/段落样式。"
+                ),
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "display_name": {
+                            "type": "string",
+                            "description": "文件展示名（含或不含 .docx），如 项目方案.docx",
+                        },
+                        "title": {
+                            "type": "string",
+                            "description": "文档大标题（可选，作为封面标题）",
+                        },
+                        "content": {"type": "string", "description": "文档正文，支持简化 Markdown"},
+                    },
+                    "required": ["display_name", "content"],
+                },
+            },
         ],
     },
     {
