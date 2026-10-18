@@ -8,11 +8,10 @@
 from __future__ import annotations
 
 import uuid
-from typing import Any
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from agentos.domain.errors import ConflictError, NotFoundError
-from agentos.domain.session import Session, SessionStatus
+from agentos.domain.session import Session, SessionConfigLockedError, SessionStatus
 
 if TYPE_CHECKING:
     from agentos.domain.ports import UnitOfWork
@@ -51,7 +50,8 @@ class SessionApplicationService:
         if not isinstance(model, dict) or not model.get("provider") or not model.get("model"):
             raise ConflictError("config.model_config 必须包含 provider 和 model")
         tools = config.get("tool_names", [])
-        if not isinstance(tools, list) or any(not isinstance(name, str) or not name for name in tools):
+        bad_tool = any(not isinstance(name, str) or not name for name in tools)
+        if not isinstance(tools, list) or bad_tool:
             raise ConflictError("config.tool_names 必须是非空字符串列表")
 
     async def get_session(
@@ -66,6 +66,31 @@ class SessionApplicationService:
         if session is None:
             raise NotFoundError("Session", str(session_id))
         return session
+
+    async def update_session_config(
+        self,
+        *,
+        tenant_id: str,
+        session_id: uuid.UUID,
+        config: dict[str, Any],
+    ) -> Session:
+        """更新 Session 的运行配置（指令/模型/工具/运行策略）。
+
+        仅 IDLE 状态允许更新；典型用途是老会话补齐新上线的内置工具，
+        历史消息上下文保持不变，模型在下一轮即可拿到工具。
+        """
+        self._validate_config(config)
+        async with self._uow as uow:
+            session = await uow.sessions.get(session_id, tenant_id)
+            if session is None:
+                raise NotFoundError("Session", str(session_id))
+            try:
+                updated = session.with_config(config)
+            except SessionConfigLockedError as exc:
+                raise ConflictError(str(exc)) from exc
+            await uow.sessions.save(updated)
+            await uow.commit()
+        return updated
 
     async def list_sessions(
         self,

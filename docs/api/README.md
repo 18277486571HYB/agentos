@@ -393,6 +393,25 @@ active → archived
 
 ---
 
+### PATCH /v1/sessions/{session_id}/config — 更新 Session 运行配置
+
+更新 Session 的指令、模型、工具与运行策略；标题与历史消息保持不变。典型用途：老会话补齐新上线的内置工具（如 `document.write_*`），模型在下一轮即可拿到工具。仅 `idle` 状态允许更新，`running` / `waiting` 期间返回 409。
+
+**请求体**
+
+```json
+{
+  "instructions": "你是一个通用办公助手",
+  "model_config": { "provider": "new-api", "model": "deepseek-v3" },
+  "tool_names": ["document.write_text", "document.write_docx"],
+  "runtime_policy": { "max_steps": 20 }
+}
+```
+
+**响应（200）**：`SessionResponse`。
+
+---
+
 ### POST /v1/sessions/{session_id}/tasks — 提交 Task
 
 向 Session 提交一条任务消息。请求为 `multipart/form-data`。Session 必须处于 `idle` 状态，否则返回 409。

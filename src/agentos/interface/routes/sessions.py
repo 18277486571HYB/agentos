@@ -30,6 +30,7 @@ from agentos.interface.dto import (
     CreateSessionRequest,
     SessionResponse,
     TaskResponse,
+    UpdateSessionConfigRequest,
 )
 from agentos.security.ports import Principal
 
@@ -252,6 +253,41 @@ async def get_session(
         session = await svc.get_session(tenant_id=principal.tenant_id, session_id=session_id)
     except NotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return SessionResponse.from_domain(session)
+
+
+@router.patch(
+    "/sessions/{session_id}/config",
+    summary="更新 Session 运行配置",
+    description=(
+        "更新 Session 的指令、模型、工具与运行策略；标题与历史消息保持不变。"
+        "典型用途：老会话补齐新上线的内置工具。仅 IDLE 状态允许更新，"
+        "RUNNING/WAITING 期间返回 409。"
+    ),
+    response_model=SessionResponse,
+)
+async def update_session_config(
+    session_id: uuid.UUID,
+    body: UpdateSessionConfigRequest,
+    principal: PrincipalDep,
+    request: Request,
+) -> SessionResponse:
+    svc = _get_session_svc(request)
+    try:
+        session = await svc.update_session_config(
+            tenant_id=principal.tenant_id,
+            session_id=session_id,
+            config={
+                "instructions": body.instructions,
+                "model_config": body.model_config_data,
+                "tool_names": body.tool_names,
+                "runtime_policy": body.runtime_policy,
+            },
+        )
+    except NotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return SessionResponse.from_domain(session)
 
 

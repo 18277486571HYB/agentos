@@ -170,6 +170,15 @@ class CreateSessionRequest(_BaseDTO):
     title: str = Field(default="", description="会话标题，可为空")
 
 
+class UpdateSessionConfigRequest(_BaseDTO):
+    """更新 Session 运行配置的请求体，字段与创建时一致（title 不变）。"""
+
+    instructions: str = Field(default="", description="通用 Agent 系统指令")
+    model_config_data: dict[str, Any] = Field(default_factory=dict, alias="model_config", description="模型配置，必须包含 provider 和 model")
+    tool_names: list[str] = Field(default_factory=list, description="本次会话允许使用的工具名称")
+    runtime_policy: dict[str, Any] = Field(default_factory=dict, description="运行限制，例如 max_steps")
+
+
 class SessionResponse(_BaseDTO):
     """单条 Session 的响应体。"""
 

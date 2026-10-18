@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
@@ -118,6 +118,28 @@ class Session:
             updated_at=datetime.now(UTC),
         )
 
+    def with_config(self, config: dict[str, Any]) -> Session:
+        """返回替换了运行配置的新不可变实体。
+
+        仅允许 IDLE 状态更新：RUNNING/WAITING 期间任务正按旧配置执行，
+        中途换配置会造成同一会话内行为不一致。
+        """
+        if self.status != SessionStatus.IDLE:
+            raise SessionConfigLockedError(
+                f"Session {self.id} 状态为 {self.status.value}，只有 IDLE 状态才允许更新配置"
+            )
+        return Session(
+            id=self.id,
+            tenant_id=self.tenant_id,
+            config=config,
+            user_id=self.user_id,
+            title=self.title,
+            status=self.status,
+            metadata=self.metadata,
+            created_at=self.created_at,
+            updated_at=datetime.now(UTC),
+        )
+
     @property
     def is_terminal(self) -> bool:
         """是否已进入终态（ARCHIVED）。"""
@@ -131,3 +153,7 @@ class Session:
 
 class SessionAlreadyArchivedError(Exception):
     """Session 已处于 ARCHIVED 终态，再次流转时抛出。"""
+
+
+class SessionConfigLockedError(Exception):
+    """Session 非 IDLE 状态时尝试更新配置抛出。"""
