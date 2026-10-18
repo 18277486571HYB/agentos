@@ -87,8 +87,14 @@ _BUILTIN_PLUGINS = [
                     "type": "object",
                     "properties": {
                         "text": {"type": "string"},
-                        "chunk_size": {"type": "integer", "description": "每块最大字符数，默认 500"},
-                        "overlap": {"type": "integer", "description": "相邻块重叠字符数，默认 50"},
+                        "chunk_size": {
+                            "type": "integer",
+                            "description": "每块最大字符数，默认 500",
+                        },
+                        "overlap": {
+                            "type": "integer",
+                            "description": "相邻块重叠字符数，默认 50",
+                        },
                     },
                     "required": ["text"],
                 },
@@ -141,6 +147,30 @@ _BUILTIN_PLUGINS = [
                         "title": {
                             "type": "string",
                             "description": "文档大标题（可选，作为封面标题）",
+                        },
+                        "content": {"type": "string", "description": "文档正文，支持简化 Markdown"},
+                    },
+                    "required": ["display_name", "content"],
+                },
+            },
+            {
+                "name": "document.write_pdf",
+                "description": (
+                    "把内容保存为 PDF 文档（.pdf），用户可下载。"
+                    "用户明确要求 PDF 格式时必须使用本工具，而不是写 HTML 或其他格式。"
+                    "content 支持简化 Markdown（# 标题、- 列表、代码块），"
+                    "会渲染为带中文字体的排版页面。"
+                ),
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "display_name": {
+                            "type": "string",
+                            "description": "文件展示名（含或不含 .pdf），如 项目方案.pdf",
+                        },
+                        "title": {
+                            "type": "string",
+                            "description": "文档大标题（可选，居中显示在开头）",
                         },
                         "content": {"type": "string", "description": "文档正文，支持简化 Markdown"},
                     },
@@ -201,7 +231,10 @@ _BUILTIN_PLUGINS = [
                 "input_schema": {
                     "type": "object",
                     "properties": {
-                        "timezone": {"type": "string", "description": "时区，如 Asia/Shanghai，默认 UTC"},
+                        "timezone": {
+                            "type": "string",
+                            "description": "时区，如 Asia/Shanghai，默认 UTC",
+                        },
                     },
                 },
             },

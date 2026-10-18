@@ -42,6 +42,7 @@ dev = [
 document = [
   "pypdf>=4.0,<5",         # PDF 文本提取，用于 document.read_text 内置工具
   "python-docx>=1.1,<2",  # DOCX 文本提取，用于 document.read_text 内置工具
+  "reportlab>=4.0,<5",    # PDF 生成，用于 document.write_pdf 内置工具
 ]
 search = [
   "elasticsearch>=8.0,<9",  # Application ContextEngine 的生产检索适配器
@@ -52,6 +53,7 @@ queue = [
 all = [
   "pypdf>=4.0,<5",
   "python-docx>=1.1,<2",
+  "reportlab>=4.0,<5",
   "elasticsearch>=8.0,<9",
   "aio-pika>=9.0,<10",
 ]

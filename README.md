@@ -114,7 +114,7 @@ Redis 只承载 SSE 的 `event: delta` 瞬时增量（reasoning / content token�
 
 ### 模型写出的文件（产物）
 
-内置工具 `document.write_text`（md / txt / json / csv / html）与 `document.write_docx` 让模型把生成内容保存为 **Task 产物**，客户端可按任务列出并点击预览或下载。
+内置工具 `document.write_text`（md / txt / json / csv / html）、`document.write_docx` 与 `document.write_pdf` 让模型把生成内容保存为 **Task 产物**，客户端可按任务列出并点击预览或下载。
 
 - **写入位置由服务端决定**：模型只提交 `display_name` 与内容；租户、Session、Task、Run 由执行器注入的受信任上下文提供，`display_name` 经安全化后仅作展示名，不参与路径拼接。落盘路径为 `root/<tenant_id>/<task_id>/<artifact_id>.<ext>`。
 - **开关**：`AGENTOS_ARTIFACT_STORAGE_DIR` 指向本地存储根目录（本地开发为 `agentos/.artifacts`，已在 `.gitignore` 中忽略）。留空则文档写入工具向模型返回「未启用产物写入」，读取接口返回 503。

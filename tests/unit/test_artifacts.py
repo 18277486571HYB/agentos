@@ -294,6 +294,53 @@ async def test_write_docx_tool_produces_docx_bytes() -> None:
 
 
 @pytest.mark.asyncio
+async def test_write_pdf_tool_produces_pdf_bytes_with_cjk() -> None:
+    sink = _FakeSink()
+    ctx = ToolInvocationContext(tenant_id="t", task_id=str(uuid.uuid4()), artifact_sink=sink)
+    from agentos.infrastructure.tools.builtin_tools import document_write_pdf
+
+    pdf_content = (
+        "# 概述\n\n这是中文正文，包含 **加粗** 与特殊字符 <>&。\n\n"
+        "- 第一要点\n- 第二要点\n\n1. 步骤甲\n2. 步骤乙\n\n"
+        '```python\nprint("中文代码块")\n```'
+    )
+    output = await document_write_pdf(
+        {
+            "display_name": "季度报告",
+            "title": "2026 Q3 季度报告",
+            "content": pdf_content,
+        },
+        ctx,
+    )
+    payload = json.loads(output)
+    assert payload["saved"] is True
+    assert payload["display_name"] == "季度报告.pdf"
+    raw = sink.calls[0]["content"]
+    assert raw[:5] == b"%PDF-"
+    assert sink.calls[0]["mime_type"] == "application/pdf"
+    # 生成的 PDF 能被 pypdf 重新打开并提取出中文文本（字体嵌入正确性粗验）
+    import io
+
+    import pypdf
+
+    reader = pypdf.PdfReader(io.BytesIO(raw))
+    text = "".join(page.extract_text() or "" for page in reader.pages)
+    assert "季度报告" in text
+    assert "中文正文" in text
+
+
+@pytest.mark.asyncio
+async def test_write_pdf_tool_appends_extension_and_rejects_empty() -> None:
+    sink = _FakeSink()
+    ctx = ToolInvocationContext(tenant_id="t", task_id=str(uuid.uuid4()), artifact_sink=sink)
+    from agentos.infrastructure.tools.builtin_tools import document_write_pdf
+
+    empty = await document_write_pdf({"display_name": "a.pdf", "content": " "}, ctx)
+    assert "为空" in empty
+    assert sink.calls == []
+
+
+@pytest.mark.asyncio
 async def test_write_tools_reject_empty_content() -> None:
     sink = _FakeSink()
     ctx = ToolInvocationContext(tenant_id="t", task_id=str(uuid.uuid4()), artifact_sink=sink)

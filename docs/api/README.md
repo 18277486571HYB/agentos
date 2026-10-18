@@ -703,7 +703,7 @@ tenants 注册表在控制库；分库部署下这些端点始终作用于控制
 
 ## 产物（模型写出的文件）接口（0.12.0 新增）
 
-模型可通过内置工具 `document.write_text` / `document.write_docx` 把生成内容保存为任务产物。产物归属由服务端决定（租户 + Task + 产物 ID），模型只提供 `display_name` 与内容；`storage_uri` 与物理路径永不出现在响应中。
+模型可通过内置工具 `document.write_text` / `document.write_docx` / `document.write_pdf` 把生成内容保存为任务产物。产物归属由服务端决定（租户 + Task + 产物 ID），模型只提供 `display_name` 与内容；`storage_uri` 与物理路径永不出现在响应中。
 
 启用条件：Worker 运行配置了 `AGENTOS_ARTIFACT_STORAGE_DIR`。未配置时写入工具会向模型返回「未启用产物写入」，读取接口返回 503。
 
@@ -759,3 +759,4 @@ tenants 注册表在控制库；分库部署下这些端点始终作用于控制
 | 0.10.0 | 2026-10-15 | 分层存储（无接口签名变更）：`agent_events` / `usage_records` 改为按月原生分区（`PARTITION BY RANGE (occurred_at)`）；计费幂等改由不分区全局小表 `usage_idempotency_keys(tenant_id, correlation_id, category)` 承担（分区表无法承载跨时间的唯一仲裁）；新增全租户独立库分库路由（`AGENTOS_TENANT_DATABASE_URL_TEMPLATE`，留空 = 单库兼容模式）与 `AGENTOS_TENANT_POOL_CACHE_SIZE` / `AGENTOS_TENANT_POOL_IDLE_SECONDS`；控制面（Outbox/Recovery/对账/租约/分区维护）与 `GET /metrics` 业务投影改为逐租户库扇出聚合；新增 `AGENTOS_PARTITION_CREATE_AHEAD_MONTHS` / `AGENTOS_EVENT_RETENTION_DAYS` / `AGENTOS_USAGE_RETENTION_DAYS` / `AGENTOS_USAGE_IDEMPOTENCY_RETENTION_DAYS` |
 | 0.11.0 | 2026-10-17 | 平台管理域：新增租户管理（`GET/POST /v1/tenants`、`GET /v1/tenants/{id}`、`POST /v1/tenants/{id}/suspend|reactivate`、`DELETE /v1/tenants/{id}`，软删除、slug 冲突 409，配置分库模板时创建即建库）；数据监控摘要 `GET /v1/admin/metrics-summary`；运行监控 `GET /v1/admin/sessions|tasks|runs`（分页 items/total）；事件查询 `GET /v1/admin/events`（payload 预览 ≤512 字符）与 `GET /v1/admin/events/{id}`（payload 原样）；`/v1/settings` 支持平台管理员 `X-AgentOS-Tenant` 头切换目标租户。平台管理员判定：scopes 含 `agentos.platform.manage` 或令牌租户为 `__platform__`；非平台管理员携带该头一律 403，需租户作用域的端点缺头 400 `VALIDATION_ERROR` |
 | 0.12.0 | 2026-10-17 | 产物（模型写出的文件）：新增 `GET /v1/sessions/{id}/tasks/{id}/artifacts`（列出 Task 产出文件）与 `GET /v1/sessions/{id}/artifacts/{id}/content`（读取/下载字节，`download` 参数切换 inline/attachment）；新增内置工具 `document.write_text`（md/txt/json/csv/html）与 `document.write_docx`；新增配置 `AGENTOS_ARTIFACT_STORAGE_DIR`，落盘路径 `root/<tenant>/<task>/<artifact_id>.<ext>`，`storage_uri` 不对外暴露 |
+| 0.12.1 | 2026-10-18 | 新增内置工具 `document.write_pdf`：模型把 Markdown 风格文本渲染为带中文字体的 .pdf（reportlab；Windows 优先 simhei 等 TTF，缺失时回落 STSong-Light CID 字体）。用户要求 PDF 时模型不再退化为写 HTML。会话配置新增 `PATCH /v1/sessions/{id}/config` 更新运行配置（仅 IDLE，老会话补齐新工具） |

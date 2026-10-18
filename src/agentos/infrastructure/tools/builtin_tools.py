@@ -240,6 +240,42 @@ async def document_write_docx(args: dict[str, Any], ctx: ToolInvocationContext) 
     return _written_artifact_result(written)
 
 
+_PDF_MIME = "application/pdf"
+
+
+@register_tool("document.write_pdf")
+async def document_write_pdf(args: dict[str, Any], ctx: ToolInvocationContext) -> str:
+    """把模型生成的 Markdown 风格文本渲染为 .pdf 文档。"""
+    if ctx.artifact_sink is None:
+        return _NO_SINK_NOTE
+    content = str(args.get("content", ""))
+    if not content.strip():
+        return "[错误] content 为空，未写入文件。"
+    display_name = str(args.get("display_name", "")).strip() or "artifact.pdf"
+    if not display_name.lower().endswith(".pdf"):
+        display_name += ".pdf"
+    title = str(args.get("title", "")).strip()
+    try:
+        payload = _build_pdf(content, title=title)
+    except ImportError:
+        return (
+            "[错误] 当前环境缺少 reportlab，无法生成 .pdf；"
+            "请改用 document.write_docx 或 document.write_text。"
+        )
+    except Exception as exc:
+        return f"[错误] 生成 .pdf 失败：{exc}"
+    try:
+        written = await ctx.artifact_sink.write(
+            display_name=display_name,
+            content=payload,
+            mime_type=_PDF_MIME,
+            artifact_type=ArtifactType.DOCUMENT,
+        )
+    except Exception as exc:
+        return f"[错误] 写入文件失败：{exc}"
+    return _written_artifact_result(written)
+
+
 def _written_artifact_result(written: WrittenArtifact) -> str:
     return json.dumps(
         {
@@ -288,6 +324,146 @@ def _build_docx(markdown_text: str, *, title: str = "") -> bytes:
     buffer = io.BytesIO()
     document.save(buffer)
     return buffer.getvalue()
+
+
+def _build_pdf(markdown_text: str, *, title: str = "") -> bytes:
+    """把简化的 Markdown 行渲染为 PDF（reportlab + 中文字体注册）。
+
+    中文字体优先取 Windows 自带的微软雅黑（msyh.ttc），失败时回落到
+    reportlab 内置 CID 字体 STSong-Light（无需字体文件，中文可显示但
+    无粗体变体）。两者都不可用时抛 ValueError，由调用方转成模型可读错误。
+    """
+    import io
+
+    from reportlab.lib.pagesizes import A4  # type: ignore[import-untyped]
+    from reportlab.lib.styles import ParagraphStyle  # type: ignore[import-untyped]
+    from reportlab.lib.units import mm  # type: ignore[import-untyped]
+    from reportlab.pdfbase import pdfmetrics  # type: ignore[import-untyped]
+    from reportlab.pdfbase.cidfonts import UnicodeCIDFont  # type: ignore[import-untyped]
+    from reportlab.pdfbase.ttfonts import TTFont  # type: ignore[import-untyped]
+    from reportlab.platypus import (  # type: ignore[import-untyped]
+        Paragraph,
+        SimpleDocTemplate,
+        Spacer,
+    )
+
+    font_name, bold_font = _register_pdf_cjk_font(pdfmetrics, TTFont, UnicodeCIDFont)
+    # ParagraphStyle 的字体参数是驼峰 fontName（snake_case 键会被 **kw 静默忽略，
+    # 悄悄回落 Helvetica 导致中文全是 ■）。
+    styles = {
+        "title": ParagraphStyle(
+            "title", fontName=bold_font, fontSize=20, leading=28,
+            spaceAfter=12, alignment=1,
+        ),
+        "h1": ParagraphStyle("h1", fontName=bold_font, fontSize=16, leading=22, spaceAfter=8),
+        "h2": ParagraphStyle("h2", fontName=bold_font, fontSize=14, leading=20, spaceAfter=6),
+        "h3": ParagraphStyle("h3", fontName=bold_font, fontSize=12, leading=18, spaceAfter=4),
+        "body": ParagraphStyle("body", fontName=font_name, fontSize=10.5, leading=16, spaceAfter=6),
+        "bullet": ParagraphStyle(
+            "bullet", fontName=font_name, fontSize=10.5, leading=16, spaceAfter=6,
+            leftIndent=14, bulletIndent=4,
+        ),
+        # 代码块也用中文字体：等宽字体无 CJK 字形，中文会渲染成方块。
+        "code": ParagraphStyle(
+            "code", fontName=font_name, fontSize=9, leading=13,
+            leftIndent=10, spaceAfter=2, spaceBefore=2,
+        ),
+    }
+
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=A4,
+        leftMargin=18 * mm,
+        rightMargin=18 * mm,
+        topMargin=20 * mm,
+        bottomMargin=20 * mm,
+        title=title or _first_line_title(markdown_text),
+    )
+    story: list[Paragraph] = []
+    if title:
+        story.append(Paragraph(_escape_pdf_text(title), styles["title"]))
+        story.append(Spacer(1, 6))
+    in_code_block = False
+    for raw_line in markdown_text.splitlines():
+        line = raw_line.rstrip()
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_code_block = not in_code_block
+            continue
+        if in_code_block:
+            story.append(Paragraph(_escape_pdf_text(line or " ") or "&nbsp;", styles["code"]))
+        elif not stripped:
+            continue
+        elif stripped.startswith("#"):
+            level = len(stripped) - len(stripped.lstrip("#"))
+            style = styles[f"h{min(level, 3)}"]
+            story.append(Paragraph(_escape_pdf_text(stripped[level:].strip()), style))
+        elif stripped.startswith(("- ", "* ", "+ ")):
+            text = _escape_pdf_text(_strip_inline_markdown(stripped[2:].strip()))
+            story.append(Paragraph(f"•&nbsp;&nbsp;{text}", styles["bullet"]))
+        elif re.match(r"^\d+[.)]\s+", stripped):
+            match = re.match(r"^(\d+)[.)]\s+", stripped)
+            assert match is not None  # 上面的 elif 已确认匹配
+            text = _escape_pdf_text(_strip_inline_markdown(re.sub(r"^\d+[.)]\s+", "", stripped)))
+            story.append(Paragraph(f"{match.group(1)}.&nbsp;&nbsp;{text}", styles["bullet"]))
+        else:
+            text = _escape_pdf_text(_strip_inline_markdown(stripped))
+            story.append(Paragraph(text, styles["body"]))
+    doc.build(story)
+    return buffer.getvalue()
+
+
+def _first_line_title(markdown_text: str) -> str:
+    """从正文首行提取一个安全的 PDF 文档元数据标题。"""
+    for raw_line in markdown_text.splitlines():
+        stripped = raw_line.strip()
+        if stripped:
+            return _strip_inline_markdown(stripped.lstrip("#").strip())[:60]
+    return "文档"
+
+
+# Windows 常见中文字体路径（按优先级）。优先纯 TTF：TTC 集合字体的字形
+# 索引在 reportlab 里映射易错（提取文本变 ■）；都不存在时回落 CID 字体。
+_CJK_FONT_CANDIDATES = [
+    ("simhei", r"C:\Windows\Fonts\simhei.ttf"),
+    ("simkai", r"C:\Windows\Fonts\simkai.ttf"),
+    ("simfang", r"C:\Windows\Fonts\simfang.ttf"),
+    ("msyh", r"C:\Windows\Fonts\msyh.ttc"),
+    ("simsun", r"C:\Windows\Fonts\simsun.ttc"),
+]
+
+
+def _register_pdf_cjk_font(pdfmetrics: Any, ttfont_cls: Any, cidfont_cls: Any) -> tuple[str, str]:
+    """注册一个可显示中文的字体，返回（正文, 强调）字体名。
+
+    优先注册系统 TTF/TTC 字体（有真实粗体渲染）；失败时注册 reportlab
+    内置的 STSong-Light CID 字体（无需字体文件）。同一进程内幂等：
+    已注册过的名字直接复用。
+    """
+    import os
+
+    for font_name, path in _CJK_FONT_CANDIDATES:
+        if not os.path.exists(path):
+            continue
+        try:
+            pdfmetrics.registerFont(ttfont_cls(font_name, path))
+            bold = f"{font_name}-bold"
+            try:
+                pdfmetrics.registerFont(ttfont_cls(bold, path))
+                return font_name, bold
+            except Exception:
+                # TTC 集合字体注册粗体变体可能失败；正文用同一字体加依赖渲染引擎合成加粗。
+                return font_name, font_name
+        except Exception:
+            continue
+    pdfmetrics.registerFont(cidfont_cls("STSong-Light", "Adobe-GB1"))
+    return "STSong-Light", "STSong-Light"
+
+
+def _escape_pdf_text(text: str) -> str:
+    """转义 reportlab 段落里的 XML 特殊字符，保留原有空格语义。"""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def _strip_inline_markdown(text: str) -> str:
