@@ -5,8 +5,7 @@
 - 租户隔离：租户取自执行器注入的受信任 ``ToolInvocationContext.tenant_id``，
   模型无法通过参数指定租户；查询前显式进入 ``tenant_scope``，保证分库模式
   下 UoW 路由到正确租户库。
-- 与 MCP 共用 ``OPS_TOOLS`` 定义与 ``observability_queries`` 格式化，
-  两条入口返回同一口径的文本。
+- 查询实现与 MCP 端点共用 ``ObservabilityQueries``，两条入口返回同一口径的文本。
 
 ``set_uow_factory`` 由组装层（worker ``_build_tool_executor``）注入。
 内置工具在模块导入时注册；未注入 UoW 工厂时调用会返回明确错误，而不是
@@ -15,23 +14,14 @@
 
 from __future__ import annotations
 
-import uuid
 from collections.abc import Callable
 from typing import Any
 
-from agentos.application.observability_queries import (
-    clamp_limit,
-    clamp_offset,
-    clamp_payload_chars,
-    format_event_detail,
-    format_events_page,
-    format_runs_page,
-    format_sessions_page,
-    format_tasks_page,
-    format_time,
-    parse_time_bound,
+from agentos.application.observability_service import (
+    OPS_HANDLERS,
+    ObservabilityQueries,
+    dispatch,
 )
-from agentos.domain.admin_view import AdminPageView, AdminTaskSummary
 from agentos.domain.ports import UnitOfWork
 from agentos.infrastructure.tools.inprocess_executor import register_tool
 from agentos.infrastructure.tools.tool_context import ToolInvocationContext
@@ -182,175 +172,52 @@ def _factory() -> UowFactory:
     return _uow_factory
 
 
-def _parse_uuid(raw: Any) -> uuid.UUID | None:
-    """解析可选 UUID 参数；空值返回 None，非法值也返回 None 由调用方提示。"""
-    if raw is None or str(raw).strip() == "":
-        return None
-    try:
-        return uuid.UUID(str(raw).strip())
-    except ValueError:
-        return None
+async def _run(name: str, args: dict[str, Any], ctx: ToolInvocationContext) -> str:
+    """在受信任租户作用域内执行一次查询工具。
 
+    作用域与 UoW 工厂都在调用时取，不在导入时固化：worker 与 API 的装配顺序
+    不同，且测试需要替换工厂。
+    """
+    from agentos.infrastructure.postgres.tenant_context import tenant_scope
 
-def _invalid_uuid(field: str, raw: Any) -> str:
-    return (
-        f"参数 {field} 不是合法的 UUID：{raw!r}。"
-        "可先调用 ops.list_sessions 或 ops.list_tasks 获取有效 ID。"
-    )
-
-
-def _optional_str(raw: Any) -> str | None:
-    """可选的字符串过滤条件：空白视为未传。"""
-    if raw is None:
-        return None
-    text = str(raw).strip()
-    return text or None
+    queries = ObservabilityQueries(uow_factory=_factory(), scope_factory=tenant_scope)
+    return await dispatch(queries, name, args, tenant_id=ctx.tenant_id)
 
 
 @register_tool("ops.list_events")
 async def ops_list_events(args: dict[str, Any], ctx: ToolInvocationContext) -> str:
     """查询租户事件流（payload 预览）。"""
-    from agentos.infrastructure.postgres.tenant_context import tenant_scope
-
-    session_id = _parse_uuid(args.get("session_id"))
-    if args.get("session_id") and session_id is None:
-        return _invalid_uuid("session_id", args.get("session_id"))
-    limit = clamp_limit(args.get("limit"))
-    offset = clamp_offset(args.get("offset"))
-    with tenant_scope(ctx.tenant_id):
-        uow = _factory()()
-        async with uow as u:
-            page = await u.admin_queries.list_events(
-                tenant_id=ctx.tenant_id,
-                session_id=session_id,
-                event_type=_optional_str(args.get("event_type")),
-                since=parse_time_bound(args.get("since")),
-                until=parse_time_bound(args.get("until")),
-                q=_optional_str(args.get("keyword")),
-                limit=limit,
-                offset=offset,
-            )
-    return format_events_page(page, offset=offset)
+    return await _run("ops.list_events", args, ctx)
 
 
 @register_tool("ops.get_event")
 async def ops_get_event(args: dict[str, Any], ctx: ToolInvocationContext) -> str:
     """读取单条事件完整 payload。"""
-    from agentos.infrastructure.postgres.tenant_context import tenant_scope
-
-    event_id = _parse_uuid(args.get("event_id"))
-    if event_id is None:
-        return _invalid_uuid("event_id", args.get("event_id"))
-    max_chars = clamp_payload_chars(args.get("max_chars"))
-    with tenant_scope(ctx.tenant_id):
-        uow = _factory()()
-        async with uow as u:
-            event = await u.events.get_by_id(event_id, ctx.tenant_id)
-    if event is None:
-        return (
-            f"事件不存在：event_id={event_id}（租户 {ctx.tenant_id}）。请确认 ID 与租户是否正确。"
-        )
-    return format_event_detail(event, max_chars=max_chars)
+    return await _run("ops.get_event", args, ctx)
 
 
 @register_tool("ops.list_tasks")
 async def ops_list_tasks(args: dict[str, Any], ctx: ToolInvocationContext) -> str:
     """查询租户任务列表。"""
-    from agentos.infrastructure.postgres.tenant_context import tenant_scope
-
-    session_id = _parse_uuid(args.get("session_id"))
-    if args.get("session_id") and session_id is None:
-        return _invalid_uuid("session_id", args.get("session_id"))
-    limit = clamp_limit(args.get("limit"))
-    offset = clamp_offset(args.get("offset"))
-    with tenant_scope(ctx.tenant_id):
-        uow = _factory()()
-        async with uow as u:
-            page = await u.admin_queries.list_tasks(
-                tenant_id=ctx.tenant_id,
-                status=_optional_str(args.get("status")),
-                session_id=session_id,
-                limit=limit,
-                offset=offset,
-            )
-    return format_tasks_page(page, offset=offset)
+    return await _run("ops.list_tasks", args, ctx)
 
 
 @register_tool("ops.list_failed_tasks")
 async def ops_list_failed_tasks(args: dict[str, Any], ctx: ToolInvocationContext) -> str:
-    """查询最近失败任务。
-
-    管理查询端口不支持按创建时间下限过滤，这里先取一页失败任务再按 since
-    过滤；失败任务本就稀少，一页足够覆盖常见排障窗口。
-    """
-    from agentos.infrastructure.postgres.tenant_context import tenant_scope
-
-    limit = clamp_limit(args.get("limit"))
-    offset = clamp_offset(args.get("offset"))
-    since = parse_time_bound(args.get("since"))
-    with tenant_scope(ctx.tenant_id):
-        uow = _factory()()
-        async with uow as u:
-            page = await u.admin_queries.list_tasks(
-                tenant_id=ctx.tenant_id,
-                status="failed",
-                limit=limit,
-                offset=offset,
-            )
-    if since is None:
-        return format_tasks_page(page, offset=offset)
-    filtered = AdminPageView[AdminTaskSummary](
-        items=[item for item in page.items if item.created_at >= since],
-        total=page.total,
-    )
-    if not filtered.items:
-        return (
-            f"自 {format_time(since)} 起没有新的失败任务（该窗口外共 {page.total} 条失败任务）。"
-            "\n提示：去掉 since 参数可查看全部失败任务。"
-        )
-    return format_tasks_page(filtered, offset=offset)
+    """查询最近失败任务。"""
+    return await _run("ops.list_failed_tasks", args, ctx)
 
 
 @register_tool("ops.list_sessions")
 async def ops_list_sessions(args: dict[str, Any], ctx: ToolInvocationContext) -> str:
     """查询租户会话列表。"""
-    from agentos.infrastructure.postgres.tenant_context import tenant_scope
-
-    limit = clamp_limit(args.get("limit"))
-    offset = clamp_offset(args.get("offset"))
-    with tenant_scope(ctx.tenant_id):
-        uow = _factory()()
-        async with uow as u:
-            page = await u.admin_queries.list_sessions(
-                tenant_id=ctx.tenant_id,
-                status=_optional_str(args.get("status")),
-                limit=limit,
-                offset=offset,
-            )
-    return format_sessions_page(page, offset=offset)
+    return await _run("ops.list_sessions", args, ctx)
 
 
 @register_tool("ops.list_runs")
 async def ops_list_runs(args: dict[str, Any], ctx: ToolInvocationContext) -> str:
     """查询租户 AgentRun 记录。"""
-    from agentos.infrastructure.postgres.tenant_context import tenant_scope
-
-    session_id = _parse_uuid(args.get("session_id"))
-    if args.get("session_id") and session_id is None:
-        return _invalid_uuid("session_id", args.get("session_id"))
-    limit = clamp_limit(args.get("limit"))
-    offset = clamp_offset(args.get("offset"))
-    with tenant_scope(ctx.tenant_id):
-        uow = _factory()()
-        async with uow as u:
-            page = await u.admin_queries.list_runs(
-                tenant_id=ctx.tenant_id,
-                status=_optional_str(args.get("status")),
-                session_id=session_id,
-                limit=limit,
-                offset=offset,
-            )
-    return format_runs_page(page, offset=offset)
+    return await _run("ops.list_runs", args, ctx)
 
 
-__all__ = ["OPS_TOOLS", "set_uow_factory"]
+__all__ = ["OPS_HANDLERS", "OPS_TOOLS", "set_uow_factory"]

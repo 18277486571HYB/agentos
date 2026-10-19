@@ -338,9 +338,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             provisioner=provisioner,
             # 分库模式：新建租户即向该租户库预装内置插件/工具，无需重启 worker。
             bootstrapper=(
-                TenantBuiltinBootstrap(tenant_pools)
-                if provisioner is not None
-                else None
+                TenantBuiltinBootstrap(tenant_pools) if provisioner is not None else None
             ),
         )
         app.state.container = replace(app.state.container, tenant_manager=tenant_manager)
@@ -351,9 +349,16 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     else:
         LOGGER.warning("未配置 AGENTOS_DATABASE_URL，数据库功能不可用（仅本地开发模式）")
 
+    # MCP 会话任务组必须在连接池关闭前退出，否则在途工具调用会拿到已关闭的池。
+    mcp_manager = getattr(app.state, "mcp_session_manager", None)
+    mcp_stack = contextlib.AsyncExitStack()
+    if mcp_manager is not None:
+        await mcp_stack.enter_async_context(mcp_manager.run())
+
     try:
         yield
     finally:
+        await mcp_stack.aclose()
         from agentos.bootstrap.metrics_runtime import (
             get_metrics_pool,
             set_metrics_pool,
@@ -482,7 +487,49 @@ def create_app(
     app.add_exception_handler(RateLimitExceededError, rate_limit_response)  # type: ignore[arg-type]
     app.add_exception_handler(Exception, handle_unhandled_exception)
 
+    _mount_mcp(app, verifier)
+
     return app
+
+
+def _mount_mcp(app: FastAPI, verifier: TokenVerifier) -> None:
+    """挂载 MCP 可观测性端点；未安装 ``mcp`` 依赖时静默跳过。
+
+    UoW 工厂在请求时从容器读取：容器的 uow_factory 由 lifespan 在连接池
+    就绪后替换，挂载阶段还不能取。
+    """
+    try:
+        from agentos.interface.mcp_server import MCP_PATH, build_asgi_app
+    except ImportError:
+        LOGGER.info("未安装 mcp 依赖，跳过 /v1/mcp 端点")
+        return
+
+    async def _verify(token: str) -> Any:
+        return await verifier.verify(token)
+
+    def _uow_factory() -> UnitOfWork:
+        factory = app.state.container.uow_factory
+        if factory is None:
+            raise RuntimeError("UoW 工厂尚未就绪：数据库连接池初始化未完成")
+        return cast(Callable[[], UnitOfWork], factory)()
+
+    mcp_app = build_asgi_app(uow_factory=_uow_factory, token_verifier=_verify)
+    # 用 Route 而非 Mount 注册精确路径：Mount 对 ``/v1/mcp``（无尾斜杠）会
+    # 307 到 ``/v1/mcp/``，而 MCP 客户端默认不跟随重定向。两条路径都注册，
+    # 客户端把端点写成哪个都能直接命中。
+    from starlette.routing import Route
+
+    for path in (MCP_PATH, MCP_PATH + "/"):
+        app.router.routes.append(
+            Route(
+                path,
+                endpoint=mcp_app,
+                methods=["POST", "GET", "DELETE"],
+                include_in_schema=False,
+            )
+        )
+    app.state.mcp_session_manager = mcp_app.session_manager
+    LOGGER.info("MCP 可观测性端点已挂载", extra={"path": MCP_PATH})
 
 
 def _build_default_verifier(config: AppConfig) -> TokenVerifier:

@@ -50,12 +50,16 @@ search = [
 queue = [
   "aio-pika>=9.0,<10",  # RabbitMQ 异步客户端，用于 OutboxRelay 生产模式
 ]
+mcp = [
+  "mcp>=1.30,<2",  # /v1/mcp 可观测性 MCP 服务端（Streamable HTTP）
+]
 all = [
   "pypdf>=4.0,<5",
   "python-docx>=1.1,<2",
   "reportlab>=4.0,<5",
   "elasticsearch>=8.0,<9",
   "aio-pika>=9.0,<10",
+  "mcp>=1.30,<2",
 ]
 
 [tool.setuptools.packages.find]
