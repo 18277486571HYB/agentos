@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING
 from agentos.domain.plugin import Plugin, PluginManifest, PluginStatus
 from agentos.domain.tool import RiskLevel, Tool, ToolSchema, ToolStatus
 from agentos.infrastructure.tools.builtin_tools import register_all_builtin_tools
+from agentos.infrastructure.tools.ops_tools import OPS_TOOLS
 
 if TYPE_CHECKING:
     from agentos.domain.ports import UnitOfWork
@@ -262,6 +263,14 @@ _BUILTIN_PLUGINS = [
                 },
             },
         ],
+    },
+    {
+        "name": "com.chatmov.builtin.ops",
+        "display_name": "可观测性排障插件",
+        "version": "1.0.0",
+        "description": "只读排障工具：查询当前租户的事件流、任务、会话与运行记录",
+        "entry_endpoint": "inprocess://ops",
+        "tools": OPS_TOOLS,
     },
 ]
 

@@ -527,8 +527,12 @@ def _build_tool_executor(
         InlineAttachmentResolverFactory,
     )
     from agentos.infrastructure.tools.inprocess_executor import InProcessToolExecutor
+    from agentos.infrastructure.tools.ops_tools import set_uow_factory
 
     register_all_builtin_tools()
+    # 可观测性工具需要读租户库：注入与任务执行同款的按租户路由工厂，
+    # 工具内部再显式进 tenant_scope(ctx.tenant_id)，模型无法指定租户。
+    set_uow_factory(uow_factory)
     sink_factory = None
     if artifact_storage_dir.strip():
         from agentos.infrastructure.storage.local_artifact_store import (
