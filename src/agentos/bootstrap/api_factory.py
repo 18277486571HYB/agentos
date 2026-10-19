@@ -167,15 +167,19 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         extra={"environment": config.environment},
     )
 
-    if config.enable_token_streaming and config.redis_url:
-        from agentos.infrastructure.redis_stream_bus import RedisTokenStreamBus
+    # 实时增量中继挂在 RabbitMQ 上：它是任务执行的硬依赖，不会像可选组件
+    # （如 Redis）那样一宕机就把流式打回 15 秒轮询。
+    if config.enable_token_streaming and config.rabbitmq_url:
+        from agentos.infrastructure.queue.rabbitmq_stream_bus import (
+            RabbitMQTokenStreamBus,
+        )
 
-        stream_bus = RedisTokenStreamBus(config.redis_url)
+        stream_bus = RabbitMQTokenStreamBus(config.rabbitmq_url)
         app.state.container = replace(
             app.state.container,
             token_stream_subscriber=stream_bus,
         )
-        LOGGER.info("Redis 实时流订阅器已就绪")
+        LOGGER.info("RabbitMQ 实时增量订阅器已就绪")
 
     if config.database_url:
         LOGGER.info("正在初始化数据库连接池", extra={"environment": config.environment})

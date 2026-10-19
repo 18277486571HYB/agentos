@@ -201,11 +201,13 @@ async def run_worker(config: AppConfig) -> None:
 
         ai_adapter = build_ai_adapter(config, http_client=http_client)
         model_gateway = _build_model_gateway(ai_adapter)
-        if config.enable_token_streaming and config.redis_url:
-            from agentos.infrastructure.redis_stream_bus import RedisTokenStreamBus
+        if config.enable_token_streaming and config.rabbitmq_url:
+            from agentos.infrastructure.queue.rabbitmq_stream_bus import (
+                RabbitMQTokenStreamBus,
+            )
 
-            stream_bus = RedisTokenStreamBus(config.redis_url)
-            LOGGER.info("Redis 实时流发布器已就绪")
+            stream_bus = RabbitMQTokenStreamBus(config.rabbitmq_url)
+            await stream_bus.start()
         context_engine_factory, event_indexer, es_client = _build_context_adapters(
             config,
             pool=pool,
