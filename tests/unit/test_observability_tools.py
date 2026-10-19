@@ -28,8 +28,8 @@ from agentos.application.observability_queries import (
     parse_time_bound,
 )
 from agentos.domain.admin_view import (
-    AdminPageView,
     AdminEventSummary,
+    AdminPageView,
     AdminSessionSummary,
     AdminTaskSummary,
 )
