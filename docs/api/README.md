@@ -740,6 +740,52 @@ tenants 注册表在控制库；分库部署下这些端点始终作用于控制
 
 ---
 
+## MCP 排障端点（0.13.0 新增）
+
+### 内置工具 `ops.*`
+
+内置插件 `com.chatmov.builtin.ops` 提供六个只读排障工具，供 Console 调试会话中的模型直接查询本租户数据。工具清单来自 `infrastructure/tools/ops_tools.py` 的 `OPS_TOOLS`，与 MCP 端点同源。
+
+| 工具 | 主要参数 | 说明 |
+|---|---|---|
+| `ops.list_sessions` | `status`、`limit`、`offset` | 会话列表，按创建时间降序 |
+| `ops.list_tasks` | `status`、`session_id`、`limit`、`offset` | 任务列表 |
+| `ops.list_failed_tasks` | `since`、`limit`、`offset` | 失败任务；`since` 在取回的一页内做本地过滤 |
+| `ops.list_runs` | `status`、`session_id`、`limit`、`offset` | AgentRun 列表 |
+| `ops.list_events` | `session_id`、`event_type`、`since`、`until`、`keyword`、`limit`、`offset` | 事件列表，payload 预览 ≤512 字符 |
+| `ops.get_event` | `event_id`（必填）、`max_chars` | 事件详情，payload 按 `max_chars` 截断 |
+
+分页 `limit` 夹在 1–50（超出取 50），`offset` 不得为负；时间参数接受 `30m` / `2h` / `7d` 或 ISO 8601。租户恒取自工具调用上下文，参数里没有租户字段。
+
+### POST /v1/mcp — MCP Streamable HTTP
+
+把同样的六个工具暴露给外部 MCP 客户端。协议为 MCP Streamable HTTP（JSON-RPC over POST，SSE 响应），**无状态模式**：每个请求独立握手。
+
+**请求头**
+
+| 头 | 必填 | 说明 |
+|---|---|---|
+| `Authorization` | 是 | `Bearer <token>`，必须是平台管理员令牌 |
+| `X-AgentOS-Tenant` | 是 | 目标租户 slug，决定数据作用域 |
+| `Accept` | 是 | `application/json, text/event-stream` |
+| `Content-Type` | 是 | `application/json` |
+
+**错误**
+
+| HTTP | code | 触发条件 |
+|---|---|---|
+| 400 | `VALIDATION_ERROR` | 缺少或空白的 `X-AgentOS-Tenant` |
+| 401 | `UNAUTHENTICATED` | 缺少 Bearer、令牌无效或已过期 |
+| 403 | `FORBIDDEN` | 令牌有效但非平台管理员 |
+
+工具执行异常不破坏 JSON-RPC 层，而是放进 `CallToolResult.isError=true` 与可读文本；未知工具名返回「未知工具」提示且不触达数据库。
+
+依赖可选：未安装 `mcp` 包时端点不注册（启动日志一条 INFO），其余接口不受影响。
+
+`GET` / `DELETE` 由 MCP 传输层处理（无状态模式不使用 SSE 长连接，也不存在会话删除语义）。
+
+---
+
 ## 接口变更记录
 
 | 版本 | 日期 | 变更说明 |
@@ -761,3 +807,4 @@ tenants 注册表在控制库；分库部署下这些端点始终作用于控制
 | 0.12.0 | 2026-10-17 | 产物（模型写出的文件）：新增 `GET /v1/sessions/{id}/tasks/{id}/artifacts`（列出 Task 产出文件）与 `GET /v1/sessions/{id}/artifacts/{id}/content`（读取/下载字节，`download` 参数切换 inline/attachment）；新增内置工具 `document.write_text`（md/txt/json/csv/html）与 `document.write_docx`；新增配置 `AGENTOS_ARTIFACT_STORAGE_DIR`，落盘路径 `root/<tenant>/<task>/<artifact_id>.<ext>`，`storage_uri` 不对外暴露 |
 | 0.12.1 | 2026-10-18 | 新增内置工具 `document.write_pdf`：模型把 Markdown 风格文本渲染为带中文字体的 .pdf（reportlab；Windows 优先 simhei 等 TTF，缺失时回落 STSong-Light CID 字体）。用户要求 PDF 时模型不再退化为写 HTML。会话配置新增 `PATCH /v1/sessions/{id}/config` 更新运行配置（仅 IDLE，老会话补齐新工具） |
 | 0.12.2 | 2026-10-19 | `event: delta` 实时增量中继从 Redis 迁到 RabbitMQ topic 交换机 `agentos.stream`（帧不持久化、订阅端排他队列自动删除）。Redis 在本项目是可选件，宕机曾导致流式静默退化为 15 秒轮询；RabbitMQ 是任务执行硬依赖，中继改挂其后流式不再被可选组件阻断。接口帧格式不变 |
+| 0.13.0 | 2026-10-19 | 基座排障两条入口：内置插件 `com.chatmov.builtin.ops` 提供 `ops.list_sessions` / `ops.list_tasks` / `ops.list_failed_tasks` / `ops.list_runs` / `ops.list_events` / `ops.get_event` 六个只读工具（租户取自调用上下文）；新增 `POST /v1/mcp`（MCP Streamable HTTP，无状态），以平台管理员令牌 + `X-AgentOS-Tenant` 头暴露同一组工具（租户只来自请求头，参数不可指定）。两条入口共用 `application/observability_service.py`，分页与时间参数口径一致。`mcp` 为可选依赖（`pip install -e ".[mcp]"`），未安装则端点不注册 |

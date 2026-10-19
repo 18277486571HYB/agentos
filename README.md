@@ -179,6 +179,37 @@ API 进程暴露 `GET /metrics`（Prometheus 文本格式，无需认证——�
 
 语义：进程内令牌桶——桶空后按速率回填，`Retry-After` 为预计等待秒数。**单进程语义**：多副本部署时每个副本各自限流（实际总额度 ≈ 配置 × 副本数）；需要全局精确配额时替换为 Redis 实现（接口不变）。公开路径（`/health`、`/metrics`）不限流。
 
+### 基座排障工具（ops.*）与 MCP 端点
+
+同一个问题常常是「模型说系统炸了，但人看不到模型看到了什么」。基座因此把自身的可观测性数据做成**只读工具**，有两条入口，查询与格式化实现完全共用（`application/observability_service.py`），回答口径一致：
+
+| 入口 | 使用方 | 认证 | 租户来源 |
+|---|---|---|---|
+| 内置插件 `com.chatmov.builtin.ops` | Console 调试会话里的模型 | 会话本身已认证 | 工具调用上下文（模型无法伪造） |
+| MCP `/v1/mcp`（Streamable HTTP） | 外部 Agent / MCP 客户端 | `Authorization: Bearer` + 平台管理员 | `X-AgentOS-Tenant` 请求头 |
+
+六个工具：`ops.list_sessions`、`ops.list_tasks`、`ops.list_failed_tasks`、`ops.list_runs`、`ops.list_events`、`ops.get_event`。全部只读，单次调用独立开事务、不提交；分页 `limit` 夹在 1–50，`offset` ≥ 0，时间参数支持 `30m` / `2h` / `7d` 或 ISO 8601。事件列表只返回 ≤512 字符的 payload 预览，`ops.get_event` 按 `max_chars` 截断返回详情。
+
+MCP 端点使用**无状态模式**（每个请求独立握手，不保存会话），进程重启或扩容不会让客户端因 session 失效中断；`/v1/mcp` 与 `/v1/mcp/` 都注册为精确路径（`Mount` 会对无尾斜杠请求返回 307，多数 MCP 客户端不跟随）。
+
+MCP 需要可选依赖，未安装时组装层只记一条 INFO 并跳过注册，其余接口行为不变：
+
+```bash
+D:/ChatMov/agentos/.venv/Scripts/python.exe -m pip install -e ".[mcp]"
+```
+
+示例客户端调用（平台管理员令牌 + 目标租户头）：
+
+```json
+POST /v1/mcp
+Authorization: Bearer <platform-admin-token>
+X-AgentOS-Tenant: chatmov-primary
+Content-Type: application/json
+Accept: application/json, text/event-stream
+```
+
+认证失败边界：缺 Bearer → 401 `UNAUTHENTICATED`；非平台管理员 → 403 `FORBIDDEN`；缺租户头 → 400 `VALIDATION_ERROR`；未知工具名返回可读提示且不触达数据库。
+
 ### 启动 AgentOS
 
 ```powershell
@@ -315,7 +346,7 @@ uv run python scripts/migrate.py upgrade --all-tenants
 - **运维新建租户时**（`POST /v1/tenants` 且配置了分库模板）在注册完成后立即引导该租户库，无需重启 Worker 即可使用文档类工具；
 - 引导失败不会回滚租户创建——租户本身可用，缺失的内置行由下一次 Worker 启动兜底补齐。
 
-租户库的 `tool_registry` 为空会让该租户会话的全部工具在任务执行时被跳过注入（Worker 日志「部分工具不存在或不可调用，跳过注入」），模型因此看不到工具却能正常生成文本回复。排查时可直接核对：`SELECT count(*) FROM tool_registry;` 应为内置工具总数（当前 13）。
+租户库的 `tool_registry` 为空会让该租户会话的全部工具在任务执行时被跳过注入（Worker 日志「部分工具不存在或不可调用，跳过注入」），模型因此看不到工具却能正常生成文本回复。排查时可直接核对：`SELECT count(*) FROM tool_registry;` 应为内置工具总数（当前 20）。
 
 ## 可靠事件流与 Worker 运行语义
 
