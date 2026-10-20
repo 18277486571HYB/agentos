@@ -543,6 +543,9 @@ def _build_tool_executor(
     from agentos.application.runtime_tool_executor import RuntimeToolExecutor
     from agentos.domain.capability import ExecutionCapabilityIssuer
     from agentos.infrastructure.grpc.tool_worker_executor import GrpcToolWorkerExecutor
+    from agentos.infrastructure.tools.admin_tools import (
+        set_uow_factory as set_admin_uow_factory,
+    )
     from agentos.infrastructure.tools.builtin_tools import register_all_builtin_tools
     from agentos.infrastructure.tools.inline_attachment_resolver import (
         InlineAttachmentResolverFactory,
@@ -554,6 +557,8 @@ def _build_tool_executor(
     # 可观测性工具需要读租户库：注入与任务执行同款的按租户路由工厂，
     # 工具内部再显式进 tenant_scope(ctx.tenant_id)，模型无法指定租户。
     set_uow_factory(uow_factory)
+    # 管理域只读工具（插件/工具清单）同样按租户库查询，独立注入。
+    set_admin_uow_factory(uow_factory)
     sink_factory = None
     if artifact_storage_dir.strip():
         from agentos.infrastructure.storage.local_artifact_store import (

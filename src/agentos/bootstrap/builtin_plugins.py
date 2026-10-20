@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 
 from agentos.domain.plugin import Plugin, PluginManifest, PluginStatus
 from agentos.domain.tool import RiskLevel, Tool, ToolOrigin, ToolSchema, ToolStatus
+from agentos.infrastructure.tools.admin_tools import ADMIN_TOOLS
 from agentos.infrastructure.tools.builtin_tools import register_all_builtin_tools
 from agentos.infrastructure.tools.ops_tools import OPS_TOOLS
 
@@ -272,6 +273,17 @@ _BUILTIN_PLUGINS = [
         "description": "只读排障工具：查询当前租户的事件流、任务、会话与运行记录",
         "entry_endpoint": "inprocess://ops",
         "tools": OPS_TOOLS,
+    },
+    {
+        "name": "com.chatmov.builtin.admin",
+        "display_name": "管理域只读插件",
+        "version": "1.0.0",
+        "description": (
+            "只读查询插件清单与工具清单：回答装了哪些插件、某插件包含哪些工具、"
+            "某工具是否可用。不含上传、安装、卸载与上下线等写操作"
+        ),
+        "entry_endpoint": "inprocess://admin",
+        "tools": ADMIN_TOOLS,
     },
 ]
 

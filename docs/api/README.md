@@ -824,6 +824,24 @@ tenants 注册表在控制库；分库部署下这些端点始终作用于控制
 
 0.17.x 之前该路由没有认证，任何能连通 API 端口的请求都能上传或卸载平台插件；0.18.0 起按上述规则校验。
 
+### 内置只读插件 `com.chatmov.builtin.admin`（0.19.0 新增）
+
+管理面的**只读子集**也作为内置插件暴露给会话里的模型，让 Agent 能自己回答「装了哪些插件、某个插件包含哪些工具、某个工具是否可用」：
+
+| 工具 | 参数 | 返回 |
+|---|---|---|
+| `admin.list_plugins` | `status`、`limit`、`offset` | 插件标识、显示名、版本、状态、工具数、归属（内置/租户）与工具名清单 |
+| `admin.list_tools` | `plugin`、`origin`、`status`、`q`、`limit`、`offset` | 工具名、展示名、来源、有效状态、风险等级与描述 |
+
+**只读**：上传、安装、卸载、上线、下线一概不提供。写操作需要管理员身份，开放给模型等于给它一条改平台配置的通道。
+
+租户恒取自执行器注入的 `ToolInvocationContext.tenant_id`，模型不能用参数指定其它租户；查询前显式进入 `tenant_scope`，分库部署才路由到正确的租户库。查询复用 `PluginService` / `ToolRegistryService`，与 HTTP 端点的过滤口径一致。
+
+- 分页：`limit` 夹在 1–50、`offset` ≥ 0；工具列表走真实分页，还有下一页时尾注给出 `offset`。插件仓库没有分页接口，取全量后内存切片（插件量级是个位数到几十）。
+- 非法枚举值（`status` / `origin`）视为未传，而不是让整次查询失败。
+- `admin.list_tools` 的 `plugin` 走与 `GET /v1/tools?plugin=` 相同的下钻逻辑（`plugins.tools` 声明）。
+- 返回的是**注册表事实**：工具能否被本轮调用还取决于会话 `tool_names` 是否选中它。
+
 ---
 
 ## 工具清单管理（0.15.0 新增）
@@ -945,3 +963,4 @@ tenants 注册表在控制库；分库部署下这些端点始终作用于控制
 | 0.16.0 | 2026-10-20 | 工具清单支持关键字搜索与完整分页：`GET /v1/tools` 新增 `q`（匹配 `name`/`display_name`/`description`，通配符按字面转义），`total` 为应用全部过滤条件后的总条数。`/v1/tools` 整组端点支持平台管理员通过 `X-AgentOS-Tenant: <slug>` 跨租户操作（普通租户携带 403），控制台据此管理各租户工具；此前该路由固定使用令牌租户 |
 | 0.17.0 | 2026-10-20 | 插件与工具父子关系：`GET /v1/tools` 新增 `plugin` 参数（插件 `manifest_name`，只返回该插件在 `plugins.tools` 里声明的工具）。修复内置插件声明漂移——代码新增工具时已安装插件只补注册表、不更新 `plugins.tools`，导致按插件下钻漏工具（`document.*` 7 个、`ops.*` 7 个）；`plugin_upsert.sql` 的冲突分支此前也不更新 `tools`/`manifest_hash`，一并修正。API 进程启动时除控制库外也逐租户库执行内置插件引导，避免单独重启 API 后租户库声明陈旧 |
 | 0.18.0 | 2026-10-20 | **安全修复**：`/v1/plugins` 整组端点（上传/安装/卸载/列表/详情）此前**无任何认证**，且租户缺省为 `__platform__`，任何能连通 API 端口的请求都能上传或卸载平台级插件。现要求平台管理员令牌（`agentos.platform.manage` scope 或 `__platform__` 租户），普通租户 403，无令牌 401；作用域缺省为平台哨兵（保持原有归属语义），带 `X-AgentOS-Tenant` 时切换为目标租户 |
+| 0.19.0 | 2026-10-20 | 管理面只读子集做成内置插件 `com.chatmov.builtin.admin`，新增 `admin.list_plugins` / `admin.list_tools` 两个只读工具，让会话里的模型能回答「装了哪些插件、某插件含哪些工具、某工具是否可用」。租户取自调用上下文（参数不可指定），查询复用 `PluginService` / `ToolRegistryService`，与 HTTP 端点同口径；不含上传/安装/卸载/上下线。内置工具总数 21 → 23 |
