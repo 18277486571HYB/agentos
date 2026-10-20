@@ -23,8 +23,10 @@ import argparse
 import asyncio
 import logging
 import os
+import re
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 import asyncpg  # type: ignore[import-untyped]
 
@@ -33,6 +35,20 @@ sys.path.insert(0, str(_REPO_ROOT / "src"))
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 LOGGER = logging.getLogger("split")
+
+
+def redact_dsn(dsn: str) -> str:
+    """DSN 脱敏：隐藏密码，供日志输出（URI 与 key=value 两种写法都支持）。"""
+    if "://" not in dsn:
+        # asyncpg 也接受 key=value 形式，密码不经过 URL 解析。
+        return re.sub(r"(?i)(password\s*=\s*)('[^']*'|\S+)", r"\1***", dsn)
+    parts = urlsplit(dsn)
+    if parts.password is None:
+        return dsn
+    netloc = f"{parts.username}:***@{parts.hostname or ''}"
+    if parts.port is not None:
+        netloc += f":{parts.port}"
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
 
 
 def _load_dotenv() -> None:
@@ -125,9 +141,7 @@ async def _migrate_table(
         f'SELECT count(*) FROM "{table}" WHERE tenant_id = $1', tenant_id
     )
     if target_count != len(records):
-        raise RuntimeError(
-            f"表 {table} 行数核对失败：源 {len(records)} vs 目标 {target_count}"
-        )
+        raise RuntimeError(f"表 {table} 行数核对失败：源 {len(records)} vs 目标 {target_count}")
     # COPY 显式携带主键列，不经过序列；搬迁后必须把序列推到 max(id)，
     # 否则目标库后续 INSERT 会与已复制行撞主键。
     await _resync_sequences(target, table)
@@ -158,9 +172,7 @@ async def _distinct_tenants(source: asyncpg.Connection) -> list[str]:  # type: i
     return [str(r["tenant_id"]) for r in rows]
 
 
-async def split(
-    *, shared_dsn: str, admin_dsn: str, template: str, truncate: bool
-) -> int:
+async def split(*, shared_dsn: str, admin_dsn: str, template: str, truncate: bool) -> int:
     from agentos.infrastructure.postgres.provisioner import TenantProvisioner
 
     provisioner = TenantProvisioner(template=template, admin_dsn=admin_dsn)
@@ -180,12 +192,10 @@ async def split(
                 # 搬迁账户需跨租户视角；目标库设 BYPASSRLS 由部署侧角色保证，
                 # 本地超级用户天然不受 RLS 约束。
                 for table in _TENANT_TABLES:
-                    await _migrate_table(
-                        source, target, table, tenant_id, truncate=truncate
-                    )
+                    await _migrate_table(source, target, table, tenant_id, truncate=truncate)
             finally:
                 await target.close()
-            LOGGER.info("租户 %s 搬迁完成：%s", tenant_id, target_dsn)
+            LOGGER.info("租户 %s 搬迁完成：%s", tenant_id, redact_dsn(target_dsn))
 
         # 回写注册表 dsn，使路由立即命中租户库。
         await _register_dsns(source, provisioner, tenants)
@@ -220,7 +230,7 @@ async def _register_dsns(
                 tenant_id,
                 dsn,
             )
-        LOGGER.info("注册表已登记：%s → %s", tenant_id, dsn)
+        LOGGER.info("注册表已登记：%s → %s", tenant_id, redact_dsn(dsn))
 
 
 def main(argv: list[str] | None = None) -> int:
