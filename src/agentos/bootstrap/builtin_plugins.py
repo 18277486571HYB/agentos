@@ -16,8 +16,9 @@ import json
 import logging
 import uuid
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from agentos.domain.plugin import Plugin, PluginManifest, PluginStatus
 from agentos.domain.tool import RiskLevel, Tool, ToolOrigin, ToolSchema, ToolStatus
@@ -307,6 +308,7 @@ async def _ensure_plugin_installed(uow: UnitOfWork, plugin_def: dict) -> None:
         # 插件已安装；但工具 schema 可能在本版本更新（如新增 document.read_attachment），
         # 逐工具执行幂等 upsert，保证注册表与代码定义一致。
         await _ensure_tools_registered(uow, plugin_def, version)
+        await _ensure_plugin_tools_declared(uow, existing, plugin_def)
         return
 
     tool_names = [t["name"] for t in plugin_def["tools"]]
@@ -349,6 +351,41 @@ async def _ensure_plugin_installed(uow: UnitOfWork, plugin_def: dict) -> None:
     await _ensure_tools_registered(uow, plugin_def, version)
 
     LOGGER.info("内置插件已安装：%s v%s，工具数量：%d", name, version, len(tool_names))
+
+
+async def _ensure_plugin_tools_declared(
+    uow: UnitOfWork, plugin: Plugin, plugin_def: dict[str, Any]
+) -> None:
+    """把代码里新增的工具补进已安装插件的 manifest 声明。
+
+    历史缺陷：已安装分支只补注册表（_ensure_tools_registered），不更新插件行，
+    于是新增工具存在于 tool_registry 却在 plugins.tools 里查不到，按插件下钻
+    会漏掉它们。manifest_hash 按清单内容重算，与首次安装的算法保持一致。
+    """
+    declared = list(plugin.manifest.tools)
+    tool_names = [t["name"] for t in plugin_def["tools"]]
+    if declared == tool_names:
+        return
+
+    manifest_data = json.dumps(
+        {
+            "name": plugin_def["name"],
+            "version": plugin_def["version"],
+            "tools": tool_names,
+            "entry_endpoint": plugin_def["entry_endpoint"],
+        },
+        sort_keys=True,
+    ).encode()
+    manifest = replace(
+        plugin.manifest,
+        tools=tool_names,
+        manifest_hash=hashlib.sha256(manifest_data).hexdigest(),
+    )
+    await uow.plugins.save(
+        replace(plugin, manifest=manifest, updated_at=datetime.now(UTC))
+    )
+    added = sorted(set(tool_names) - set(declared))
+    LOGGER.info("内置插件工具声明已同步：%s，新增 %s", plugin_def["name"], added)
 
 
 async def _ensure_tools_registered(

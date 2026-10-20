@@ -827,8 +827,11 @@ tenants 注册表在控制库；分库部署下这些端点始终作用于控制
 | `origin` | string | — | `builtin` / `external`；非法值 400 |
 | `status` | string | — | `draft` / `active` / `deprecated` / `disabled`；非法值 400 |
 | `q` | string | — | 关键字：对 `name` / `display_name` / `description` 做不区分大小写的模糊匹配；通配符按字面处理 |
+| `plugin` | string | — | 插件 `manifest_name`：只返回该插件声明的工具。插件下钻用；未知插件返回空 `items` 且 `total` 为 0 |
 | `limit` | int | 50 | 1–200 |
 | `offset` | int | 0 | ≥0 |
+
+`plugin` 的归属关系取自 `plugins.tools`（工具名数组），作用域含本租户与 `__platform__` 的插件行。因此同一工具可能同时出现在多个插件下——以插件包的声明为准，而非工具自身的归属租户。控制台不把「工具清单」放进左侧导航，而是从「AgentOS 插件」页的「工具数」下钻到本页，父子的包含关系由界面表达。
 
 分页语义：`total` 是应用全部过滤条件（含 `q`）后的总条数，而不是当前页长度——前端据此算总页数。`offset` 超出总数时返回空 `items` 与正确的 `total`。
 
@@ -917,5 +920,6 @@ tenants 注册表在控制库；分库部署下这些端点始终作用于控制
 | 0.12.2 | 2026-10-19 | `event: delta` 实时增量中继从 Redis 迁到 RabbitMQ topic 交换机 `agentos.stream`（帧不持久化、订阅端排他队列自动删除）。Redis 在本项目是可选件，宕机曾导致流式静默退化为 15 秒轮询；RabbitMQ 是任务执行硬依赖，中继改挂其后流式不再被可选组件阻断。接口帧格式不变 |
 | 0.13.0 | 2026-10-19 | 基座排障两条入口：内置插件 `com.chatmov.builtin.ops` 提供 `ops.list_sessions` / `ops.list_tasks` / `ops.list_failed_tasks` / `ops.list_runs` / `ops.list_events` / `ops.get_event` 六个只读工具（租户取自调用上下文）；新增 `POST /v1/mcp`（MCP Streamable HTTP，无状态），以平台管理员令牌 + `X-AgentOS-Tenant` 头暴露同一组工具（租户只来自请求头，参数不可指定）。两条入口共用 `application/observability_service.py`，分页与时间参数口径一致。`mcp` 为可选依赖（`pip install -e ".[mcp]"`），未安装则端点不注册 |
 | 0.14.0 | 2026-10-20 | 排障与工具链收口。① 新增内置工具 `ops.get_usage_summary`（`since` / `model_limit`），直接聚合 `usage_records` 返回 token、费用与按模型明细，未取到权威费用的调用计入 `unresolved_cost_records` 而非按 0 处理；`ops.*` 共七个。② MCP 新增**租户自助模式**：持 `agentos.observability.read` 的租户机器令牌读自己租户数据，无需 `X-AgentOS-Tenant`；携带该头一律 403（数据范围固定为令牌租户）。平台管理员模式不变。③ 机器令牌身份 claim 对齐：AgentOS 读 `is_machine`，chat-auth 的 `machineTokenCustomizer` 已写入该 claim（此前仅靠 `app_id` 推断）。④ JWKS 密钥轮换自愈：验证时命中未知 `kid` 会强制重取一次 JWKS 再验，消除轮换窗口（缓存 TTL 内）内全部合法令牌被拒的问题。⑤ 外部 `grpc://` 插件工具现在真正可执行：Worker 装配 `RuntimeToolExecutor` + `GrpcChannelManager`，此前恒用 `InProcessToolExecutor`。⑥ 上传插件的 `tool_definitions` 不再丢弃 `input_schema`/`output_schema`，模型可见真实参数结构。⑦ 工具 `required_scopes` 在调用期强制校验（缺失即 `ToolAuthorizationError`），上传插件工具不再硬编码低风险等级。 |
-| 0.16.0 | 2026-10-20 | 工具清单支持关键字搜索与完整分页：`GET /v1/tools` 新增 `q`（匹配 `name`/`display_name`/`description`，通配符按字面转义），`total` 为应用全部过滤条件后的总条数。`/v1/tools` 整组端点支持平台管理员通过 `X-AgentOS-Tenant: <slug>` 跨租户操作（普通租户携带 403），控制台据此管理各租户工具；此前该路由固定使用令牌租户 |
 | 0.15.0 | 2026-10-20 | 工具清单管理：新增 `GET /v1/tools`（按 `origin`/`status` 过滤、分页）、`GET /v1/tools/{id}`、`POST /v1/tools/{id}/disable`、`POST /v1/tools/{id}/enable`。工具新增 `origin` 字段区分 `builtin`（随代码发布、行属 `__platform__`、所有租户共享）与 `external`（租户上传插件声明）。`ToolStatus.DISABLED` 由终态改为可逆（`Tool.enable` 恢复 `active`）。租户下线内置工具落在新表 `tool_tenant_overrides`（迁移 0012），只影响本租户且不改共享行；平台全局下线后租户不能单方面恢复（409）。工具列表与 `status` 过滤均返回叠加覆盖后的有效状态，`required_scopes` 一并返回 |
+| 0.16.0 | 2026-10-20 | 工具清单支持关键字搜索与完整分页：`GET /v1/tools` 新增 `q`（匹配 `name`/`display_name`/`description`，通配符按字面转义），`total` 为应用全部过滤条件后的总条数。`/v1/tools` 整组端点支持平台管理员通过 `X-AgentOS-Tenant: <slug>` 跨租户操作（普通租户携带 403），控制台据此管理各租户工具；此前该路由固定使用令牌租户 |
+| 0.17.0 | 2026-10-20 | 插件与工具父子关系：`GET /v1/tools` 新增 `plugin` 参数（插件 `manifest_name`，只返回该插件在 `plugins.tools` 里声明的工具）。修复内置插件声明漂移——代码新增工具时已安装插件只补注册表、不更新 `plugins.tools`，导致按插件下钻漏工具（`document.*` 7 个、`ops.*` 7 个）；`plugin_upsert.sql` 的冲突分支此前也不更新 `tools`/`manifest_hash`，一并修正。API 进程启动时除控制库外也逐租户库执行内置插件引导，避免单独重启 API 后租户库声明陈旧 |

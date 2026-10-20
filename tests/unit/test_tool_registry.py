@@ -109,6 +109,7 @@ class _FakeTools:
     def __init__(self, tools: list[Tool]) -> None:
         self._tools = {t.id: t for t in tools}
         self._overrides: set[tuple[str, uuid.UUID]] = set()
+        self._plugin_tools: dict[str, set[str]] = {}
         self.saved: list[Tool] = []
 
     async def get(self, tool_id: uuid.UUID, tenant_id: str) -> Tool | None:
@@ -152,11 +153,13 @@ class _FakeTools:
         origin: ToolOrigin | None = None,
         status: ToolStatus | None = None,
         query: str | None = None,
+        plugin: str | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> list[Tool]:
         items = []
         keyword = (query or "").strip().lower()
+        allowed = self._plugin_tools.get(plugin, set()) if plugin is not None else None
         for t in self._tools.values():
             if t.tenant_id not in (tenant_id, "__platform__"):
                 continue
@@ -164,6 +167,8 @@ class _FakeTools:
             if origin is not None and view.origin != origin:
                 continue
             if status is not None and view.status != status:
+                continue
+            if allowed is not None and view.name not in allowed:
                 continue
             if keyword and not any(
                 keyword in field.lower()
@@ -180,10 +185,16 @@ class _FakeTools:
         origin: ToolOrigin | None = None,
         status: ToolStatus | None = None,
         query: str | None = None,
+        plugin: str | None = None,
     ) -> int:
         return len(
             await self.list(
-                tenant_id, origin=origin, status=status, query=query, limit=10**6
+                tenant_id,
+                origin=origin,
+                status=status,
+                query=query,
+                plugin=plugin,
+                limit=10**6,
             )
         )
 
@@ -269,6 +280,28 @@ async def test_service_paginates_and_totals_whole_result_set() -> None:
     beyond = await service.list_tools(tenant_id="tenant-a", limit=3, offset=21)
     assert beyond.items == []
     assert beyond.total == 7
+
+
+@pytest.mark.asyncio
+async def test_service_filters_by_plugin_declaration() -> None:
+    """按插件过滤只返回该插件声明的工具，total 同步收窄。"""
+    doc = _make_tool(name="document.read_text", tenant_id="tenant-a")
+    pdf = _make_tool(name="document.write_pdf", tenant_id="tenant-a")
+    ops = _make_tool(name="ops.list_events", tenant_id="tenant-a")
+    service, tools = _service([doc, pdf, ops])
+    tools._plugin_tools["com.chatmov.builtin.document"] = {
+        "document.read_text",
+        "document.write_pdf",
+    }
+
+    page = await service.list_tools(
+        tenant_id="tenant-a", plugin="com.chatmov.builtin.document"
+    )
+    assert {t.name for t in page.items} == {"document.read_text", "document.write_pdf"}
+    assert page.total == 2
+
+    unknown = await service.list_tools(tenant_id="tenant-a", plugin="com.unknown")
+    assert unknown.items == [] and unknown.total == 0
 
 
 @pytest.mark.asyncio

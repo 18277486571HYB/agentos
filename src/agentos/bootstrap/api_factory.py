@@ -308,6 +308,24 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
 
         await bootstrap_builtin_plugins(typed_uow_factory)
 
+        # 多库模式：控制库之外，每个租户库也要预装（幂等）。原先只有 worker
+        # 启动时扫租户库，API 进程单独启动时租户库里仍是旧的插件声明，
+        # 按插件下钻查工具就会漏数据。
+        if tenant_pools.multi_db_enabled:
+            for tenant_id, tenant_pool in await tenant_pools.known_tenant_pools():
+                try:
+                    await bootstrap_builtin_plugins(
+                        cast(
+                            Callable[[], UnitOfWork],
+                            lambda p=tenant_pool: PostgresUnitOfWork(p),
+                        )
+                    )
+                except Exception:
+                    LOGGER.exception(
+                        "租户库内置插件引导失败（跳过，下轮启动重试）",
+                        extra={"tenant_id": tenant_id},
+                    )
+
         # 租户管理（控制面）：tenants 注册表在控制库（未单独配置控制 DSN 时
         # 即主库），UoW 必须固定控制池，不能用按租户头路由的默认
         # uow_factory——否则分库模式下会路由到租户库，查不到注册表。

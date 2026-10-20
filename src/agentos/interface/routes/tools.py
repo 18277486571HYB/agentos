@@ -164,6 +164,9 @@ async def list_tools(
     q: Annotated[
         str | None, Query(description="关键字搜索：匹配名称、展示名与描述（不区分大小写）")
     ] = None,
+    plugin: Annotated[
+        str | None, Query(description="按插件过滤：插件 manifest_name，只返回该插件声明的工具")
+    ] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> ToolPageResponse:
@@ -173,6 +176,7 @@ async def list_tools(
         origin=_parse_origin(origin),
         status=_parse_status(status),
         query=q,
+        plugin=plugin,
         limit=limit,
         offset=offset,
     )

@@ -154,6 +154,7 @@ class PostgresToolRepository:
         origin: ToolOrigin | None = None,
         status: ToolStatus | None = None,
         query: str | None = None,
+        plugin: str | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> list[Tool]:
@@ -163,6 +164,7 @@ class PostgresToolRepository:
             origin.value if origin is not None else None,
             status.value if status is not None else None,
             _like_pattern(query),
+            plugin,
             limit,
             offset,
         )
@@ -175,6 +177,7 @@ class PostgresToolRepository:
         origin: ToolOrigin | None = None,
         status: ToolStatus | None = None,
         query: str | None = None,
+        plugin: str | None = None,
     ) -> int:
         total = await self._conn.fetchval(
             _SQL_COUNT,
@@ -182,5 +185,6 @@ class PostgresToolRepository:
             origin.value if origin is not None else None,
             status.value if status is not None else None,
             _like_pattern(query),
+            plugin,
         )
         return int(total or 0)
