@@ -232,6 +232,23 @@ Accept: application/json, text/event-stream
 
 JWKS 默认缓存 5 分钟。签发方（chat-auth）换了签名密钥而资源服务器还握着旧公钥时，令牌的 `kid` 在本地缓存里找不到——`JwtVerifier` 会检测到这类「未知 kid」并**强制重取一次 JWKS 再验**，而不是让所有合法请求在缓存 TTL 内持续 401。JWKS 端点不可达仍按 fail-closed 拒绝。
 
+### 工具清单与上下线
+
+工具注册表里的工具分两类，由 `origin` 标识：
+
+| `origin` | 来源 | 行归属 | 上下线落点 |
+|---|---|---|---|
+| `builtin` | 随代码发布的 21 个内置工具，bootstrap 幂等同步 | `__platform__`，所有租户共享同一行 | 租户级覆盖表 `tool_tenant_overrides` |
+| `external` | 租户上传插件里声明的工具 | 租户自己 | 工具行本身的 `status` |
+
+`GET /v1/tools` 列出本租户可见的工具并可按 `origin` / `status` 过滤；`POST /v1/tools/{id}/disable` 下线，`POST /v1/tools/{id}/enable` 重新上线。**下线是可逆的运维动作，不是删除**：历史事件、会话配置、已发布的 AgentVersion 都保持原样，重新上线即恢复。下线只影响「之后能否被调用」——已开始的 Run 用的是本轮推理开始时加载的工具 schema，下一轮才反映新状态。
+
+内置工具的共享行带来一个必须显式处理的问题：如果租户下线时直接改 `__platform__` 那一行，单库部署下所有租户会一起失去该工具，启用 RLS 后租户更是无权写平台行。因此租户的下线决定落在独立的覆盖表里（迁移 `0012_tool_tenant_overrides`，同样启用 RLS 只允许本租户行），命中即视为已下线、删行即恢复：
+
+- 一个租户下线内置工具，其它租户照常可见可用；
+- 列表与 `status` 过滤返回的都是**叠加覆盖后的有效状态**，`owner_tenant_id` 仍显示真实归属 `__platform__`；
+- 平台若把某内置工具的行状态置为 `disabled`（全局下线），租户不能通过上线接口单方面恢复，返回 409。
+
 ### 启动 AgentOS
 
 ```powershell
@@ -368,7 +385,7 @@ uv run python scripts/migrate.py upgrade --all-tenants
 - **运维新建租户时**（`POST /v1/tenants` 且配置了分库模板）在注册完成后立即引导该租户库，无需重启 Worker 即可使用文档类工具；
 - 引导失败不会回滚租户创建——租户本身可用，缺失的内置行由下一次 Worker 启动兜底补齐。
 
-租户库的 `tool_registry` 为空会让该租户会话的全部工具在任务执行时被跳过注入（Worker 日志「部分工具不存在或不可调用，跳过注入」），模型因此看不到工具却能正常生成文本回复。排查时可直接核对：`SELECT count(*) FROM tool_registry;` 应为内置工具总数（当前 20）。
+租户库的 `tool_registry` 为空会让该租户会话的全部工具在任务执行时被跳过注入（Worker 日志「部分工具不存在或不可调用，跳过注入」），模型因此看不到工具却能正常生成文本回复。排查时可直接核对：`SELECT count(*) FROM tool_registry;` 应为内置工具总数（当前 21）。
 
 ## 可靠事件流与 Worker 运行语义
 

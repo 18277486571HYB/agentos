@@ -1,0 +1,14 @@
+-- 管理端工具列表总数（与 tool_list.sql 的可见性、覆盖与过滤条件一致）
+-- 参数：$1=tenant_id, $2=origin（NULL 表示不过滤）, $3=status（NULL 表示不过滤）
+WITH visible AS (
+    SELECT t.origin,
+           CASE WHEN o.tool_id IS NULL THEN t.status ELSE 'disabled' END AS status
+    FROM tool_registry t
+    LEFT JOIN tool_tenant_overrides o
+           ON o.tool_id = t.id AND o.tenant_id = $1
+    WHERE t.tenant_id IN ($1, '__platform__')
+)
+SELECT COUNT(*)
+FROM visible
+WHERE ($2::text IS NULL OR origin = $2)
+  AND ($3::text IS NULL OR status = $3);

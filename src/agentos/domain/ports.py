@@ -31,7 +31,7 @@ from agentos.domain.run import AgentRun, AgentStep
 from agentos.domain.session import Session
 from agentos.domain.task import RecoveryClaim, Task, TaskStatus
 from agentos.domain.tenant import Tenant
-from agentos.domain.tool import Tool
+from agentos.domain.tool import Tool, ToolOrigin, ToolStatus
 from agentos.domain.usage import CostReconciliationItem, UsageRecord, UsageSummary
 
 # ──────────────────────────────────────────────
@@ -389,12 +389,62 @@ class ToolRepository(Protocol):
         """按名称查询租户下最新 ACTIVE 版本的 Tool；不存在时返回 None。"""
         ...
 
+    async def get_any_by_name(self, name: str, tenant_id: str) -> Tool | None:
+        """按名称查询该租户下最新版本的 Tool（**不限状态**）。
+
+        存在的理由：内置工具的同步逻辑若只看 ACTIVE，租户下线某工具后会被
+        判定为「不存在」而重新创建，下线决定被静默撤销。
+        """
+        ...
+
+    async def get_raw(self, tool_id: uuid.UUID, tenant_id: str) -> Tool | None:
+        """按 ID 查询真实行状态，**不叠加租户下线覆盖**。
+
+        上下线判断必须基于行本身的状态：被覆盖为 disabled 的工具，行状态仍是
+        active，只有据此才能区分「本来就没上线」与「本租户已下线」。
+        """
+        ...
+
+    async def is_overridden(self, tool_id: uuid.UUID, tenant_id: str) -> bool:
+        """该租户是否已对此工具设置下线覆盖。"""
+        ...
+
+    async def add_override(self, tool_id: uuid.UUID, tenant_id: str) -> None:
+        """记录租户级下线覆盖（幂等）。"""
+        ...
+
+    async def remove_override(self, tool_id: uuid.UUID, tenant_id: str) -> None:
+        """解除租户级下线覆盖（幂等）。"""
+        ...
+
     async def save(self, tool: Tool) -> None:
         """新增或更新 Tool（幂等）。"""
         ...
 
     async def list_by_names(self, names: list[str], tenant_id: str) -> list[Tool]:
         """批量按名称查询 ACTIVE 工具，用于推理前加载工具 schema。"""
+        ...
+
+    async def list(
+        self,
+        tenant_id: str,
+        *,
+        origin: ToolOrigin | None = None,
+        status: ToolStatus | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[Tool]:
+        """管理端列表：租户工具 + 平台内置工具，可按来源与状态过滤。"""
+        ...
+
+    async def count(
+        self,
+        tenant_id: str,
+        *,
+        origin: ToolOrigin | None = None,
+        status: ToolStatus | None = None,
+    ) -> int:
+        """与 :meth:`list` 相同过滤条件下的总数。"""
         ...
 
 

@@ -4,7 +4,8 @@
 不变量：
   - Tool.id 和 tenant_id 在整个生命周期内不变。
   - 已发布版本（published=True）的 schema 和 risk_level 不可修改，需通过创建新版本迭代。
-  - 禁用（DISABLED）的 Tool 不能被 AgentRevision 绑定，也不能被 AgentLoop 调用。
+  - 下线（DISABLED）的 Tool 不能被 AgentRevision 绑定，也不能被 AgentLoop 调用；
+    下线是可逆运维动作（:meth:`Tool.enable` 恢复 ACTIVE），与「删除」不同。
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ class ToolStatus(StrEnum):
     DRAFT = "draft"          # 草稿，尚未发布
     ACTIVE = "active"        # 活跃，可被 Agent 绑定和调用
     DEPRECATED = "deprecated"  # 废弃中，已绑定的 Run 可继续，新绑定拒绝
-    DISABLED = "disabled"    # 禁用终态，所有调用均拒绝
+    DISABLED = "disabled"    # 已下线，所有调用均拒绝；可通过 :meth:`Tool.enable` 恢复
 
 
 class RiskLevel(StrEnum):
@@ -32,6 +33,13 @@ class RiskLevel(StrEnum):
     MEDIUM = "medium"    # 写操作，需 PolicyEngine 校验
     HIGH = "high"        # 高风险写操作，需人工 Approval
     CRITICAL = "critical"  # 关键操作，需双重审批和审计记录
+
+
+class ToolOrigin(StrEnum):
+    """工具来源，决定状态由谁驱动、能否被租户下线。"""
+
+    BUILTIN = "builtin"    # 随代码发布的内置工具，bootstrap 幂等同步，租户不可删除
+    EXTERNAL = "external"  # 租户上传插件声明的工具，随插件安装/卸载改变可用性
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +68,9 @@ class Tool:
     metadata: dict[str, Any]
     created_at: datetime
     updated_at: datetime
+    # 来源：内置工具随代码发布、由 bootstrap 同步；外部工具由租户插件上传产生。
+    # 默认值为 EXTERNAL，让历史调用点（未显式传入）保持插件工具语义。
+    origin: ToolOrigin = ToolOrigin.EXTERNAL
 
     @classmethod
     def create(
@@ -74,6 +85,7 @@ class Tool:
         schema: ToolSchema,
         runtime_endpoint: str,
         metadata: dict[str, Any] | None = None,
+        origin: ToolOrigin = ToolOrigin.EXTERNAL,
     ) -> Tool:
         now = datetime.now(UTC)
         return cls(
@@ -90,47 +102,46 @@ class Tool:
             metadata=metadata or {},
             created_at=now,
             updated_at=now,
+            origin=origin,
+        )
+
+    def _with(self, *, status: ToolStatus) -> Tool:
+        return Tool(
+            id=self.id,
+            tenant_id=self.tenant_id,
+            name=self.name,
+            display_name=self.display_name,
+            description=self.description,
+            version=self.version,
+            status=status,
+            risk_level=self.risk_level,
+            schema=self.schema,
+            runtime_endpoint=self.runtime_endpoint,
+            metadata=self.metadata,
+            created_at=self.created_at,
+            updated_at=datetime.now(UTC),
+            origin=self.origin,
         )
 
     def publish(self) -> Tool:
         """发布 Tool，状态从 DRAFT 迁移到 ACTIVE。"""
         if self.status != ToolStatus.DRAFT:
             raise ToolStatusError(f"Tool {self.id} 当前状态为 {self.status}，无法发布")
-        return Tool(
-            id=self.id,
-            tenant_id=self.tenant_id,
-            name=self.name,
-            display_name=self.display_name,
-            description=self.description,
-            version=self.version,
-            status=ToolStatus.ACTIVE,
-            risk_level=self.risk_level,
-            schema=self.schema,
-            runtime_endpoint=self.runtime_endpoint,
-            metadata=self.metadata,
-            created_at=self.created_at,
-            updated_at=datetime.now(UTC),
-        )
+        return self._with(status=ToolStatus.ACTIVE)
 
     def disable(self) -> Tool:
-        """禁用 Tool，所有后续调用均被拒绝。"""
+        """下线 Tool：之后所有调用被拒绝，但可通过 :meth:`enable` 重新上线。"""
         if self.status == ToolStatus.DISABLED:
-            raise ToolStatusError(f"Tool {self.id} 已处于 DISABLED 终态")
-        return Tool(
-            id=self.id,
-            tenant_id=self.tenant_id,
-            name=self.name,
-            display_name=self.display_name,
-            description=self.description,
-            version=self.version,
-            status=ToolStatus.DISABLED,
-            risk_level=self.risk_level,
-            schema=self.schema,
-            runtime_endpoint=self.runtime_endpoint,
-            metadata=self.metadata,
-            created_at=self.created_at,
-            updated_at=datetime.now(UTC),
-        )
+            raise ToolStatusError(f"Tool {self.id} 已处于下线状态")
+        return self._with(status=ToolStatus.DISABLED)
+
+    def enable(self) -> Tool:
+        """重新上线 Tool：DISABLED → ACTIVE，恢复可调用。"""
+        if self.status != ToolStatus.DISABLED:
+            raise ToolStatusError(
+                f"Tool {self.id} 当前状态为 {self.status}，只有已下线的工具可以重新上线"
+            )
+        return self._with(status=ToolStatus.ACTIVE)
 
     @property
     def is_callable(self) -> bool:

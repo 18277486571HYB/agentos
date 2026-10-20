@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any
 
 from agentos.domain.errors import ConflictError, NotFoundError
 from agentos.domain.plugin import Plugin, PluginManifest, PluginStatus, PluginStatusError
-from agentos.domain.tool import RiskLevel, Tool, ToolSchema, ToolStatus
+from agentos.domain.tool import RiskLevel, Tool, ToolOrigin, ToolSchema, ToolStatus
 
 if TYPE_CHECKING:
     from agentos.domain.ports import UnitOfWork
@@ -112,8 +112,28 @@ class PluginService:
 
             await uow.plugins.save(installed)
 
-            # 把 manifest 里的每个工具写入 tool_registry
+            # 把 manifest 里的每个工具写入 tool_registry。
+            # 重装同一版本时沿用已有行的 ID 与创建时间：直接 Tool.create 会生成
+            # 新 UUID，与 UNIQUE(tenant_id, name, version) 冲突，导致重装必然失败。
             for tool_def in _parse_tools_from_manifest(installed):
+                existing = await uow.tools.get_any_by_name(tool_def.name, plugin.tenant_id)
+                if existing is not None:
+                    tool_def = Tool(
+                        id=existing.id,
+                        tenant_id=tool_def.tenant_id,
+                        name=tool_def.name,
+                        display_name=tool_def.display_name,
+                        description=tool_def.description,
+                        version=tool_def.version,
+                        status=ToolStatus.ACTIVE,
+                        risk_level=tool_def.risk_level,
+                        schema=tool_def.schema,
+                        runtime_endpoint=tool_def.runtime_endpoint,
+                        metadata=tool_def.metadata,
+                        created_at=existing.created_at,
+                        updated_at=tool_def.updated_at,
+                        origin=ToolOrigin.EXTERNAL,
+                    )
                 await uow.tools.save(tool_def)
 
             await uow.commit()
@@ -121,7 +141,7 @@ class PluginService:
         return installed
 
     async def uninstall_plugin(self, *, plugin_id: uuid.UUID, tenant_id: str) -> Plugin:
-        """卸载插件：INSTALLED → ACTIVE，工具标记 DISABLED。"""
+        """卸载插件：INSTALLED → ACTIVE，工具标记 DISABLED（下线，可重新安装恢复）。"""
         async with self._uow_factory() as uow:
             plugin = await uow.plugins.get(plugin_id, tenant_id)
             if plugin is None:
@@ -136,10 +156,13 @@ class PluginService:
 
             await uow.plugins.save(uninstalled)
 
-            # 将该插件的工具标记为 DISABLED
+            # 将该插件的工具标记为 DISABLED。用 get_any_by_name 定位任意状态，
+            # 再按 metadata.plugin_id 确认归属，避免同名工具被误伤。
             for tool_name in plugin.manifest.tools:
-                tool = await uow.tools.get_by_name(tool_name, tenant_id)
-                if tool and tool.status == ToolStatus.ACTIVE:
+                tool = await uow.tools.get_any_by_name(tool_name, tenant_id)
+                if tool is None or tool.metadata.get("plugin_id") != str(plugin.id):
+                    continue
+                if tool.status != ToolStatus.DISABLED:
                     await uow.tools.save(tool.disable())
 
             await uow.commit()
@@ -188,6 +211,8 @@ def _parse_tools_from_manifest(plugin: Plugin) -> list[Tool]:
 
     ``required_scopes`` 写进工具 metadata：执行期据此判定调用方是否具备
     插件声明的权限（见 RuntimeToolExecutor）。
+    ``origin=EXTERNAL`` 标记工具来源，管理端据此区分内置工具与插件工具。
+    ``plugin_id`` 写进 metadata：卸载时按插件精确定位工具，避免同名工具串扰。
     """
     definitions = {item["name"]: item for item in plugin.manifest.tool_definitions}
     tools = []
@@ -205,7 +230,12 @@ def _parse_tools_from_manifest(plugin: Plugin) -> list[Tool]:
                 output_schema={},
             ),
             runtime_endpoint=plugin.manifest.entry_endpoint,
-            metadata={"required_scopes": list(plugin.manifest.required_scopes)},
+            metadata={
+                "required_scopes": list(plugin.manifest.required_scopes),
+                "plugin_id": str(plugin.id),
+                "plugin_name": plugin.manifest.name,
+            },
+            origin=ToolOrigin.EXTERNAL,
         )
         # 直接发布为 ACTIVE
         tools.append(tool.publish())

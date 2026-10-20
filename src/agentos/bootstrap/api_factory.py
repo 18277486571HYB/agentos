@@ -457,6 +457,9 @@ def create_app(
     app.include_router(sessions_router.router)
     app.include_router(artifacts_router.router)
     app.include_router(plugins_router.router)
+    from agentos.interface.routes import tools as tools_router
+
+    app.include_router(tools_router.router)
     app.include_router(settings_router.router)
     from agentos.interface.routes import admin as admin_router
     from agentos.interface.routes import tenants as tenants_router

@@ -11,10 +11,11 @@ import json
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import asyncpg  # type: ignore[import-untyped]
 
-from agentos.domain.tool import RiskLevel, Tool, ToolSchema, ToolStatus
+from agentos.domain.tool import RiskLevel, Tool, ToolOrigin, ToolSchema, ToolStatus
 
 _SQL_DIR = Path(__file__).parent / "sql"
 
@@ -24,18 +25,36 @@ def _load_sql(name: str) -> str:
 
 
 _SQL_GET = _load_sql("tool_get.sql")
+_SQL_GET_RAW = _load_sql("tool_get_raw.sql")
 _SQL_GET_BY_NAME = _load_sql("tool_get_by_name.sql")
+_SQL_GET_ANY_BY_NAME = _load_sql("tool_get_any_by_name.sql")
 _SQL_LIST_BY_NAMES = _load_sql("tool_list_by_names.sql")
+_SQL_LIST = _load_sql("tool_list.sql")
+_SQL_COUNT = _load_sql("tool_count.sql")
 _SQL_UPSERT = _load_sql("tool_upsert.sql")
+_SQL_OVERRIDE_GET = _load_sql("tool_override_get.sql")
+_SQL_OVERRIDE_ADD = _load_sql("tool_override_add.sql")
+_SQL_OVERRIDE_REMOVE = _load_sql("tool_override_remove.sql")
+
+
+def _as_dict(raw: object) -> dict[str, Any]:
+    """JSONB 列在 asyncpg 下可能已解码为 dict，也可能仍是 str。"""
+    if isinstance(raw, str):
+        decoded: Any = json.loads(raw)
+        return dict(decoded) if isinstance(decoded, dict) else {}
+    if isinstance(raw, dict):
+        return {str(k): v for k, v in raw.items()}
+    return {}
+
+
+def _as_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value
 
 
 def _row_to_tool(row: asyncpg.Record) -> Tool:
-    input_schema = json.loads(row["input_schema"]) if isinstance(row["input_schema"], str) else dict(row["input_schema"])
-    output_schema = json.loads(row["output_schema"]) if isinstance(row["output_schema"], str) else dict(row["output_schema"])
-    metadata = json.loads(row["metadata"]) if isinstance(row["metadata"], str) else dict(row["metadata"])
     schema = ToolSchema(
-        input_schema=input_schema,
-        output_schema=output_schema,
+        input_schema=_as_dict(row["input_schema"]),
+        output_schema=_as_dict(row["output_schema"]),
         version=str(row["schema_version"]),
     )
     return Tool(
@@ -49,9 +68,10 @@ def _row_to_tool(row: asyncpg.Record) -> Tool:
         risk_level=RiskLevel(str(row["risk_level"])),
         schema=schema,
         runtime_endpoint=str(row["runtime_endpoint"]),
-        metadata=metadata,
-        created_at=row["created_at"].replace(tzinfo=UTC) if row["created_at"].tzinfo is None else row["created_at"],
-        updated_at=row["updated_at"].replace(tzinfo=UTC) if row["updated_at"].tzinfo is None else row["updated_at"],
+        metadata=_as_dict(row["metadata"]),
+        created_at=_as_utc(row["created_at"]),
+        updated_at=_as_utc(row["updated_at"]),
+        origin=ToolOrigin(str(row["origin"])),
     )
 
 
@@ -65,8 +85,26 @@ class PostgresToolRepository:
         row = await self._conn.fetchrow(_SQL_GET, str(tool_id), tenant_id)
         return _row_to_tool(row) if row else None
 
+    async def get_raw(self, tool_id: uuid.UUID, tenant_id: str) -> Tool | None:
+        row = await self._conn.fetchrow(_SQL_GET_RAW, str(tool_id), tenant_id)
+        return _row_to_tool(row) if row else None
+
+    async def is_overridden(self, tool_id: uuid.UUID, tenant_id: str) -> bool:
+        row = await self._conn.fetchrow(_SQL_OVERRIDE_GET, tenant_id, str(tool_id))
+        return row is not None
+
+    async def add_override(self, tool_id: uuid.UUID, tenant_id: str) -> None:
+        await self._conn.execute(_SQL_OVERRIDE_ADD, tenant_id, str(tool_id))
+
+    async def remove_override(self, tool_id: uuid.UUID, tenant_id: str) -> None:
+        await self._conn.execute(_SQL_OVERRIDE_REMOVE, tenant_id, str(tool_id))
+
     async def get_by_name(self, name: str, tenant_id: str) -> Tool | None:
         row = await self._conn.fetchrow(_SQL_GET_BY_NAME, name, tenant_id)
+        return _row_to_tool(row) if row else None
+
+    async def get_any_by_name(self, name: str, tenant_id: str) -> Tool | None:
+        row = await self._conn.fetchrow(_SQL_GET_ANY_BY_NAME, name, tenant_id)
         return _row_to_tool(row) if row else None
 
     async def save(self, tool: Tool) -> None:
@@ -87,8 +125,43 @@ class PostgresToolRepository:
             json.dumps(tool.metadata, ensure_ascii=False),
             tool.created_at,
             tool.updated_at,
+            tool.origin.value,
         )
 
     async def list_by_names(self, names: list[str], tenant_id: str) -> list[Tool]:
         rows = await self._conn.fetch(_SQL_LIST_BY_NAMES, names, tenant_id)
         return [_row_to_tool(r) for r in rows]
+
+    async def list(
+        self,
+        tenant_id: str,
+        *,
+        origin: ToolOrigin | None = None,
+        status: ToolStatus | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[Tool]:
+        rows = await self._conn.fetch(
+            _SQL_LIST,
+            tenant_id,
+            origin.value if origin is not None else None,
+            status.value if status is not None else None,
+            limit,
+            offset,
+        )
+        return [_row_to_tool(r) for r in rows]
+
+    async def count(
+        self,
+        tenant_id: str,
+        *,
+        origin: ToolOrigin | None = None,
+        status: ToolStatus | None = None,
+    ) -> int:
+        total = await self._conn.fetchval(
+            _SQL_COUNT,
+            tenant_id,
+            origin.value if origin is not None else None,
+            status.value if status is not None else None,
+        )
+        return int(total or 0)

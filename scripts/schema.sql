@@ -298,6 +298,7 @@ CREATE TABLE IF NOT EXISTS tool_registry (
     description      TEXT         NOT NULL DEFAULT '',
     version          VARCHAR(64)  NOT NULL,
     status           VARCHAR(32)  NOT NULL DEFAULT 'draft',
+    origin           VARCHAR(32)  NOT NULL DEFAULT 'external',
     risk_level       VARCHAR(32)  NOT NULL DEFAULT 'low',
     input_schema     JSONB        NOT NULL DEFAULT '{}',
     output_schema    JSONB        NOT NULL DEFAULT '{}',
@@ -306,11 +307,29 @@ CREATE TABLE IF NOT EXISTS tool_registry (
     metadata         JSONB        NOT NULL DEFAULT '{}',
     created_at       TIMESTAMPTZ  NOT NULL,
     updated_at       TIMESTAMPTZ  NOT NULL,
-    UNIQUE (tenant_id, name, version)
+    UNIQUE (tenant_id, name, version),
+    CONSTRAINT tool_registry_origin_check CHECK (origin IN ('builtin', 'external'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_tool_registry_tenant_status
     ON tool_registry (tenant_id, status);
+
+CREATE INDEX IF NOT EXISTS idx_tool_registry_tenant_origin_status
+    ON tool_registry (tenant_id, origin, status);
+
+-- ── tool_tenant_overrides（租户级下线覆盖）───────────────────────────────────
+-- 内置工具的行属 __platform__、被所有租户共享，直接改它的 status 会波及全场，
+-- 且启用 RLS 后租户也无权写。租户的下线决定因此单独落在这张表：命中即下线。
+CREATE TABLE IF NOT EXISTS tool_tenant_overrides (
+    tenant_id  VARCHAR(128) NOT NULL,
+    tool_id    UUID         NOT NULL REFERENCES tool_registry (id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, tool_id),
+    CONSTRAINT tool_tenant_overrides_tenant_check CHECK (tenant_id <> '__platform__')
+);
+
+CREATE INDEX IF NOT EXISTS idx_tool_tenant_overrides_tool
+    ON tool_tenant_overrides (tool_id);
 
 -- ── plugins ───────────────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS plugins (
@@ -414,6 +433,7 @@ ALTER TABLE usage_records       ENABLE ROW LEVEL SECURITY;
 ALTER TABLE operations          ENABLE ROW LEVEL SECURITY;
 ALTER TABLE outbox              ENABLE ROW LEVEL SECURITY;
 ALTER TABLE tool_registry       ENABLE ROW LEVEL SECURITY;
+ALTER TABLE tool_tenant_overrides ENABLE ROW LEVEL SECURITY;
 ALTER TABLE plugins             ENABLE ROW LEVEL SECURITY;
 ALTER TABLE skills              ENABLE ROW LEVEL SECURITY;
 ALTER TABLE agent_settings      ENABLE ROW LEVEL SECURITY;
@@ -428,7 +448,7 @@ BEGIN
     FOREACH t IN ARRAY ARRAY[
         'agent_runs','agent_steps','sessions','tasks','agent_events',
         'approvals','artifacts','usage_records','operations','outbox',
-        'agent_settings_audit'
+        'agent_settings_audit','tool_tenant_overrides'
     ]
     LOOP
         EXECUTE format('DROP POLICY IF EXISTS tenant_isolation ON %I', t);

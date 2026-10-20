@@ -20,7 +20,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from agentos.domain.plugin import Plugin, PluginManifest, PluginStatus
-from agentos.domain.tool import RiskLevel, Tool, ToolSchema, ToolStatus
+from agentos.domain.tool import RiskLevel, Tool, ToolOrigin, ToolSchema, ToolStatus
 from agentos.infrastructure.tools.builtin_tools import register_all_builtin_tools
 from agentos.infrastructure.tools.ops_tools import OPS_TOOLS
 
@@ -354,14 +354,19 @@ async def _ensure_plugin_installed(uow: UnitOfWork, plugin_def: dict) -> None:
 async def _ensure_tools_registered(
     uow: UnitOfWork, plugin_def: dict, version: str
 ) -> None:
-    """将插件内每个工具写入 tool_registry（幂等 upsert，schema 变化时更新）。"""
+    """将插件内每个工具写入 tool_registry（幂等 upsert，schema 变化时更新）。
+
+    用 ``get_any_by_name`` 而非 ``get_by_name``：后者只查 ACTIVE，租户下线某个
+    内置工具后会被当成「不存在」而用新 ID 重建，下线决定被静默撤销。这里
+    保留已有行的 ID 与状态，只同步 schema 与描述，上下线由租户决定。
+    """
     now = datetime.now(UTC)
     for tool_def in plugin_def["tools"]:
-        existing_tool = await uow.tools.get_by_name(tool_def["name"], "__platform__")
+        existing_tool = await uow.tools.get_any_by_name(tool_def["name"], "__platform__")
         if (
             existing_tool is not None
-            and existing_tool.status == ToolStatus.ACTIVE
             and existing_tool.schema.input_schema == tool_def.get("input_schema", {})
+            and existing_tool.description == tool_def["description"]
         ):
             continue
         schema = ToolSchema(
@@ -376,12 +381,14 @@ async def _ensure_tools_registered(
             display_name=tool_def["name"],
             description=tool_def["description"],
             version=version,
-            status=ToolStatus.ACTIVE,
+            # 保留租户的上下线决定；新工具默认上线。
+            status=existing_tool.status if existing_tool is not None else ToolStatus.ACTIVE,
             risk_level=RiskLevel.LOW,
             schema=schema,
             runtime_endpoint=plugin_def["entry_endpoint"],
             metadata={"builtin": True},
             created_at=existing_tool.created_at if existing_tool is not None else now,
             updated_at=now,
+            origin=ToolOrigin.BUILTIN,
         )
         await uow.tools.save(tool)

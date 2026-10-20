@@ -805,6 +805,86 @@ tenants 注册表在控制库；分库部署下这些端点始终作用于控制
 
 ---
 
+## 工具清单管理（0.15.0 新增）
+
+列出本租户可见的工具、查看详情，并把工具**下线**或重新**上线**。下线是运维动作而非删除：历史事件、会话配置、已发布的 AgentVersion 都不受影响，重新上线即恢复。
+
+工具来源由 `origin` 区分：
+
+| origin | 含义 | 归属租户 | 上线/下线如何落库 |
+|---|---|---|---|
+| `builtin` | 随代码发布的内置工具，bootstrap 幂等同步 | `__platform__`（所有租户共享同一行） | 写租户级覆盖 `tool_tenant_overrides`，只影响本租户 |
+| `external` | 租户上传插件声明的工具 | 租户自己 | 直接改行状态；插件卸载时自动置为 `disabled` |
+
+内置工具的共享性决定了它的下线语义：**一个租户下线内置工具，不会影响其它租户**（单库部署与分库部署都一样）。反过来，平台若把某内置工具的行状态置为 `disabled`，租户无法通过上线接口重新打开——避免绕过平台统一管控。该情况返回 409。
+
+### GET /v1/tools — 列出工具
+
+**查询参数**
+
+| 参数 | 类型 | 默认 | 说明 |
+|---|---|---|---|
+| `origin` | string | — | `builtin` / `external`；非法值 400 |
+| `status` | string | — | `draft` / `active` / `deprecated` / `disabled`；非法值 400 |
+| `limit` | int | 50 | 1–200 |
+| `offset` | int | 0 | ≥0 |
+
+**响应**
+
+```json
+{
+  "items": [
+    {
+      "id": "3f1c…",
+      "name": "document.chunk_text",
+      "display_name": "document.chunk_text",
+      "description": "将长文本切分为带重叠的片段",
+      "version": "1.0.0",
+      "status": "active",
+      "origin": "builtin",
+      "risk_level": "low",
+      "runtime_endpoint": "inprocess://document",
+      "owner_tenant_id": "__platform__",
+      "input_schema": {"type": "object", "properties": {"text": {"type": "string"}}},
+      "required_scopes": [],
+      "available": true,
+      "created_at": "2026-10-20T03:00:00+00:00",
+      "updated_at": "2026-10-20T03:00:00+00:00"
+    }
+  ],
+  "total": 21
+}
+```
+
+`status` 是叠加本租户下线覆盖后的**有效状态**；`available` 即 `status == "active"`，两者与模型侧能否注入该工具一致。`owner_tenant_id` 仍是行的真实归属，所以内置工具恒为 `__platform__`，即使本租户已把它下线。
+
+### GET /v1/tools/{tool_id} — 工具详情
+
+返回单个工具，字段同上。不存在或不属于本租户（也不是平台内置）返回 404。
+
+### POST /v1/tools/{tool_id}/disable — 下线
+
+下线后该工具不再进入模型的工具列表，执行期调用也按「不存在」拒绝。返回下线后的工具对象（`status="disabled"`、`available=false`）。
+
+| HTTP | 触发条件 |
+|---|---|
+| 200 | 下线成功 |
+| 404 | 工具不存在或不可见 |
+| 409 | 该工具已处于下线状态（重复下线） |
+
+### POST /v1/tools/{tool_id}/enable — 重新上线
+
+内置工具删除本租户的覆盖行；插件工具把行状态改回 `active`。返回上线后的工具对象。
+
+| HTTP | 触发条件 |
+|---|---|
+| 200 | 上线成功 |
+| 404 | 工具不存在或不可见 |
+| 409 | 该工具当前未被本租户下线（重复上线），或平台已全局下线该内置工具 |
+
+
+---
+
 ## 接口变更记录
 
 | 版本 | 日期 | 变更说明 |
@@ -828,3 +908,4 @@ tenants 注册表在控制库；分库部署下这些端点始终作用于控制
 | 0.12.2 | 2026-10-19 | `event: delta` 实时增量中继从 Redis 迁到 RabbitMQ topic 交换机 `agentos.stream`（帧不持久化、订阅端排他队列自动删除）。Redis 在本项目是可选件，宕机曾导致流式静默退化为 15 秒轮询；RabbitMQ 是任务执行硬依赖，中继改挂其后流式不再被可选组件阻断。接口帧格式不变 |
 | 0.13.0 | 2026-10-19 | 基座排障两条入口：内置插件 `com.chatmov.builtin.ops` 提供 `ops.list_sessions` / `ops.list_tasks` / `ops.list_failed_tasks` / `ops.list_runs` / `ops.list_events` / `ops.get_event` 六个只读工具（租户取自调用上下文）；新增 `POST /v1/mcp`（MCP Streamable HTTP，无状态），以平台管理员令牌 + `X-AgentOS-Tenant` 头暴露同一组工具（租户只来自请求头，参数不可指定）。两条入口共用 `application/observability_service.py`，分页与时间参数口径一致。`mcp` 为可选依赖（`pip install -e ".[mcp]"`），未安装则端点不注册 |
 | 0.14.0 | 2026-10-20 | 排障与工具链收口。① 新增内置工具 `ops.get_usage_summary`（`since` / `model_limit`），直接聚合 `usage_records` 返回 token、费用与按模型明细，未取到权威费用的调用计入 `unresolved_cost_records` 而非按 0 处理；`ops.*` 共七个。② MCP 新增**租户自助模式**：持 `agentos.observability.read` 的租户机器令牌读自己租户数据，无需 `X-AgentOS-Tenant`；携带该头一律 403（数据范围固定为令牌租户）。平台管理员模式不变。③ 机器令牌身份 claim 对齐：AgentOS 读 `is_machine`，chat-auth 的 `machineTokenCustomizer` 已写入该 claim（此前仅靠 `app_id` 推断）。④ JWKS 密钥轮换自愈：验证时命中未知 `kid` 会强制重取一次 JWKS 再验，消除轮换窗口（缓存 TTL 内）内全部合法令牌被拒的问题。⑤ 外部 `grpc://` 插件工具现在真正可执行：Worker 装配 `RuntimeToolExecutor` + `GrpcChannelManager`，此前恒用 `InProcessToolExecutor`。⑥ 上传插件的 `tool_definitions` 不再丢弃 `input_schema`/`output_schema`，模型可见真实参数结构。⑦ 工具 `required_scopes` 在调用期强制校验（缺失即 `ToolAuthorizationError`），上传插件工具不再硬编码低风险等级。 |
+| 0.15.0 | 2026-10-20 | 工具清单管理：新增 `GET /v1/tools`（按 `origin`/`status` 过滤、分页）、`GET /v1/tools/{id}`、`POST /v1/tools/{id}/disable`、`POST /v1/tools/{id}/enable`。工具新增 `origin` 字段区分 `builtin`（随代码发布、行属 `__platform__`、所有租户共享）与 `external`（租户上传插件声明）。`ToolStatus.DISABLED` 由终态改为可逆（`Tool.enable` 恢复 `active`）。租户下线内置工具落在新表 `tool_tenant_overrides`（迁移 0012），只影响本租户且不改共享行；平台全局下线后租户不能单方面恢复（409）。工具列表与 `status` 过滤均返回叠加覆盖后的有效状态，`required_scopes` 一并返回 |
