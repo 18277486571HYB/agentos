@@ -14,7 +14,7 @@ import time
 from typing import Any
 
 import jwt
-from jwt import PyJWKClient, PyJWKClientConnectionError
+from jwt import PyJWKClient, PyJWKClientConnectionError, PyJWKClientError
 
 from agentos.security.ports import AuthenticationError, Principal
 
@@ -95,6 +95,11 @@ class JwtVerifier:
             raise AuthenticationError("Token issuer 不匹配") from exc
         except jwt.DecodeError as exc:
             raise AuthenticationError("Token 格式无效") from exc
+        except PyJWKClientError:
+            # 本地缓存的 JWKS 里没有令牌的 kid：签发方可能刚轮换密钥。强制重取
+            # 一次再验，避免轮换窗口内（缓存 TTL 内）拒绝全部合法请求。
+            # 必须排在 jwt.PyJWTError 之前——PyJWKClientError 是它的子类。
+            payload = await self._retry_after_force_refresh(token)
         except jwt.PyJWTError as exc:
             raise AuthenticationError("Token 验证失败") from exc
 
@@ -112,16 +117,37 @@ class JwtVerifier:
             # double-check
             if time.monotonic() - self._last_refresh < self._cache_ttl:
                 return
-            try:
-                # PyJWKClient.fetch_data 是同步调用，在线程池中执行
-                loop = asyncio.get_running_loop()
-                await loop.run_in_executor(None, self._jwks_client.fetch_data)
-                self._last_refresh = time.monotonic()
-            except Exception:
-                LOGGER.warning("JWKS 刷新失败", exc_info=True)
-                # 若从未成功刷新则 fail closed（last_refresh 仍为 0）
-                if self._last_refresh == 0.0:
-                    raise
+            await self._refresh_locked()
+
+    async def _retry_after_force_refresh(self, token: str) -> dict[str, Any]:
+        """遇到未知 kid 时强制重取 JWKS 再验一次，拿到解码后的 payload。"""
+        async with self._refresh_lock:
+            await self._refresh_locked()
+        try:
+            signing_key = self._jwks_client.get_signing_key_from_jwt(token)
+            return jwt.decode(
+                token,
+                signing_key.key,
+                algorithms=["RS256", "ES256"],
+                issuer=self._issuer,
+                audience=self._audience,
+                options={"require": ["exp", "iat", "sub", "iss", "aud"]},
+            )
+        except (jwt.PyJWTError, PyJWKClientError) as exc:
+            raise AuthenticationError("Token 验证失败") from exc
+
+    async def _refresh_locked(self) -> None:
+        """调用方须已持有刷新锁；失败时按「从未成功过则 fail closed」处理。"""
+        try:
+            # PyJWKClient.fetch_data 是同步调用，在线程池中执行
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(None, self._jwks_client.fetch_data)
+            self._last_refresh = time.monotonic()
+        except Exception:
+            LOGGER.warning("JWKS 刷新失败", exc_info=True)
+            # 若从未成功刷新则 fail closed（last_refresh 仍为 0）
+            if self._last_refresh == 0.0:
+                raise
 
 
 def _extract_principal(payload: dict[str, Any]) -> Principal:
@@ -130,8 +156,11 @@ def _extract_principal(payload: dict[str, Any]) -> Principal:
     sub 字段格式：{tenant_id}:{user_id}（用户令牌）或仅含 app_id（机器令牌）。
     """
     sub: str = payload["sub"]
-    is_machine: bool = bool(payload.get(_CLAIM_IS_MACHINE, False))
     app_id: str | None = payload.get(_CLAIM_APP_ID)
+    # chat-auth 的机器令牌（client_credentials）目前只写 app_id/credential_id，
+    # 不写 is_machine；因此 app_id 存在即视为机器令牌。等签发侧补上该 claim 后，
+    # 两者取或，行为不变。
+    is_machine: bool = bool(payload.get(_CLAIM_IS_MACHINE, False)) or bool(app_id)
     scopes = _extract_scopes(payload)
 
     # tenant_id 可从独立 claim 或 sub 前缀获取

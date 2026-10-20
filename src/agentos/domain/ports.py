@@ -32,7 +32,7 @@ from agentos.domain.session import Session
 from agentos.domain.task import RecoveryClaim, Task, TaskStatus
 from agentos.domain.tenant import Tenant
 from agentos.domain.tool import Tool
-from agentos.domain.usage import CostReconciliationItem, UsageRecord
+from agentos.domain.usage import CostReconciliationItem, UsageRecord, UsageSummary
 
 # ──────────────────────────────────────────────
 # 基础工具 Port
@@ -338,6 +338,16 @@ class UsageRepository(Protocol):
         self, *, limit: int, window_seconds: float
     ) -> list[CostReconciliationItem]:
         """列出「对账窗口已过、仍无权威费用」的调用，供写入放弃标记收敛账本。"""
+        ...
+
+    async def summarize_usage(
+        self,
+        tenant_id: str,
+        *,
+        since: datetime,
+        model_limit: int = 10,
+    ) -> UsageSummary:
+        """聚合租户在时间窗口内的 token / 工具调用 / 费用，并给出按模型明细。"""
         ...
 
 

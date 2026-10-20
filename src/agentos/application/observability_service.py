@@ -14,10 +14,12 @@ from __future__ import annotations
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractContextManager
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from agentos.application.observability_queries import (
     clamp_limit,
+    clamp_model_limit,
     clamp_offset,
     clamp_payload_chars,
     format_event_detail,
@@ -26,6 +28,7 @@ from agentos.application.observability_queries import (
     format_sessions_page,
     format_tasks_page,
     format_time,
+    format_usage_summary,
     parse_time_bound,
 )
 from agentos.domain.admin_view import AdminPageView, AdminTaskSummary
@@ -178,6 +181,23 @@ class ObservabilityQueries:
                 )
         return format_runs_page(page, offset=offset)
 
+    async def get_usage_summary(self, tenant_id: str, args: dict[str, Any]) -> str:
+        """租户用量总账：token、工具调用、已确认费用与按模型明细。
+
+        ``since`` 缺省为最近 24 小时；无法解析的相对/绝对时间同样回落 24h，
+        因为「汇总最近一天」是最常见的意图，报错反而不如给一个明确窗口。
+        """
+        since = parse_time_bound(args.get("since"))
+        if since is None:
+            since = datetime.now(UTC) - timedelta(hours=24)
+        model_limit = clamp_model_limit(args.get("model_limit"))
+        with self._scope(tenant_id):
+            async with self._uow_factory() as uow:
+                summary = await uow.usage.summarize_usage(
+                    tenant_id, since=since, model_limit=model_limit
+                )
+        return format_usage_summary(summary)
+
 
 # 工具名 → 处理方法名。内置工具与 MCP 都按这个名字分派。
 OPS_HANDLERS = {
@@ -187,6 +207,7 @@ OPS_HANDLERS = {
     "ops.list_failed_tasks": "list_failed_tasks",
     "ops.list_sessions": "list_sessions",
     "ops.list_runs": "list_runs",
+    "ops.get_usage_summary": "get_usage_summary",
 }
 
 

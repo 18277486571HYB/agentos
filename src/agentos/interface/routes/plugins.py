@@ -29,6 +29,10 @@ class ToolDefinitionInput(BaseModel):
     name: str
     description: str = ""
     input_schema: dict[str, Any] = Field(default_factory=dict)
+    risk_level: str = Field(
+        default="low",
+        description="工具风险等级：low / medium / high / critical；非法值回落 low",
+    )
 
 
 class UploadPluginRequest(BaseModel):

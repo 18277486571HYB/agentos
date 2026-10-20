@@ -20,6 +20,7 @@ from agentos.security.auth_context import (
     build_auth_context,
     extract_bearer_token,
 )
+from agentos.security.chat_auth import TenantContextFactory, _parse_permissions
 from agentos.security.ports import (
     AppIdentity,
     AuthenticationError,
@@ -30,7 +31,6 @@ from agentos.security.ports import (
     ResourceAuthorization,
     TenantContext,
 )
-from agentos.security.chat_auth import TenantContextFactory, _parse_permissions
 
 
 class _TestTokenVerifier:
@@ -79,8 +79,14 @@ def test_principal_machine_flag() -> None:
 
 
 def test_platform_permission_allow_deny() -> None:
-    allow = PlatformPermission(code="agentos.run.create", app_id="agentos", group_name="run", effect=PermissionEffect.ALLOW)
-    deny = PlatformPermission(code="agentos.run.delete", app_id="agentos", group_name="run", effect=PermissionEffect.DENY)
+    allow = PlatformPermission(
+        code="agentos.run.create", app_id="agentos", group_name="run",
+        effect=PermissionEffect.ALLOW,
+    )
+    deny = PlatformPermission(
+        code="agentos.run.delete", app_id="agentos", group_name="run",
+        effect=PermissionEffect.DENY,
+    )
     assert allow.effect == PermissionEffect.ALLOW
     assert deny.effect == PermissionEffect.DENY
 
@@ -262,8 +268,10 @@ def test_tenant_context_factory_whitespace_tenant_id_fails() -> None:
 def test_parse_permissions_normal() -> None:
     data = {
         "items": [
-            {"code": "agentos.run.create", "app_id": "agentos", "group_name": "run", "effect": "allow"},
-            {"code": "agentos.run.delete", "app_id": "agentos", "group_name": "run", "effect": "deny"},
+            {"code": "agentos.run.create", "app_id": "agentos",
+             "group_name": "run", "effect": "allow"},
+            {"code": "agentos.run.delete", "app_id": "agentos",
+             "group_name": "run", "effect": "deny"},
         ]
     }
     perms = _parse_permissions(data)
@@ -291,3 +299,75 @@ def test_parse_permissions_skips_items_without_code() -> None:
 def test_parse_permissions_skips_non_dict_items() -> None:
     data = {"items": ["bad", None, 42]}
     assert _parse_permissions(data) == []
+
+
+# ──────────────────────────────────────────────
+# JwtVerifier：签发方轮换密钥后的恢复路径
+# ──────────────────────────────────────────────
+
+
+class _FlakyJwksClient:
+    """模拟 JWKS 本地缓存里没有新 kid 的窗口：首次取钥失败，刷新后成功。"""
+
+    def __init__(self, signing_key: object) -> None:
+        self._signing_key = signing_key
+        self.fetch_calls = 0
+        self.key_calls = 0
+
+    def fetch_data(self) -> dict[str, object]:
+        self.fetch_calls += 1
+        return {}
+
+    def get_signing_key_from_jwt(self, token: str) -> object:
+        del token
+        self.key_calls += 1
+        # 强制刷新之前，本地缓存里没有新 kid
+        if self.fetch_calls < 1:
+            from jwt import PyJWKClientError
+
+            raise PyJWKClientError('Unable to find a signing key that matches: "rotated"')
+        return type("Key", (), {"key": self._signing_key})()
+
+
+@pytest.mark.asyncio
+async def test_jwt_verifier_refreshes_jwks_on_unknown_kid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """签发方轮换密钥后，未命中缓存的 kid 应触发一次强制刷新并可验证通过。"""
+    import jwt as pyjwt
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from agentos.security import jwt_verifier as module
+
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    client = _FlakyJwksClient(private_key.public_key())
+
+    verifier = module.JwtVerifier(
+        jwks_url="http://127.0.0.1:9/jwks.json",
+        issuer="http://issuer.test",
+        audience="aud-test",
+        cache_ttl_seconds=3600,
+    )
+    verifier._jwks_client = client  # type: ignore[assignment]
+    verifier._last_refresh = float("inf")  # 跳过 TTL 内的自动刷新，只走恢复路径
+
+    token = pyjwt.encode(
+        {
+            "sub": "tenant-a:user-1",
+            "tenant_id": "tenant-a",
+            "iss": "http://issuer.test",
+            "aud": "aud-test",
+            "iat": 1,
+            "exp": 4102444800,
+        },
+        private_key,
+        algorithm="RS256",
+        headers={"kid": "rotated"},
+    )
+
+    principal = await verifier.verify(token)
+
+    assert principal.tenant_id == "tenant-a"
+    # 存在独立 tenant_id 声明时，user_id 取 user_id 声明，缺省回落到 sub
+    assert principal.user_id == "tenant-a:user-1"
+    assert client.fetch_calls == 1, "未命中 kid 时应强制刷新一次 JWKS"

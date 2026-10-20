@@ -291,6 +291,7 @@ class TaskLoopRunner:
         lease_worker_id: str | None = None,
         fencing_token: int | None = None,
         attachments: list[InlineAttachment] | None = None,
+        principal_scopes: frozenset[str] | None = None,
     ) -> LoopResult:
         """执行一个完整 Task 的 Agent Loop，返回执行结果。
 
@@ -299,6 +300,9 @@ class TaskLoopRunner:
 
         ``attachments`` 是随任务消息内联传入的附件，只在本次执行的内存中存在；
         工具按 ID 读取字节，任务结束即释放，不落库不落盘。
+
+        ``principal_scopes`` 是提交者令牌的权限集合；None 表示不校验，
+        非 None 时插件工具声明的 required_scopes 必须为其子集。
         """
         if lease_check is not None:
             await lease_check()
@@ -402,6 +406,7 @@ class TaskLoopRunner:
                         lease_worker_id=lease_worker_id,
                         fencing_token=fencing_token,
                         attachments=attachments,
+                        principal_scopes=principal_scopes,
                     )
                     # 工具恢复不是一次新的模型推理，不消耗 max_steps。
                     # 下一轮必须重新构建上下文，确认 assistant/tool 配对已完整。
@@ -565,6 +570,7 @@ class TaskLoopRunner:
                     lease_worker_id=lease_worker_id,
                     fencing_token=fencing_token,
                     attachments=attachments,
+                    principal_scopes=principal_scopes,
                 )
 
             else:
@@ -1139,6 +1145,7 @@ class TaskLoopRunner:
         lease_worker_id: str | None = None,
         fencing_token: int | None = None,
         attachments: list[InlineAttachment] | None = None,
+        principal_scopes: frozenset[str] | None = None,
     ) -> None:
         """并发执行所有工具调用，每次调用前写 Operation PENDING，完成后更新终态。"""
         completed_ids = completed_tool_call_ids or set()
@@ -1163,6 +1170,7 @@ class TaskLoopRunner:
                 lease_worker_id=lease_worker_id,
                 fencing_token=fencing_token,
                 attachments=attachments,
+                principal_scopes=principal_scopes,
             )
             for index, tc in enumerate(tool_calls)
             if tc.id not in completed_ids
@@ -1187,6 +1195,7 @@ class TaskLoopRunner:
         lease_worker_id: str | None = None,
         fencing_token: int | None = None,
         attachments: list[InlineAttachment] | None = None,
+        principal_scopes: frozenset[str] | None = None,
     ) -> None:
         """执行单个工具调用并持久化 Operation 和 TOOL_RESULT 事件。"""
         operation_id = str(uuid.uuid4())
@@ -1235,6 +1244,7 @@ class TaskLoopRunner:
                     session_id=str(session_id),
                     task_id=str(task_id),
                     attachments=attachments,
+                    principal_scopes=principal_scopes,
                 ),
                 cancel_event,
             )

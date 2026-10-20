@@ -26,6 +26,7 @@ from agentos.domain.admin_view import (
     AdminTaskSummary,
 )
 from agentos.domain.event import AgentEvent
+from agentos.domain.usage import UsageSummary
 
 # 列表默认与上限：MCP / 工具调用一次最多拖 50 行，避免把租户库整表塞进模型上下文。
 DEFAULT_LIST_LIMIT = 20
@@ -62,6 +63,15 @@ def clamp_payload_chars(value: Any) -> int:
     except (TypeError, ValueError):
         return DEFAULT_EVENT_PAYLOAD_CHARS
     return max(200, min(parsed, MAX_EVENT_PAYLOAD_CHARS))
+
+
+def clamp_model_limit(value: Any, *, default: int = 10) -> int:
+    """按模型明细条数：默认 10，上限 20，避免把整张模型表塞进上下文。"""
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(1, min(parsed, 20))
 
 
 def parse_time_bound(value: Any, *, now: datetime | None = None) -> datetime | None:
@@ -214,6 +224,42 @@ def format_runs_page(page: AdminPageView[AdminRunSummary], *, offset: int) -> st
         if item.metadata:
             lines.append(f"    metadata: {_truncate(metadata, 512)}")
     return "\n".join(lines) + _page_footer(page, offset=offset)
+
+
+def format_usage_summary(summary: UsageSummary) -> str:
+    """用量总账：token / 工具调用 / 费用，并给出按模型的费用明细。
+
+    费用口径写进结果：只累加已由成本对账确认的 ``llm_cost``；窗口内仍未
+    取到费用的调用单独计数，提示金额可能偏低。
+    """
+    header = [
+        f"用量汇总（租户 {summary.tenant_id}，自 {format_time(summary.since)}）：",
+        f"  输入 token: {summary.input_tokens}",
+        f"  输出 token: {summary.output_tokens}",
+        f"  合计 token: {summary.total_tokens}",
+        f"  工具调用: {summary.tool_calls}",
+        f"  费用: {summary.cost_micro_usd} 微美元（≈ {summary.cost_usd:.6f} 美元，"
+        f"已确认 {summary.cost_records} 笔）",
+        f"  涉及模型: {summary.model_count} 个；明细记录 {summary.record_count} 条",
+    ]
+    if summary.unresolved_cost_records:
+        header.append(
+            f"  注意: {summary.unresolved_cost_records} 笔调用尚未取到权威费用，"
+            "上述金额可能偏低（可在事件流中查看 usage_cost_unresolved）。"
+        )
+    if not summary.models:
+        return "\n".join(header) + "\n\n无模型级明细（窗口内没有带 model_id 的用量）。"
+    lines = list(header)
+    lines.append("\n按模型（费用倒序）：")
+    for index, item in enumerate(summary.models, start=1):
+        lines.append(
+            f"[{index}] model={item.model_id} input={item.input_tokens} "
+            f"output={item.output_tokens} total={item.total_tokens} "
+            f"cost_micro_usd={item.cost_micro_usd}"
+        )
+        if item.unresolved_cost_records:
+            lines.append(f"    未确认费用: {item.unresolved_cost_records} 笔")
+    return "\n".join(lines)
 
 
 # 空结果提示：模型第一次查询没命中时，最常见的下一步是换个过滤条件，

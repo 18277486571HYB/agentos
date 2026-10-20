@@ -7,7 +7,8 @@
 
 规则：
 - 只依赖 domain 实体和 UnitOfWork Port。
-- 安装时自动把 manifest 里声明的每个工具写入 tool_registry，runtime_endpoint 来自 manifest.entry_endpoint。
+- 安装时自动把 manifest 里声明的每个工具写入 tool_registry，
+  runtime_endpoint 来自 manifest.entry_endpoint。
 - 内置插件 tenant_id = '__platform__'，基座启动时自动预装，不可卸载。
 """
 
@@ -17,7 +18,7 @@ import hashlib
 import json
 import uuid
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from agentos.domain.errors import ConflictError, NotFoundError
 from agentos.domain.plugin import Plugin, PluginManifest, PluginStatus, PluginStatusError
@@ -30,7 +31,7 @@ if TYPE_CHECKING:
 class PluginService:
     """插件生命周期管理：上传、安装、卸载、列表。"""
 
-    def __init__(self, uow_factory: Callable[[], "UnitOfWork"]) -> None:
+    def __init__(self, uow_factory: Callable[[], UnitOfWork]) -> None:
         self._uow_factory = uow_factory
 
     async def upload_plugin(
@@ -41,21 +42,24 @@ class PluginService:
         display_name: str,
         version: str,
         description: str,
-        tools: list[dict],
+        tools: list[dict[str, Any]],
         required_scopes: list[str],
         entry_endpoint: str,
-        metadata: dict | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> Plugin:
         """上传插件 manifest，直接进入 ACTIVE 状态（无审核流程）。
 
-        tools 格式：[{"name": "doc.read", "description": "...", "input_schema": {...}}]
+        tools 格式：[{"name", "description", "input_schema", "risk_level"}]。
+        完整定义随 manifest 落库（``tool_definitions``），安装时才能还原出
+        带参数 schema 的 Tool；只存工具名会让模型拿不到参数定义。
         """
-        # 计算 manifest_hash
+        tool_definitions = [_normalize_tool_definition(item) for item in tools]
+        # 计算 manifest_hash：包含完整工具定义，工具 schema 变更必须换版本
         manifest_data = json.dumps(
             {
                 "name": manifest_name,
                 "version": version,
-                "tools": tools,
+                "tools": tool_definitions,
                 "entry_endpoint": entry_endpoint,
             },
             sort_keys=True,
@@ -67,14 +71,19 @@ class PluginService:
             display_name=display_name,
             version=version,
             description=description,
-            tools=[t["name"] for t in tools],
+            tools=[item["name"] for item in tool_definitions],
             required_scopes=required_scopes,
             entry_endpoint=entry_endpoint,
             manifest_hash=manifest_hash,
+            tool_definitions=tuple(tool_definitions),
         )
 
         # 直接 ACTIVE，跳过审核，使用专用工厂方法
-        plugin = Plugin.create_active(tenant_id=tenant_id, manifest=manifest, metadata=metadata or {})
+        plugin = Plugin.create_active(
+            tenant_id=tenant_id,
+            manifest=manifest,
+            metadata=metadata or {},
+        )
 
         async with self._uow_factory() as uow:
             existing = await uow.plugins.get_by_name_version(
@@ -156,19 +165,47 @@ class PluginService:
         return plugin
 
 
+def _normalize_tool_definition(raw: dict[str, Any]) -> dict[str, Any]:
+    """规范化上传的工具定义：只保留受支持字段，风险等级收敛到合法枚举。"""
+    return {
+        "name": str(raw["name"]),
+        "description": str(raw.get("description") or ""),
+        "input_schema": raw.get("input_schema") or {},
+        "risk_level": _normalize_risk_level(raw.get("risk_level")),
+    }
+
+
+def _normalize_risk_level(raw: object) -> str:
+    """未知风险等级回落 LOW；插件声明非法值时不应让整个上传失败。"""
+    try:
+        return RiskLevel(str(raw)).value
+    except ValueError:
+        return RiskLevel.LOW.value
+
+
 def _parse_tools_from_manifest(plugin: Plugin) -> list[Tool]:
-    """从 Plugin manifest 构建 Tool 实体列表，供写入 tool_registry。"""
+    """从 Plugin manifest 构建 Tool 实体列表，供写入 tool_registry。
+
+    ``required_scopes`` 写进工具 metadata：执行期据此判定调用方是否具备
+    插件声明的权限（见 RuntimeToolExecutor）。
+    """
+    definitions = {item["name"]: item for item in plugin.manifest.tool_definitions}
     tools = []
     for tool_name in plugin.manifest.tools:
+        definition = definitions.get(tool_name, {})
         tool = Tool.create(
             tenant_id=plugin.tenant_id,
             name=tool_name,
             display_name=tool_name,
-            description=f"由插件 {plugin.manifest.name} 提供",
+            description=str(definition.get("description") or f"由插件 {plugin.manifest.name} 提供"),
             version=plugin.manifest.version,
-            risk_level=RiskLevel.LOW,
-            schema=ToolSchema(input_schema={}, output_schema={}),
+            risk_level=RiskLevel(_normalize_risk_level(definition.get("risk_level"))),
+            schema=ToolSchema(
+                input_schema=definition.get("input_schema") or {},
+                output_schema={},
+            ),
             runtime_endpoint=plugin.manifest.entry_endpoint,
+            metadata={"required_scopes": list(plugin.manifest.required_scopes)},
         )
         # 直接发布为 ACTIVE
         tools.append(tool.publish())

@@ -37,12 +37,16 @@ class TaskApplicationService:
         session_id: uuid.UUID,
         input_message: str,
         attachments: list[InlineAttachment] | None = None,
+        principal_scopes: frozenset[str] | None = None,
     ) -> Task:
         """向 Session 提交一条 Task；Session 须处于 IDLE 状态。
 
         创建 Task 后同步写入 TASK_CREATED 事件和 SESSION_RUNNING 状态变更，
         三者在同一事务内提交，保证一致性。附件字节随执行消息内联传递给 Worker，
         AgentOS 不持久化附件：事件里的附件清单只含文件名与大小，供前端展示。
+
+        ``principal_scopes`` 是提交者令牌的权限集合，随消息传给 Worker，
+        用于校验插件工具声明的 required_scopes；None 表示不校验。
         """
         async with self._uow as uow:
             session = await uow.sessions.get_for_update(session_id, tenant_id)
@@ -57,6 +61,13 @@ class TaskApplicationService:
                 tenant_id=tenant_id,
                 session_id=session_id,
                 input_message=input_message,
+                # 随 Task 持久化提交者权限，恢复重投时仍按同一份权限执行；
+                # 键名与 TaskMessage payload 保持一致，见 TaskHandler._handle_recover。
+                metadata=(
+                    {"principal_scopes": sorted(principal_scopes)}
+                    if principal_scopes is not None
+                    else None
+                ),
             )
             await uow.tasks.save(task)
 
@@ -114,6 +125,9 @@ class TaskApplicationService:
                     for a in inline_attachments
                 ]
                 or None,
+                principal_scopes=(
+                    sorted(principal_scopes) if principal_scopes is not None else None
+                ),
             )
             await uow.outbox.publish(
                 topic="agentos.tasks",

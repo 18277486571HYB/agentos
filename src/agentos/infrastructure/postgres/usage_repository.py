@@ -15,7 +15,12 @@ from pathlib import Path
 
 import asyncpg  # type: ignore[import-untyped]
 
-from agentos.domain.usage import CostReconciliationItem, UsageRecord
+from agentos.domain.usage import (
+    CostReconciliationItem,
+    UsageModelSummary,
+    UsageRecord,
+    UsageSummary,
+)
 
 _SQL_DIR = Path(__file__).parent / "sql"
 
@@ -27,6 +32,8 @@ def _load_sql(name: str) -> str:
 _SQL_INSERT = _load_sql("usage_insert.sql")
 _SQL_SUM_TOKENS = _load_sql("usage_sum_tokens.sql")
 _SQL_SUM_TOOL_CALLS = _load_sql("usage_sum_tool_calls.sql")
+_SQL_SUMMARY = _load_sql("usage_summary.sql")
+_SQL_SUMMARY_BY_MODEL = _load_sql("usage_summary_by_model.sql")
 _SQL_COST_PENDING = _load_sql("usage_cost_pending.sql")
 _SQL_COST_EXPIRED = _load_sql("usage_cost_expired.sql")
 _SQL_IDEMPOTENCY_CLAIM = _load_sql("usage_idempotency_claim.sql")
@@ -101,6 +108,54 @@ class PostgresUsageRepository:
         """列出「已结算 token、对账窗口内、尚未写入费用终态」的模型调用。"""
         rows = await self._conn.fetch(_SQL_COST_PENDING, limit, window_seconds)
         return self._to_items(rows)
+
+    async def summarize_usage(
+        self,
+        tenant_id: str,
+        *,
+        since: datetime,
+        model_limit: int = 10,
+    ) -> UsageSummary:
+        """聚合租户在时间窗口内的用量总账，并返回按费用倒序的模型明细。"""
+        row = await self._conn.fetchrow(_SQL_SUMMARY, tenant_id, since)
+        model_rows = await self._conn.fetch(_SQL_SUMMARY_BY_MODEL, tenant_id, since, model_limit)
+        models = tuple(
+            UsageModelSummary(
+                model_id=str(item["model_id"]),
+                input_tokens=int(item["input_tokens"]),
+                output_tokens=int(item["output_tokens"]),
+                cost_micro_usd=int(item["cost_micro_usd"]),
+                unresolved_cost_records=int(item["unresolved_cost_records"]),
+            )
+            for item in model_rows
+        )
+        if row is None:
+            return UsageSummary(
+                tenant_id=tenant_id,
+                since=since,
+                input_tokens=0,
+                output_tokens=0,
+                tool_calls=0,
+                cost_micro_usd=0,
+                cost_records=0,
+                unresolved_cost_records=0,
+                record_count=0,
+                model_count=0,
+                models=models,
+            )
+        return UsageSummary(
+            tenant_id=tenant_id,
+            since=since,
+            input_tokens=int(row["input_tokens"]),
+            output_tokens=int(row["output_tokens"]),
+            tool_calls=int(row["tool_calls"]),
+            cost_micro_usd=int(row["cost_micro_usd"]),
+            cost_records=int(row["cost_records"]),
+            unresolved_cost_records=int(row["unresolved_cost_records"]),
+            record_count=int(row["record_count"]),
+            model_count=int(row["model_count"]),
+            models=models,
+        )
 
     async def list_expired_cost(
         self, *, limit: int, window_seconds: float

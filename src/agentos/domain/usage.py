@@ -118,3 +118,47 @@ class CostReconciliationItem:
     output_tokens: int
     total_tokens: int
     request_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class UsageModelSummary:
+    """某一模型在统计窗口内的用量与费用聚合。"""
+
+    model_id: str
+    input_tokens: int
+    output_tokens: int
+    cost_micro_usd: int
+    unresolved_cost_records: int
+
+    @property
+    def total_tokens(self) -> int:
+        return self.input_tokens + self.output_tokens
+
+
+@dataclass(frozen=True, slots=True)
+class UsageSummary:
+    """租户在统计窗口内的用量总账，供 ops.get_usage_summary 与内部查询使用。
+
+    ``cost_micro_usd`` 只统计已由成本对账确认权威费用的调用；
+    ``unresolved_cost_records`` 是窗口内仍未取到费用的调用数，提示金额可能偏低。
+    """
+
+    tenant_id: str
+    since: datetime
+    input_tokens: int
+    output_tokens: int
+    tool_calls: int
+    cost_micro_usd: int
+    cost_records: int
+    unresolved_cost_records: int
+    record_count: int
+    model_count: int
+    models: tuple[UsageModelSummary, ...] = ()
+
+    @property
+    def total_tokens(self) -> int:
+        return self.input_tokens + self.output_tokens
+
+    @property
+    def cost_usd(self) -> float:
+        return self.cost_micro_usd / 1_000_000

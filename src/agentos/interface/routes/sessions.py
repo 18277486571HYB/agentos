@@ -331,6 +331,7 @@ async def submit_task(
             session_id=session_id,
             input_message=text or "请分析这些文档",
             attachments=attachments,
+            principal_scopes=principal.scopes,
         )
     except NotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

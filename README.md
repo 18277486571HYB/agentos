@@ -186,9 +186,18 @@ API 进程暴露 `GET /metrics`（Prometheus 文本格式，无需认证——�
 | 入口 | 使用方 | 认证 | 租户来源 |
 |---|---|---|---|
 | 内置插件 `com.chatmov.builtin.ops` | Console 调试会话里的模型 | 会话本身已认证 | 工具调用上下文（模型无法伪造） |
-| MCP `/v1/mcp`（Streamable HTTP） | 外部 Agent / MCP 客户端 | `Authorization: Bearer` + 平台管理员 | `X-AgentOS-Tenant` 请求头 |
+| MCP `/v1/mcp`（Streamable HTTP）· 平台模式 | 外部 Agent / MCP 客户端 | `Authorization: Bearer` + 平台管理员 | `X-AgentOS-Tenant` 请求头 |
+| MCP `/v1/mcp`（Streamable HTTP）· 租户自助模式 | 租户自己的运维机器 | `Authorization: Bearer` + `agentos.observability.read` | 令牌里的 `tenant_id` |
 
-六个工具：`ops.list_sessions`、`ops.list_tasks`、`ops.list_failed_tasks`、`ops.list_runs`、`ops.list_events`、`ops.get_event`。全部只读，单次调用独立开事务、不提交；分页 `limit` 夹在 1–50，`offset` ≥ 0，时间参数支持 `30m` / `2h` / `7d` 或 ISO 8601。事件列表只返回 ≤512 字符的 payload 预览，`ops.get_event` 按 `max_chars` 截断返回详情。
+七个工具：`ops.list_sessions`、`ops.list_tasks`、`ops.list_failed_tasks`、`ops.list_runs`、`ops.list_events`、`ops.get_event`、`ops.get_usage_summary`。全部只读，单次调用独立开事务、不提交；分页 `limit` 夹在 1–50，`offset` ≥ 0，时间参数支持 `30m` / `2h` / `7d` 或 ISO 8601。事件列表只返回 ≤512 字符的 payload 预览，`ops.get_event` 按 `max_chars` 截断返回详情。
+
+`ops.get_usage_summary` 直接聚合 `usage_records`，不必翻 `usage_recorded` 事件自己求和：返回输入/输出 token、工具调用次数、已确认费用（微美元）与按费用倒序的模型明细（`model_limit` 默认 10、上限 20，`since` 默认最近 24 小时）。**费用只累加已由成本对账确认的 `llm_cost` 行**；尚未取到权威费用的调用计入 `unresolved_cost_records`，返回文本会显式提示「金额可能偏低」，不会把未知费用当作 0 蒙混过去。
+
+#### MCP 的两种租户模式
+
+平台管理员令牌必须带 `X-AgentOS-Tenant` 才能指定查看哪个租户；租户自助模式则相反——令牌持有 `agentos.observability.read` 时，租户取自令牌自身的 `tenant_id`，**带上租户头一律 403**（而不是静默忽略），避免运维误以为头生效而读错数据。其余身份（既非平台管理员、也无该 scope）一律 403。
+
+`agentos.observability.read` 由 chat-auth 在签发机器凭证时通过 scope 授予，配合 `is_machine=true` 声明区分机器与用户身份。
 
 MCP 端点使用**无状态模式**（每个请求独立握手，不保存会话），进程重启或扩容不会让客户端因 session 失效中断；`/v1/mcp` 与 `/v1/mcp/` 都注册为精确路径（`Mount` 会对无尾斜杠请求返回 307，多数 MCP 客户端不跟随）。
 
@@ -208,7 +217,20 @@ Content-Type: application/json
 Accept: application/json, text/event-stream
 ```
 
-认证失败边界：缺 Bearer → 401 `UNAUTHENTICATED`；非平台管理员 → 403 `FORBIDDEN`；缺租户头 → 400 `VALIDATION_ERROR`；未知工具名返回可读提示且不触达数据库。
+租户自助模式下省略 `X-AgentOS-Tenant`，租户由令牌决定：
+
+```json
+POST /v1/mcp
+Authorization: Bearer <tenant-machine-token-with-agentos.observability.read>
+Content-Type: application/json
+Accept: application/json, text/event-stream
+```
+
+认证失败边界：缺 Bearer → 401 `UNAUTHENTICATED`；既非平台管理员也无 `agentos.observability.read` → 403 `FORBIDDEN`；平台管理员缺租户头 → 400 `VALIDATION_ERROR`；租户自助模式带租户头 → 403 `FORBIDDEN`；未知工具名返回可读提示且不触达数据库。
+
+#### 签发方轮换密钥后的自愈
+
+JWKS 默认缓存 5 分钟。签发方（chat-auth）换了签名密钥而资源服务器还握着旧公钥时，令牌的 `kid` 在本地缓存里找不到——`JwtVerifier` 会检测到这类「未知 kid」并**强制重取一次 JWKS 再验**，而不是让所有合法请求在缓存 TTL 内持续 401。JWKS 端点不可达仍按 fail-closed 拒绝。
 
 ### 启动 AgentOS
 

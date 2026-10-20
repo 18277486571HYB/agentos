@@ -7,9 +7,13 @@
 - 工具清单与内置插件共用 ``ops_tools.OPS_TOOLS``，查询实现共用
   ``application.observability_service.ObservabilityQueries``，两条入口口径一致。
 
-认证与租户：
-- 复用平台管理域的 Bearer 校验与 ``X-AgentOS-Tenant`` 头（见 interface/platform_auth）。
-  非平台管理员一律 403；租户头必填，缺失返回 400。
+认证与租户（两种模式）：
+- 平台管理模式：平台管理员（``agentos.platform.manage`` 或 ``__platform__`` 租户）
+  必须携带 ``X-AgentOS-Tenant`` 指定目标租户；缺失返回 400。
+- 租户自助模式：租户自己的机器令牌持有 ``agentos.observability.read`` 时，
+  租户固定为该令牌的 ``principal.tenant_id``，只能读自己的数据；
+  此时携带 ``X-AgentOS-Tenant`` 一律 403（防止借头改租户）。
+- 其余情况一律 403。
 - 认证在 ASGI 层完成后再把请求交给 MCP 传输层；MCP 处理器从 Starlette Request
   的 state 读取已校验租户，工具参数无法指定租户。
 
@@ -130,14 +134,23 @@ def build_asgi_app(*, uow_factory: UowFactory, token_verifier: TokenVerifier) ->
 
 
 async def _authenticate(scope: AsgiScope, send: AsgiSend, *, token_verifier: TokenVerifier) -> bool:
-    """ASGI 层认证：Bearer + 平台管理员 + 必填租户头。
+    """ASGI 层认证：Bearer + 平台管理员或租户自助 scope，并确定数据租户。
 
     通过后把租户写进 ``scope["state"]``，MCP 处理器据此确定数据作用域；
     未通过时直接返回统一错误响应（JSON-RPC 层不会看到该请求）。
+
+    租户确定规则：
+    - 平台管理员：取 ``X-AgentOS-Tenant``（必填，缺失 400）。
+    - 租户自助（``agentos.observability.read``）：固定为 principal.tenant_id，
+      请求携带租户头时直接 403，避免「头覆盖」绕过租户隔离。
     """
     from starlette.requests import Request
 
-    from agentos.interface.platform_auth import TENANT_HEADER, is_platform_admin
+    from agentos.interface.platform_auth import (
+        OBSERVABILITY_READ_SCOPE,
+        TENANT_HEADER,
+        is_platform_admin,
+    )
     from agentos.security.ports import AuthenticationError
 
     request = Request(scope)
@@ -159,14 +172,35 @@ async def _authenticate(scope: AsgiScope, send: AsgiSend, *, token_verifier: Tok
         await _send_error(scope, request_id, send, 401, "UNAUTHENTICATED", "认证失败")
         return False
 
-    if not is_platform_admin(principal):
-        await _send_error(scope, request_id, send, 403, "FORBIDDEN", "仅平台管理员可访问")
-        return False
+    header_tenant = (request.headers.get(TENANT_HEADER) or "").strip()
 
-    tenant = (request.headers.get(TENANT_HEADER) or "").strip()
-    if not tenant:
+    if is_platform_admin(principal):
+        if not header_tenant:
+            await _send_error(
+                scope, request_id, send, 400, "VALIDATION_ERROR", "缺少 X-AgentOS-Tenant 请求头"
+            )
+            return False
+        tenant = header_tenant
+    elif OBSERVABILITY_READ_SCOPE in principal.scopes:
+        if header_tenant:
+            await _send_error(
+                scope,
+                request_id,
+                send,
+                403,
+                "FORBIDDEN",
+                "租户自助模式不接受 X-AgentOS-Tenant 请求头：数据范围固定为本令牌所属租户",
+            )
+            return False
+        tenant = principal.tenant_id
+    else:
         await _send_error(
-            scope, request_id, send, 400, "VALIDATION_ERROR", "缺少 X-AgentOS-Tenant 请求头"
+            scope,
+            request_id,
+            send,
+            403,
+            "FORBIDDEN",
+            f"需要平台管理员或 {OBSERVABILITY_READ_SCOPE} 权限",
         )
         return False
 

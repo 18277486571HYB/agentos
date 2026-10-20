@@ -19,7 +19,9 @@ import pytest
 
 from agentos.domain.admin_view import AdminEventSummary, AdminPageView, AdminTaskSummary
 from agentos.domain.ports import UnitOfWork
+from agentos.domain.usage import UsageModelSummary, UsageSummary
 from agentos.interface.mcp_server import MCP_PATH, build_asgi_app
+from agentos.interface.platform_auth import OBSERVABILITY_READ_SCOPE
 from agentos.security.ports import AuthenticationError, Principal
 
 
@@ -61,10 +63,42 @@ class _Events:
         return None
 
 
+class _Usage:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, datetime, int]] = []
+
+    async def summarize_usage(
+        self, tenant_id: str, *, since: datetime, model_limit: int = 10
+    ) -> UsageSummary:
+        self.calls.append((tenant_id, since, model_limit))
+        return UsageSummary(
+            tenant_id=tenant_id,
+            since=since,
+            input_tokens=1200,
+            output_tokens=340,
+            tool_calls=7,
+            cost_micro_usd=5200,
+            cost_records=3,
+            unresolved_cost_records=1,
+            record_count=11,
+            model_count=1,
+            models=(
+                UsageModelSummary(
+                    model_id="gpt-5.6-sol",
+                    input_tokens=1200,
+                    output_tokens=340,
+                    cost_micro_usd=5200,
+                    unresolved_cost_records=1,
+                ),
+            ),
+        )
+
+
 class _Uow:
     def __init__(self) -> None:
         self.admin_queries = _AdminQueries()
         self.events = _Events()
+        self.usage = _Usage()
 
     async def __aenter__(self) -> _Uow:
         return self
@@ -81,6 +115,14 @@ def _tenant_from_token(token: str) -> Principal:
         return Principal(tenant_id="__platform__", user_id="admin")
     if token == "tenant-token":
         return Principal(tenant_id="tenant-a", user_id="u1")
+    if token == "tenant-observability-token":
+        return Principal(
+            tenant_id="tenant-a",
+            user_id="machine",
+            scopes=frozenset({OBSERVABILITY_READ_SCOPE}),
+            app_id="app-a",
+            is_machine=True,
+        )
     raise AuthenticationError("invalid token")
 
 
@@ -193,6 +235,7 @@ async def test_lists_all_ops_tools() -> None:
         "ops.list_failed_tasks",
         "ops.list_sessions",
         "ops.list_runs",
+        "ops.get_usage_summary",
     }
     assert all(tool.description for tool in tools.tools)
 
@@ -243,3 +286,54 @@ async def test_get_event_reports_missing_event() -> None:
 
     assert result.isError is False
     assert "事件不存在" in result.content[0].text
+
+
+@pytest.mark.asyncio
+async def test_tenant_self_service_token_reads_own_tenant() -> None:
+    """租户机器令牌持 observability.read：无需租户头，数据范围固定为本租户。"""
+    _UOW.admin_queries.calls.clear()
+    app = _app()
+    headers = {"Authorization": "Bearer tenant-observability-token"}
+    async with app.session_manager.run():
+        async for session in _session(app, headers=headers):
+            result = await session.call_tool("ops.list_events", {"limit": 5})
+
+    assert result.isError is False
+    kind, query = _UOW.admin_queries.calls[0]
+    assert kind == "events"
+    assert query["tenant_id"] == "tenant-a"
+
+
+@pytest.mark.asyncio
+async def test_tenant_self_service_token_rejects_tenant_header() -> None:
+    """租户自助模式带 X-AgentOS-Tenant 一律 403，防止借头改作用域。"""
+    app = _app()
+    async with app.session_manager.run():
+        response = await _request(
+            app,
+            headers={
+                "Authorization": "Bearer tenant-observability-token",
+                "X-AgentOS-Tenant": "tenant-b",
+            },
+        )
+    assert response.status_code == 403
+    assert response.json()["code"] == "FORBIDDEN"
+
+
+@pytest.mark.asyncio
+async def test_usage_summary_tool_returns_totals_and_models() -> None:
+    _UOW.usage.calls.clear()
+    app = _app()
+    async with app.session_manager.run():
+        async for session in _session(app, headers=_headers()):
+            result = await session.call_tool("ops.get_usage_summary", {"model_limit": 99})
+
+    assert result.isError is False
+    text = result.content[0].text
+    assert "合计 token: 1540" in text
+    assert "gpt-5.6-sol" in text
+    assert "尚未取到权威费用" in text
+    tenant_id, since, model_limit = _UOW.usage.calls[0]
+    assert tenant_id == "tenant-a"
+    assert model_limit == 20
+    assert since.tzinfo is not None

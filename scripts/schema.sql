@@ -321,6 +321,7 @@ CREATE TABLE IF NOT EXISTS plugins (
     version        VARCHAR(64)  NOT NULL,
     description    TEXT         NOT NULL DEFAULT '',
     tools          TEXT[]       NOT NULL DEFAULT '{}',
+    tool_definitions JSONB     NOT NULL DEFAULT '[]',
     required_scopes TEXT[]      NOT NULL DEFAULT '{}',
     entry_endpoint TEXT         NOT NULL DEFAULT '',
     manifest_hash  VARCHAR(128) NOT NULL,

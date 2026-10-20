@@ -36,3 +36,21 @@ AgentOS 与 chat-auth 的权限查询走 HTTP REST，不属于高频 gRPC 场景
 3. `python generate.py --check` 验证一致性
 4. `uv build` 构建 wheel
 5. 版本标记，发布到私有仓库（或本地 editable 安装用于开发）
+
+## 跨仓令牌声明约定（chat-auth → AgentOS）
+
+不在 proto 里，但属于跨仓契约，改动须两侧同时进行。
+
+| claim | 类型 | 签发方 | 消费方语义 |
+|---|---|---|---|
+| `tenant_id` | string | chat-auth（用户与机器令牌均写） | AgentOS 的数据租户；缺失时回落解析 `sub` 的 `tenant_id:user_id` 前缀 |
+| `is_machine` | bool | chat-auth `machineTokenCustomizer`，机器令牌恒 `true` | AgentOS 据此区分机器与用户身份。AgentOS 另保留 `app_id` 存在即视为机器的兼容判定，两者取或 |
+| `app_id` | string | chat-auth | 机器令牌所属应用 |
+| `credential_id` | string | chat-auth | 机器凭证标识，用于审计追溯 |
+| `authorities` | string[] | chat-auth（client_credentials） | 机器令牌的授权 scope 列表；AgentOS 与 `scopes` claim 取并集后作为 `Principal.scopes` |
+
+约定要点：
+
+- **`is_machine` 只能由签发方写入**，客户端传入一律忽略——否则调用方可自行声明机器身份绕过用户态限制。
+- 新增声明时两侧同步：chat-auth 写入 + 集成测试断言，AgentOS 读取 + 单元测试覆盖缺省回落到兼容判定。
+- `agentos.observability.read` 是租户自助 MCP 模式的凭据：持有它的机器令牌可读**自己租户**的运行监控数据，不跨租户、不需要 `X-AgentOS-Tenant` 头（带了 403）。该 scope 的授予由 chat-auth 侧的应用 scope 配置决定。

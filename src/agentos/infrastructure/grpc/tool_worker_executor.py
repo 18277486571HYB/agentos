@@ -22,38 +22,40 @@ from typing import TYPE_CHECKING, Any
 
 from agentos.application.ports.tool_executor import ToolExecutorError, ToolTimeoutError
 from agentos.domain.capability import ExecutionCapabilityIssuer
-from agentos.domain.errors import ExternalDependencyError
 from agentos.domain.inline_attachment import InlineAttachment
 from agentos.domain.loop import ToolCall, ToolResult
 from agentos.infrastructure.grpc.channel_manager import GrpcChannelManager
 
 if TYPE_CHECKING:
+    from agentos.infrastructure.grpc.channel_manager import ChannelConfig
     from agentos.infrastructure.tools.inprocess_executor import InProcessToolExecutor
 
 LOGGER = logging.getLogger(__name__)
 
 
 class GrpcToolWorkerExecutor:
-    """通过 gRPC 调用工具插件进程，实现 ToolExecutorPort。
+    """通过 gRPC 调用工具插件进程，实现外部工具执行。
 
     使用方式：
         executor = GrpcToolWorkerExecutor(
             channel_manager=channel_manager,
-            tool_registry=tool_registry_service,
             capability_issuer=issuer,
         )
-        result = await executor.execute(tool_call, tenant_id=..., run_id=..., step_id=..., timeout_seconds=30)
+        result = await executor.execute_endpoint(
+            call, endpoint="grpc://127.0.0.1:50051", tenant_id=..., run_id=..., ...
+        )
+
+    ``runtime_endpoint`` 由 application 层的 RuntimeToolExecutor 解析后传入
+    ``execute_endpoint``；执行器自身不访问数据库，保持无状态。
     """
 
     def __init__(
         self,
         channel_manager: GrpcChannelManager,
-        tool_registry: "ToolRegistryService",
         capability_issuer: ExecutionCapabilityIssuer,
         inprocess_executor: InProcessToolExecutor | None = None,
     ) -> None:
         self._channels = channel_manager
-        self._registry = tool_registry
         self._issuer = capability_issuer
         self._inprocess_executor = inprocess_executor
 
@@ -66,10 +68,11 @@ class GrpcToolWorkerExecutor:
 
         return InProcessToolExecutor(InlineAttachmentResolverFactory())
 
-    async def execute(
+    async def execute_endpoint(
         self,
         call: ToolCall,
         *,
+        endpoint: str,
         tenant_id: str,
         run_id: str,
         step_id: str,
@@ -78,22 +81,13 @@ class GrpcToolWorkerExecutor:
         task_id: str | None = None,
         attachments: list[InlineAttachment] | None = None,
     ) -> ToolResult:
-        """执行工具调用；内置工具走 In-Process，外部工具走 gRPC。"""
-        from agentos.application.tool_registry_service import ToolRegistryService
-        from agentos.domain.errors import NotFoundError
+        """按已解析的 runtime_endpoint 执行；内置工具走 In-Process，外部走 gRPC。"""
         from agentos.infrastructure.tools.inprocess_executor import is_inprocess
 
-        # 1. 查工具注册表，获取 runtime_endpoint
-        try:
-            tool = self._registry.get_callable_tool(tenant_id=tenant_id, name=call.tool_name)
-        except NotFoundError as exc:
-            raise ToolExecutorError(f"工具 {call.tool_name!r} 不存在或不可调用") from exc
-
-        endpoint = tool.runtime_endpoint
         if not endpoint:
             raise ToolExecutorError(f"工具 {call.tool_name!r} 未配置 runtime_endpoint，无法调用")
 
-        # 2. 内置工具（inprocess://）直接走 In-Process 执行器，不消耗 capability token
+        # 1. 内置工具（inprocess://）直接走 In-Process 执行器，不消耗 capability token
         if is_inprocess(endpoint):
             executor = self._inprocess_executor or self._default_inprocess_executor()
             return await executor.execute(
@@ -118,11 +112,10 @@ class GrpcToolWorkerExecutor:
             ttl_seconds=int(timeout_seconds) + 60,
         )
 
-        # 3. 注册 endpoint（幂等，已注册时跳过）
+        # 3. 注册 endpoint（幂等，已注册时跳过）；scheme 决定是否走 TLS
+        channel_config = resolve_channel_config(endpoint)
         try:
-            from agentos.infrastructure.grpc.channel_manager import ChannelConfig
-
-            self._channels.register(ChannelConfig(endpoint=endpoint, use_tls=True))
+            self._channels.register(channel_config)
         except Exception:
             pass
 
@@ -130,12 +123,12 @@ class GrpcToolWorkerExecutor:
         try:
             import asyncio
 
-            from google.protobuf import struct_pb2  # type: ignore[import-untyped]
-            from google.protobuf.json_format import MessageToDict  # type: ignore[import-untyped]
             from chatmov.platform.capability.v1 import (  # type: ignore[import-untyped]
                 capability_pb2,
                 capability_pb2_grpc,
             )
+            from google.protobuf import struct_pb2  # type: ignore[import-untyped]
+            from google.protobuf.json_format import MessageToDict  # type: ignore[import-untyped]
 
             context = capability_pb2.RequestContext(
                 request_id=operation_id,
@@ -152,7 +145,7 @@ class GrpcToolWorkerExecutor:
             )
             request = capability_pb2.ExecuteRequest(invocation=invocation)
 
-            async with self._channels.channel(endpoint) as channel:
+            async with self._channels.channel(channel_config.endpoint) as channel:
                 stub = capability_pb2_grpc.CapabilityServiceStub(channel)
                 try:
                     response = await asyncio.wait_for(
@@ -165,7 +158,7 @@ class GrpcToolWorkerExecutor:
                         ),
                         timeout=timeout_seconds,
                     )
-                except asyncio.TimeoutError as exc:
+                except TimeoutError as exc:
                     raise ToolTimeoutError(
                         f"工具 {call.tool_name!r} 调用超时（{timeout_seconds}s）"
                     ) from exc
@@ -201,7 +194,18 @@ class GrpcToolWorkerExecutor:
             raise ToolExecutorError(f"工具 {call.tool_name!r} 执行失败：{exc}") from exc
 
 
-# 类型提示用别名，避免循环引用
-class ToolRegistryService:
-    def get_callable_tool(self, *, tenant_id: str, name: str) -> Any:  # type: ignore[return]
-        ...
+def resolve_channel_config(endpoint: str) -> ChannelConfig:
+    """把工具 runtime_endpoint 转成 Channel 配置。
+
+    支持的写法：
+    - ``grpc://host:port``  → 明文 gRPC（内网 / 本地插件进程）
+    - ``grpcs://host:port`` → TLS gRPC
+    - ``host:port``         → 按 TLS 处理（历史写法，与旧行为一致）
+    """
+    from agentos.infrastructure.grpc.channel_manager import ChannelConfig
+
+    if endpoint.startswith("grpc://"):
+        return ChannelConfig(endpoint=endpoint[len("grpc://") :], use_tls=False)
+    if endpoint.startswith("grpcs://"):
+        return ChannelConfig(endpoint=endpoint[len("grpcs://") :], use_tls=True)
+    return ChannelConfig(endpoint=endpoint, use_tls=True)

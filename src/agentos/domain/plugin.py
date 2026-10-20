@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
@@ -39,6 +39,11 @@ class PluginManifest:
     """Plugin 清单：描述 Plugin 的能力、权限需求和运行时配置。
 
     manifest_hash 是清单内容的 SHA-256 摘要，发布后不可修改，用于完整性校验。
+
+    ``tools`` 只含工具名（供列表、卸载时定位工具行）；``tool_definitions``
+    保存上传方声明的完整定义（name / description / input_schema / risk_level），
+    安装时据此生成真实 Tool。二者分离是为了兼容只认 ``tools`` 的历史数据：
+    老插件 ``tool_definitions`` 为空，安装时退化为「无参数 schema」的旧行为。
     """
 
     name: str                         # Plugin 唯一标识符（反向域名格式，如 com.chatmov.video）
@@ -50,6 +55,7 @@ class PluginManifest:
     entry_endpoint: str                # gRPC/HTTP 运行时端点
     manifest_hash: str                 # SHA-256 内容摘要，发布后不可修改
     schema_version: int = 1
+    tool_definitions: tuple[dict[str, Any], ...] = ()  # 每个工具的完整定义
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,16 +142,6 @@ class Plugin:
             manifest=self.manifest,
             status=PluginStatus.ACTIVE,
             signed_by=self.signed_by,
-            metadata=self.metadata,
-            created_at=self.created_at,
-            updated_at=datetime.now(UTC),
-        )
-        return Plugin(
-            id=self.id,
-            tenant_id=self.tenant_id,
-            manifest=self.manifest,
-            status=PluginStatus.ACTIVE,
-            signed_by=signed_by,
             metadata=self.metadata,
             created_at=self.created_at,
             updated_at=datetime.now(UTC),

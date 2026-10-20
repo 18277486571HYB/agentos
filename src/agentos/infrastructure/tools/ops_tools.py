@@ -155,6 +155,31 @@ OPS_TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "ops.get_usage_summary",
+        "description": (
+            "查询当前租户在时间窗口内的用量总账：输入/输出 token、工具调用次数、"
+            "已确认费用（微美元）以及按模型倒序的明细。"
+            "费用只累加已由成本对账确认的调用；未取到费用的调用会单独计数。"
+            "默认统计最近 24 小时。"
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "since": {
+                    "type": "string",
+                    "description": (
+                        "统计起点：ISO 8601、纯日期或相对窗口（2h / 1d / 7d），"
+                        "默认最近 24 小时"
+                    ),
+                },
+                "model_limit": {
+                    "type": "integer",
+                    "description": "按模型明细的返回条数，默认 10，最大 20",
+                },
+            },
+        },
+    },
 ]
 
 
@@ -218,6 +243,12 @@ async def ops_list_sessions(args: dict[str, Any], ctx: ToolInvocationContext) ->
 async def ops_list_runs(args: dict[str, Any], ctx: ToolInvocationContext) -> str:
     """查询租户 AgentRun 记录。"""
     return await _run("ops.list_runs", args, ctx)
+
+
+@register_tool("ops.get_usage_summary")
+async def ops_get_usage_summary(args: dict[str, Any], ctx: ToolInvocationContext) -> str:
+    """查询租户用量与费用汇总。"""
+    return await _run("ops.get_usage_summary", args, ctx)
 
 
 __all__ = ["OPS_HANDLERS", "OPS_TOOLS", "set_uow_factory"]

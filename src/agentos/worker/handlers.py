@@ -202,6 +202,7 @@ class TaskHandler:
                 lease_worker_id=lease.worker_id,
                 fencing_token=lease.fencing_token,
                 attachments=_decode_inline_attachments(message.payload),
+                principal_scopes=_decode_principal_scopes(message.payload),
             )
 
             # Agent Loop can return a structured dependency failure without raising.
@@ -379,6 +380,7 @@ class TaskHandler:
                 task_id=str(task_id),
                 session_id=str(recovered.session_id),
                 generation=raw_generation,
+                principal_scopes=_scopes_from_task_metadata(recovered.metadata),
             )
             await u.outbox.publish(
                 topic="agentos.tasks",
@@ -574,6 +576,29 @@ class TaskHandler:
         if session.status != SessionStatus.RUNNING:
             return
         await uow.sessions.save(session.with_status(SessionStatus.IDLE))
+
+
+def _decode_principal_scopes(payload: dict[str, Any]) -> frozenset[str] | None:
+    """从任务消息 payload 读取提交者权限集合。
+
+    缺字段（旧消息 / 内部重投）返回 None，表示不校验插件工具权限；
+    字段存在但结构非法时返回空集——宁可拒绝调用，也不放行未声明权限的调用。
+    """
+    raw = payload.get("principal_scopes")
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        LOGGER.warning("任务消息 principal_scopes 结构非法，按空权限处理")
+        return frozenset()
+    return frozenset(str(item) for item in raw)
+
+
+def _scopes_from_task_metadata(metadata: dict[str, Any]) -> list[str] | None:
+    """恢复重投时从 Task.metadata 取回提交者权限（提交时随 Task 落库）。"""
+    raw = metadata.get("principal_scopes")
+    if not isinstance(raw, list):
+        return None
+    return [str(item) for item in raw]
 
 
 def _decode_inline_attachments(payload: dict[str, Any]) -> list[InlineAttachment]:

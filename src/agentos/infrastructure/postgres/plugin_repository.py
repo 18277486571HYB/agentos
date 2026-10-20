@@ -6,6 +6,7 @@ import json
 import uuid
 from datetime import UTC
 from pathlib import Path
+from typing import Any
 
 import asyncpg  # type: ignore[import-untyped]
 
@@ -24,6 +25,15 @@ _SQL_LIST = _load("plugin_list.sql")
 _SQL_UPSERT = _load("plugin_upsert.sql")
 
 
+def _tool_definitions(row: asyncpg.Record) -> list[dict[str, Any]]:
+    """读取 tool_definitions 列；历史行（迁移前）没有该列值时返回空列表。"""
+    raw = row.get("tool_definitions") if "tool_definitions" in row.keys() else None
+    if raw is None:
+        return []
+    loaded = json.loads(raw) if isinstance(raw, str) else raw
+    return [item for item in loaded if isinstance(item, dict)]
+
+
 def _row_to_plugin(row: asyncpg.Record) -> Plugin:
     manifest = PluginManifest(
         name=str(row["manifest_name"]),
@@ -34,6 +44,7 @@ def _row_to_plugin(row: asyncpg.Record) -> Plugin:
         required_scopes=list(row["required_scopes"] or []),
         entry_endpoint=str(row["entry_endpoint"]),
         manifest_hash=str(row["manifest_hash"]),
+        tool_definitions=tuple(_tool_definitions(row)),
     )
     metadata = json.loads(row["metadata"]) if isinstance(row["metadata"], str) else dict(row["metadata"] or {})
     created_at = row["created_at"]
@@ -84,6 +95,7 @@ class PostgresPluginRepository:
             json.dumps(plugin.metadata, ensure_ascii=False),
             plugin.created_at,
             plugin.updated_at,
+            json.dumps(list(plugin.manifest.tool_definitions), ensure_ascii=False),
         )
 
     async def list_by_tenant(

@@ -25,6 +25,9 @@ from agentos.security.ports import AuthenticationError, AuthorizationError, Prin
 
 # 平台管理 scope：授予租户生命周期管理、跨租户监控与设置覆盖的权限。
 PLATFORM_MANAGE_SCOPE = "agentos.platform.manage"
+# 租户自助可观测性 scope：持有该 scope 的租户机器令牌可读取「自己租户」的
+# 运行监控数据（MCP /v1/mcp），不能跨租户，也不需要 X-AgentOS-Tenant 头。
+OBSERVABILITY_READ_SCOPE = "agentos.observability.read"
 # 平台哨兵租户（见 tenant_pool_manager._PLATFORM_TENANT_ID 的语义说明）。
 PLATFORM_TENANT_ID = "__platform__"
 # 管理面指定目标租户的请求头。

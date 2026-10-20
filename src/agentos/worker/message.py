@@ -60,12 +60,17 @@ class TaskMessage:
         session_id: str,
         generation: int | None = None,
         attachments: list[dict[str, Any]] | None = None,
+        principal_scopes: list[str] | None = None,
     ) -> TaskMessage:
         """构造执行 Task 的消息；恢复代次使用新的幂等键。
 
         attachments 是随任务内联传递的附件清单，每项形如
         ``{"attachment_id", "display_name", "extension", "content_b64"}``；
         附件字节只活在「消息 → Worker 内存 → 工具调用」这条路上，不落库不落盘。
+
+        principal_scopes 是提交者令牌的权限集合，供 Worker 执行插件工具时
+        校验插件声明的 required_scopes。缺省（None）表示不校验，仅在内部
+        重投（恢复）等无凭据来源的场景出现。
         """
         payload: dict[str, Any] = {"session_id": session_id}
         idempotency_key = f"execute:{task_id}"
@@ -74,6 +79,8 @@ class TaskMessage:
             idempotency_key = f"execute:{task_id}:{generation}"
         if attachments:
             payload["attachments"] = attachments
+        if principal_scopes is not None:
+            payload["principal_scopes"] = sorted(principal_scopes)
         return cls(
             message_id=str(uuid.uuid4()),
             tenant_id=tenant_id,
