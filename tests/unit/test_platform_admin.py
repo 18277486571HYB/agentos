@@ -368,3 +368,73 @@ def test_tenant_row_mapping_drops_dsn() -> None:
     tenant = _row_to_tenant_without_dsn(row)  # type: ignore[arg-type]
     assert tenant.dsn is None
     assert tenant.slug == "acme"
+
+
+# ---------------------------------------------------------------------------
+# 插件管理路由认证（routes/plugins.py）
+# ---------------------------------------------------------------------------
+
+
+def _plugin_request(principal: Principal, headers: dict[str, str]) -> _FakeRequest:
+    return _request(principal, headers)
+
+
+@pytest.mark.asyncio
+async def test_plugin_routes_reject_missing_token() -> None:
+    """无 Authorization 头：认证失败，不再静默放行为平台级操作。"""
+    from agentos.interface.routes import plugins as plugins_route
+    from agentos.security.ports import AuthenticationError
+
+    req = _FakeRequest(_FakeApp(_FakeVerifier(_principal())), {})
+    with pytest.raises(AuthenticationError):
+        await plugins_route.get_platform_principal(req)
+
+
+@pytest.mark.asyncio
+async def test_plugin_routes_reject_ordinary_tenant() -> None:
+    """普通租户令牌：403，不能装/卸平台插件。"""
+    from agentos.interface.routes import plugins as plugins_route
+
+    req = _plugin_request(_principal(tenant_id="tenant-a"), {})
+    with pytest.raises(platform_auth.AuthorizationError):
+        await plugins_route.get_platform_principal(req)
+
+
+@pytest.mark.asyncio
+async def test_plugin_admin_without_header_binds_platform() -> None:
+    """平台管理员不带头：绑定平台哨兵租户（插件默认平台级安装包）。"""
+    from agentos.infrastructure.postgres.tenant_context import current_tenant_id
+    from agentos.interface.routes import plugins as plugins_route
+
+    req = _plugin_request(_principal(tenant_id=PLATFORM_TENANT_ID), {})
+    await plugins_route.get_platform_principal(req)
+    assert current_tenant_id() == PLATFORM_TENANT_ID
+    assert plugins_route._tenant_id(req) == PLATFORM_TENANT_ID
+
+
+@pytest.mark.asyncio
+async def test_plugin_admin_with_header_binds_and_targets_tenant() -> None:
+    """平台管理员带头：绑定与写入归属都切到头指定租户，保持一致。"""
+    from agentos.infrastructure.postgres.tenant_context import current_tenant_id
+    from agentos.interface.routes import plugins as plugins_route
+
+    req = _plugin_request(
+        _principal(tenant_id=PLATFORM_TENANT_ID), {TENANT_HEADER: "acme-corp"}
+    )
+    await plugins_route.get_platform_principal(req)
+    assert current_tenant_id() == "acme-corp"
+    assert plugins_route._tenant_id(req) == "acme-corp"
+
+
+@pytest.mark.asyncio
+async def test_plugin_scope_admin_without_header_binds_platform() -> None:
+    """持 agentos.platform.manage 的业务令牌不带头：仍落平台级，而非其自身租户。"""
+    from agentos.infrastructure.postgres.tenant_context import current_tenant_id
+    from agentos.interface.routes import plugins as plugins_route
+
+    req = _plugin_request(
+        _principal(tenant_id="chatmov-primary", scopes=frozenset({PLATFORM_MANAGE_SCOPE})),
+        {},
+    )
+    await plugins_route.get_platform_principal(req)
+    assert current_tenant_id() == PLATFORM_TENANT_ID

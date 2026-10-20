@@ -805,6 +805,27 @@ tenants 注册表在控制库；分库部署下这些端点始终作用于控制
 
 ---
 
+## 插件管理接口
+
+插件是平台级安装包：上传后其声明的工具写入 `tool_registry`，装机即对租户可见。因此整组端点**仅平台管理员可访问**，普通租户令牌一律 403。
+
+| 方法与路径 | 说明 |
+|---|---|
+| `POST /v1/plugins` | 上传 manifest，直接进入 `active`（无审核） |
+| `GET /v1/plugins` | 列出插件，可按 `status` 过滤 |
+| `GET /v1/plugins/{id}` | 查询单个插件 |
+| `POST /v1/plugins/{id}/install` | 安装：`active` → `installed`，工具写入注册表 |
+| `POST /v1/plugins/{id}/uninstall` | 卸载：回到 `active`，工具置 `disabled`；内置插件不可卸载（409） |
+
+**认证与作用域**：所有端点要求 `Authorization: Bearer <token>`。平台管理员判定与 `/v1/admin` 一致（`scopes` 含 `agentos.platform.manage`，或令牌租户为 `__platform__`）。与其它管理端点不同的是缺省作用域：
+
+- **不带** `X-AgentOS-Tenant`：归属与数据作用域固定为平台哨兵 `__platform__`——插件默认是平台级安装包，内置插件也归于此。
+- **携带** `X-AgentOS-Tenant: <slug>`：平台管理员把作用域切到该租户，安装的是租户自有插件。请求的租户绑定与写入的 `tenant_id` 取同一头值，避免落库租户与连接池不一致。
+
+0.17.x 之前该路由没有认证，任何能连通 API 端口的请求都能上传或卸载平台插件；0.18.0 起按上述规则校验。
+
+---
+
 ## 工具清单管理（0.15.0 新增）
 
 列出本租户可见的工具、查看详情，并把工具**下线**或重新**上线**。下线是运维动作而非删除：历史事件、会话配置、已发布的 AgentVersion 都不受影响，重新上线即恢复。
@@ -923,3 +944,4 @@ tenants 注册表在控制库；分库部署下这些端点始终作用于控制
 | 0.15.0 | 2026-10-20 | 工具清单管理：新增 `GET /v1/tools`（按 `origin`/`status` 过滤、分页）、`GET /v1/tools/{id}`、`POST /v1/tools/{id}/disable`、`POST /v1/tools/{id}/enable`。工具新增 `origin` 字段区分 `builtin`（随代码发布、行属 `__platform__`、所有租户共享）与 `external`（租户上传插件声明）。`ToolStatus.DISABLED` 由终态改为可逆（`Tool.enable` 恢复 `active`）。租户下线内置工具落在新表 `tool_tenant_overrides`（迁移 0012），只影响本租户且不改共享行；平台全局下线后租户不能单方面恢复（409）。工具列表与 `status` 过滤均返回叠加覆盖后的有效状态，`required_scopes` 一并返回 |
 | 0.16.0 | 2026-10-20 | 工具清单支持关键字搜索与完整分页：`GET /v1/tools` 新增 `q`（匹配 `name`/`display_name`/`description`，通配符按字面转义），`total` 为应用全部过滤条件后的总条数。`/v1/tools` 整组端点支持平台管理员通过 `X-AgentOS-Tenant: <slug>` 跨租户操作（普通租户携带 403），控制台据此管理各租户工具；此前该路由固定使用令牌租户 |
 | 0.17.0 | 2026-10-20 | 插件与工具父子关系：`GET /v1/tools` 新增 `plugin` 参数（插件 `manifest_name`，只返回该插件在 `plugins.tools` 里声明的工具）。修复内置插件声明漂移——代码新增工具时已安装插件只补注册表、不更新 `plugins.tools`，导致按插件下钻漏工具（`document.*` 7 个、`ops.*` 7 个）；`plugin_upsert.sql` 的冲突分支此前也不更新 `tools`/`manifest_hash`，一并修正。API 进程启动时除控制库外也逐租户库执行内置插件引导，避免单独重启 API 后租户库声明陈旧 |
+| 0.18.0 | 2026-10-20 | **安全修复**：`/v1/plugins` 整组端点（上传/安装/卸载/列表/详情）此前**无任何认证**，且租户缺省为 `__platform__`，任何能连通 API 端口的请求都能上传或卸载平台级插件。现要求平台管理员令牌（`agentos.platform.manage` scope 或 `__platform__` 租户），普通租户 403，无令牌 401；作用域缺省为平台哨兵（保持原有归属语义），带 `X-AgentOS-Tenant` 时切换为目标租户 |
