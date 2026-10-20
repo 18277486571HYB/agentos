@@ -51,6 +51,21 @@ def _as_utc(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value
 
 
+def _like_pattern(query: str | None) -> str | None:
+    """把用户关键字转成 ILIKE 模式：转义通配符后再包裹 %。
+
+    不转义的话，用户输入 ``_`` 会匹配任意单字符、``%`` 会匹配任意串，
+    搜索结果与字面语义不符；反斜杠本身也必须先转义（SQL 里用 ESCAPE '\\'）。
+    """
+    if query is None:
+        return None
+    keyword = query.strip()
+    if not keyword:
+        return None
+    escaped = keyword.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
 def _row_to_tool(row: asyncpg.Record) -> Tool:
     schema = ToolSchema(
         input_schema=_as_dict(row["input_schema"]),
@@ -138,6 +153,7 @@ class PostgresToolRepository:
         *,
         origin: ToolOrigin | None = None,
         status: ToolStatus | None = None,
+        query: str | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> list[Tool]:
@@ -146,6 +162,7 @@ class PostgresToolRepository:
             tenant_id,
             origin.value if origin is not None else None,
             status.value if status is not None else None,
+            _like_pattern(query),
             limit,
             offset,
         )
@@ -157,11 +174,13 @@ class PostgresToolRepository:
         *,
         origin: ToolOrigin | None = None,
         status: ToolStatus | None = None,
+        query: str | None = None,
     ) -> int:
         total = await self._conn.fetchval(
             _SQL_COUNT,
             tenant_id,
             origin.value if origin is not None else None,
             status.value if status is not None else None,
+            _like_pattern(query),
         )
         return int(total or 0)

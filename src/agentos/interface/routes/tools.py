@@ -8,6 +8,8 @@
 
 规则：
 - 需要认证；作用域为本租户（平台内置工具对所有租户可见、可各自下线）。
+- 平台管理员可携带 ``X-AgentOS-Tenant: <slug>`` 把作用域切到指定租户，
+  管理控制台据此查看/操作各租户的工具清单；普通租户携带该头一律 403。
 - 上下线是运维动作而非删除：历史事件与会话配置保持不变，重新上线即恢复。
 - 平台管理域（跨租户）不在此路由，见 /v1/admin。
 """
@@ -15,17 +17,60 @@
 from __future__ import annotations
 
 import uuid
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from agentos.application.tool_registry_service import ToolPage, ToolRegistryService
 from agentos.domain.errors import ConflictError, NotFoundError
 from agentos.domain.tool import Tool, ToolOrigin, ToolStatus
-from agentos.interface.routes.sessions import PrincipalDep
+from agentos.security.ports import Principal
 
 router = APIRouter(prefix="/v1/tools", tags=["工具"])
+
+
+# ── 认证依赖 ─────────────────────────────────────────────────────────────
+
+async def get_principal(request: Request) -> Principal:
+    """认证并绑定本请求的租户作用域。
+
+    与 ``routes/settings.py`` 的同名依赖保持一致：平台管理员携带
+    ``X-AgentOS-Tenant`` 时以头值 ``bind_tenant``，后续 UoW 池路由与 RLS
+    都作用于目标租户；其它情况绑定令牌自带的租户。普通租户携带该头 → 403。
+    """
+    from agentos.bootstrap.rate_limit_runtime import get_rate_limiter
+    from agentos.infrastructure.postgres.tenant_context import bind_tenant
+    from agentos.infrastructure.throttling.dependency import enforce
+    from agentos.interface.platform_auth import TENANT_HEADER, is_platform_admin
+    from agentos.security.ports import AuthenticationError, AuthorizationError
+
+    auth_header = request.headers.get("Authorization", "")
+    if not auth_header.startswith("Bearer "):
+        raise AuthenticationError("缺少 Authorization: Bearer <token> 请求头")
+    verifier = request.app.state.container.token_verifier
+    principal = cast(Principal, await verifier.verify(auth_header[len("Bearer ") :]))
+    enforce(principal, get_rate_limiter())
+
+    header_tenant = (request.headers.get(TENANT_HEADER) or "").strip()
+    if header_tenant:
+        if not is_platform_admin(principal):
+            raise AuthorizationError("仅平台管理员可使用租户指定头")
+        bind_tenant(header_tenant)
+        return principal
+
+    bind_tenant(principal.tenant_id)
+    return principal
+
+
+PrincipalDep = Annotated[Principal, Depends(get_principal)]
+
+
+def _bound_tenant_id(principal: Principal) -> str:
+    """本请求生效的租户：已 bind_tenant 时取绑定值，否则回落令牌租户。"""
+    from agentos.infrastructure.postgres.tenant_context import current_tenant_id
+
+    return current_tenant_id() or principal.tenant_id
 
 
 # ── DTO ──────────────────────────────────────────────────────────────────
@@ -116,14 +161,18 @@ async def list_tools(
     principal: PrincipalDep,
     origin: Annotated[str | None, Query(description="按来源过滤：builtin / external")] = None,
     status: Annotated[str | None, Query(description="按状态过滤：active / disabled …")] = None,
+    q: Annotated[
+        str | None, Query(description="关键字搜索：匹配名称、展示名与描述（不区分大小写）")
+    ] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> ToolPageResponse:
     """列出本租户可见的工具清单（含平台内置工具）。"""
     page: ToolPage = await _get_service(request).list_tools(
-        tenant_id=principal.tenant_id,
+        tenant_id=_bound_tenant_id(principal),
         origin=_parse_origin(origin),
         status=_parse_status(status),
+        query=q,
         limit=limit,
         offset=offset,
     )
@@ -135,7 +184,7 @@ async def get_tool(tool_id: uuid.UUID, request: Request, principal: PrincipalDep
     """查询单个工具详情。"""
     try:
         tool = await _get_service(request).get_tool(
-            tenant_id=principal.tenant_id, tool_id=tool_id
+            tenant_id=_bound_tenant_id(principal), tool_id=tool_id
         )
     except NotFoundError:
         raise HTTPException(status_code=404, detail="工具不存在") from None
@@ -149,7 +198,7 @@ async def disable_tool(
     """下线工具：之后的新调用被拒绝，可随时重新上线。"""
     try:
         tool = await _get_service(request).disable_tool(
-            tenant_id=principal.tenant_id, tool_id=tool_id
+            tenant_id=_bound_tenant_id(principal), tool_id=tool_id
         )
     except NotFoundError:
         raise HTTPException(status_code=404, detail="工具不存在") from None
@@ -165,7 +214,7 @@ async def enable_tool(
     """重新上线工具：恢复可调用。"""
     try:
         tool = await _get_service(request).enable_tool(
-            tenant_id=principal.tenant_id, tool_id=tool_id
+            tenant_id=_bound_tenant_id(principal), tool_id=tool_id
         )
     except NotFoundError:
         raise HTTPException(status_code=404, detail="工具不存在") from None

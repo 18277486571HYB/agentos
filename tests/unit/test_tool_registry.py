@@ -151,10 +151,12 @@ class _FakeTools:
         *,
         origin: ToolOrigin | None = None,
         status: ToolStatus | None = None,
+        query: str | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> list[Tool]:
         items = []
+        keyword = (query or "").strip().lower()
         for t in self._tools.values():
             if t.tenant_id not in (tenant_id, "__platform__"):
                 continue
@@ -162,6 +164,11 @@ class _FakeTools:
             if origin is not None and view.origin != origin:
                 continue
             if status is not None and view.status != status:
+                continue
+            if keyword and not any(
+                keyword in field.lower()
+                for field in (view.name, view.display_name, view.description)
+            ):
                 continue
             items.append(view)
         return items[offset : offset + limit]
@@ -172,8 +179,13 @@ class _FakeTools:
         *,
         origin: ToolOrigin | None = None,
         status: ToolStatus | None = None,
+        query: str | None = None,
     ) -> int:
-        return len(await self.list(tenant_id, origin=origin, status=status, limit=10**6))
+        return len(
+            await self.list(
+                tenant_id, origin=origin, status=status, query=query, limit=10**6
+            )
+        )
 
 
 class _FakeUow:
@@ -220,6 +232,43 @@ async def test_service_filters_by_origin() -> None:
     page = await service.list_tools(tenant_id="tenant-a", origin=ToolOrigin.BUILTIN)
 
     assert [t.name for t in page.items] == ["builtin"]
+
+
+@pytest.mark.asyncio
+async def test_service_searches_name_and_description() -> None:
+    """搜索对名称与描述都生效，且 total 与过滤后的结果一致。"""
+    doc = _make_tool(name="document.read_text", tenant_id="tenant-a")
+    ops = _make_tool(name="ops.list_events", tenant_id="tenant-a")
+    service, _ = _service([doc, ops])
+
+    by_name = await service.list_tools(tenant_id="tenant-a", query="docum")
+    assert [t.name for t in by_name.items] == ["document.read_text"]
+    assert by_name.total == 1
+
+    by_description = await service.list_tools(tenant_id="tenant-a", query="DEMO")
+    assert {t.name for t in by_description.items} == {"document.read_text", "ops.list_events"}
+
+    no_match = await service.list_tools(tenant_id="tenant-a", query="不存在的关键字")
+    assert no_match.items == [] and no_match.total == 0
+
+
+@pytest.mark.asyncio
+async def test_service_paginates_and_totals_whole_result_set() -> None:
+    """分页取一页，total 必须是过滤后的全集大小，否则前端页码会算错。"""
+    tools = [_make_tool(name=f"tool.{i:02d}", tenant_id="tenant-a") for i in range(7)]
+    service, _ = _service(tools)
+
+    first = await service.list_tools(tenant_id="tenant-a", limit=3, offset=0)
+    assert len(first.items) == 3
+    assert first.total == 7
+
+    last = await service.list_tools(tenant_id="tenant-a", limit=3, offset=6)
+    assert len(last.items) == 1
+    assert last.total == 7
+
+    beyond = await service.list_tools(tenant_id="tenant-a", limit=3, offset=21)
+    assert beyond.items == []
+    assert beyond.total == 7
 
 
 @pytest.mark.asyncio

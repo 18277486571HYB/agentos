@@ -50,15 +50,23 @@ class ToolRegistryService:
         tenant_id: str,
         origin: ToolOrigin | None = None,
         status: ToolStatus | None = None,
+        query: str | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> ToolPage:
-        """列出本租户可见的工具（含平台内置），可按来源与状态过滤。"""
+        """列出本租户可见的工具（含平台内置），可按来源、状态与关键字过滤。"""
         async with self._uow_factory() as uow:
             items = await uow.tools.list(
-                tenant_id, origin=origin, status=status, limit=limit, offset=offset
+                tenant_id,
+                origin=origin,
+                status=status,
+                query=query,
+                limit=limit,
+                offset=offset,
             )
-            total = await uow.tools.count(tenant_id, origin=origin, status=status)
+            total = await uow.tools.count(
+                tenant_id, origin=origin, status=status, query=query
+            )
         return ToolPage(items=items, total=total)
 
     async def get_tool(self, *, tenant_id: str, tool_id: uuid.UUID) -> Tool:

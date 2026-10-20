@@ -241,7 +241,9 @@ JWKS 默认缓存 5 分钟。签发方（chat-auth）换了签名密钥而资源
 | `builtin` | 随代码发布的 21 个内置工具，bootstrap 幂等同步 | `__platform__`，所有租户共享同一行 | 租户级覆盖表 `tool_tenant_overrides` |
 | `external` | 租户上传插件里声明的工具 | 租户自己 | 工具行本身的 `status` |
 
-`GET /v1/tools` 列出本租户可见的工具并可按 `origin` / `status` 过滤；`POST /v1/tools/{id}/disable` 下线，`POST /v1/tools/{id}/enable` 重新上线。**下线是可逆的运维动作，不是删除**：历史事件、会话配置、已发布的 AgentVersion 都保持原样，重新上线即恢复。下线只影响「之后能否被调用」——已开始的 Run 用的是本轮推理开始时加载的工具 schema，下一轮才反映新状态。
+`GET /v1/tools` 列出本租户可见的工具，支持 `origin` / `status` 过滤、`q` 关键字搜索（匹配名称、展示名与描述，通配符按字面转义）与 `limit`/`offset` 分页；`total` 是应用全部过滤条件后的总条数。`POST /v1/tools/{id}/disable` 下线，`POST /v1/tools/{id}/enable` 重新上线。**下线是可逆的运维动作，不是删除**：历史事件、会话配置、已发布的 AgentVersion 都保持原样，重新上线即恢复。下线只影响「之后能否被调用」——已开始的 Run 用的是本轮推理开始时加载的工具 schema，下一轮才反映新状态。
+
+控制台（chat-console）以平台管理员身份管理各租户的工具：携带 `X-AgentOS-Tenant: <slug>` 即可把整组 `/v1/tools` 端点的作用域切到该租户，普通租户携带该头返回 403。
 
 内置工具的共享行带来一个必须显式处理的问题：如果租户下线时直接改 `__platform__` 那一行，单库部署下所有租户会一起失去该工具，启用 RLS 后租户更是无权写平台行。因此租户的下线决定落在独立的覆盖表里（迁移 `0012_tool_tenant_overrides`，同样启用 RLS 只允许本租户行），命中即视为已下线、删行即恢复：
 

@@ -431,10 +431,15 @@ class ToolRepository(Protocol):
         *,
         origin: ToolOrigin | None = None,
         status: ToolStatus | None = None,
+        query: str | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> list[Tool]:
-        """管理端列表：租户工具 + 平台内置工具，可按来源与状态过滤。"""
+        """管理端列表：租户工具 + 平台内置工具，可按来源、状态与关键字过滤。
+
+        ``query`` 对 name / display_name / description 做不区分大小写的模糊匹配，
+        通配符按字面处理。
+        """
         ...
 
     async def count(
@@ -443,6 +448,7 @@ class ToolRepository(Protocol):
         *,
         origin: ToolOrigin | None = None,
         status: ToolStatus | None = None,
+        query: str | None = None,
     ) -> int:
         """与 :meth:`list` 相同过滤条件下的总数。"""
         ...
