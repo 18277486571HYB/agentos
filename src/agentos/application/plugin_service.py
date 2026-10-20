@@ -146,7 +146,7 @@ class PluginService:
             plugin = await uow.plugins.get(plugin_id, tenant_id)
             if plugin is None:
                 raise NotFoundError("Plugin", str(plugin_id))
-            if plugin.tenant_id == "__platform__":
+            if plugin.builtin:
                 raise ConflictError("内置插件不可卸载")
 
             try:

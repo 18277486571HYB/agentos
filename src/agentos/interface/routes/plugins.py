@@ -2,6 +2,8 @@
 
 路由：
   POST   /v1/plugins                     上传插件（直接 ACTIVE，无审核）
+  POST   /v1/plugins/package/preview     解析 zip 插件包（只解析，不入库）
+  POST   /v1/plugins/package             上传 zip 插件包（解析 → 入库 → 可选安装）
   GET    /v1/plugins                     列出插件
   GET    /v1/plugins/{plugin_id}         查询单个插件
   POST   /v1/plugins/{plugin_id}/install 安装插件
@@ -15,6 +17,8 @@
   自有插件。普通租户令牌一律 403。
 - 认证之前该路由没有 Bearer 校验，任何能连通 API 端口的请求都能上传或
   卸载平台插件；此处按 ``routes/admin.py`` 的口径补齐。
+- zip 包只在内存解析、不落盘、不执行包内代码；包结构与限制见
+  ``application/plugin_package.py``。
 """
 
 from __future__ import annotations
@@ -22,9 +26,14 @@ from __future__ import annotations
 import uuid
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
 
+from agentos.application.plugin_package import (
+    MAX_PACKAGE_BYTES,
+    PluginPackage,
+    parse_plugin_package,
+)
 from agentos.application.plugin_service import PluginService
 from agentos.domain.errors import ConflictError, NotFoundError
 from agentos.domain.plugin import PluginStatus
@@ -106,8 +115,32 @@ class PluginResponse(BaseModel):
     tools: list[str]
     entry_endpoint: str
     status: str
+    builtin: bool
     created_at: str
     updated_at: str
+
+
+class PackageToolPreview(BaseModel):
+    name: str
+    description: str
+    risk_level: str
+    input_schema: dict[str, Any]
+
+
+class PluginPackagePreview(BaseModel):
+    """zip 解析结果：前端据此让用户确认，再决定是否入库。"""
+
+    manifest_name: str
+    display_name: str
+    version: str
+    description: str
+    entry_endpoint: str
+    required_scopes: list[str]
+    tools: list[PackageToolPreview]
+    manifest_file: str
+    ignored_files: list[str] = Field(
+        default_factory=list, description="包内未被解析的非 JSON 文件（如 README）"
+    )
 
 
 def _to_response(plugin: Any) -> PluginResponse:
@@ -121,6 +154,7 @@ def _to_response(plugin: Any) -> PluginResponse:
         tools=list(plugin.manifest.tools),
         entry_endpoint=plugin.manifest.entry_endpoint,
         status=plugin.status.value,
+        builtin=plugin.builtin,
         created_at=plugin.created_at.isoformat(),
         updated_at=plugin.updated_at.isoformat(),
     )
@@ -131,6 +165,47 @@ def _get_service(request: Request) -> PluginService:
     if uow_factory is None:
         raise HTTPException(status_code=503, detail="服务未就绪")
     return PluginService(uow_factory=uow_factory)
+
+
+# ── zip 插件包 ────────────────────────────────────────────────────────────
+
+async def _read_package(file: UploadFile) -> PluginPackage:
+    """读取上传的 zip 并解析；先按声明大小拒绝，避免整包读进内存。"""
+    declared = getattr(file, "size", None)
+    if isinstance(declared, int) and declared > MAX_PACKAGE_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"插件包过大（{declared} 字节），上限为 {MAX_PACKAGE_BYTES} 字节",
+        )
+    data = await file.read(MAX_PACKAGE_BYTES + 1)
+    if len(data) > MAX_PACKAGE_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"插件包过大，上限为 {MAX_PACKAGE_BYTES} 字节",
+        )
+    return parse_plugin_package(data)
+
+
+def _preview_response(package: PluginPackage) -> PluginPackagePreview:
+    return PluginPackagePreview(
+        manifest_name=package.manifest_name,
+        display_name=package.display_name,
+        version=package.version,
+        description=package.description,
+        entry_endpoint=package.entry_endpoint,
+        required_scopes=list(package.required_scopes),
+        tools=[
+            PackageToolPreview(
+                name=tool["name"],
+                description=tool["description"],
+                risk_level=tool["risk_level"],
+                input_schema=tool["input_schema"],
+            )
+            for tool in package.tools
+        ],
+        manifest_file=package.manifest_file,
+        ignored_files=list(package.ignored_files),
+    )
 
 
 # ── 路由 ──────────────────────────────────────────────────────────────────
@@ -156,6 +231,55 @@ async def upload_plugin(
         )
     except ConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
+    return _to_response(plugin)
+
+
+@router.post("/package/preview", response_model=PluginPackagePreview)
+async def preview_plugin_package(
+    request: Request,
+    principal: PlatformPrincipalDep,
+    file: Annotated[UploadFile, File(description="插件 zip 包，结构见 docs/api/README.md")],
+) -> PluginPackagePreview:
+    """解析 zip 插件包但不写入：返回清单与工具清单，供上传前确认。"""
+    return _preview_response(await _read_package(file))
+
+
+@router.post("/package", response_model=PluginResponse, status_code=201)
+async def upload_plugin_package(
+    request: Request,
+    principal: PlatformPrincipalDep,
+    file: Annotated[UploadFile, File(description="插件 zip 包，结构见 docs/api/README.md")],
+    install: bool = True,
+) -> PluginResponse:
+    """上传 zip 插件包：解析 → 入库 →（默认）直接安装。
+
+    ``install=false`` 时只入库为 ``active``，与手动上传 manifest 的行为一致。
+    """
+    package = await _read_package(file)
+    service = _get_service(request)
+    tenant_id = _tenant_id(request)
+    try:
+        plugin = await service.upload_plugin(
+            tenant_id=tenant_id,
+            manifest_name=package.manifest_name,
+            display_name=package.display_name,
+            version=package.version,
+            description=package.description,
+            tools=package.tools,
+            required_scopes=package.required_scopes,
+            entry_endpoint=package.entry_endpoint,
+            metadata={
+                "package": True,
+                "package_manifest": package.manifest_file,
+                "package_ignored_files": package.ignored_files,
+            },
+        )
+        if install:
+            plugin = await service.install_plugin(plugin_id=plugin.id, tenant_id=tenant_id)
+    except ConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except NotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     return _to_response(plugin)
 
 

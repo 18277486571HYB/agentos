@@ -15,6 +15,10 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
+# 随代码发布的内置插件命名空间：只有这些插件由系统预装、不可卸载。
+# 平台租户（__platform__）里允许存在管理员上传的第三方插件，不能一概保护。
+BUILTIN_MANIFEST_PREFIX = "com.chatmov.builtin."
+
 
 class PluginStatus(StrEnum):
     """Plugin 生命周期状态。"""
@@ -70,6 +74,13 @@ class Plugin:
     metadata: dict[str, Any]
     created_at: datetime
     updated_at: datetime
+
+    @property
+    def builtin(self) -> bool:
+        """是否为随代码发布的内置插件（不可卸载）。"""
+        return self.tenant_id == "__platform__" and self.manifest.name.startswith(
+            BUILTIN_MANIFEST_PREFIX
+        )
 
     @classmethod
     def create(

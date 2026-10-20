@@ -812,6 +812,8 @@ tenants 注册表在控制库；分库部署下这些端点始终作用于控制
 | 方法与路径 | 说明 |
 |---|---|
 | `POST /v1/plugins` | 上传 manifest，直接进入 `active`（无审核） |
+| `POST /v1/plugins/package/preview` | 解析 zip 插件包并返回清单与工具预览，**不入库**（0.20.0 新增） |
+| `POST /v1/plugins/package` | 上传 zip 插件包：解析 → 入库 → 按 `install`（默认 `true`）直接安装（0.20.0 新增） |
 | `GET /v1/plugins` | 列出插件，可按 `status` 过滤 |
 | `GET /v1/plugins/{id}` | 查询单个插件 |
 | `POST /v1/plugins/{id}/install` | 安装：`active` → `installed`，工具写入注册表 |
@@ -823,6 +825,36 @@ tenants 注册表在控制库；分库部署下这些端点始终作用于控制
 - **携带** `X-AgentOS-Tenant: <slug>`：平台管理员把作用域切到该租户，安装的是租户自有插件。请求的租户绑定与写入的 `tenant_id` 取同一头值，避免落库租户与连接池不一致。
 
 0.17.x 之前该路由没有认证，任何能连通 API 端口的请求都能上传或卸载平台插件；0.18.0 起按上述规则校验。
+
+### zip 插件包格式（0.20.0 新增）
+
+`POST /v1/plugins/package` 与 `/package/preview` 接收 `multipart/form-data`，字段名 `file`，内容是一个 zip 包。**包只承载声明，不落盘、不执行其中任何代码**：运行时端点仍由清单里的 `entry_endpoint` 决定（`inprocess://...` 走进程内实现，`grpc://...` 走外部服务）。
+
+```
+my-plugin.zip
+├── plugin.json          # 或 manifest.json；取压缩包中最浅的一层
+└── tools/
+    ├── echo.json        # 可选；也可把工具直接写进清单的 tools 字段
+    └── ping.json
+```
+
+清单字段（`plugin.json`，camelCase 与 snake_case 均可）：
+
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `name` | 是 | 插件标识，反向域名格式 |
+| `display_name` / `displayName` | 是 | 显示名 |
+| `version` | 是 | 语义版本号 |
+| `description` | 否 | 功能描述 |
+| `entry_endpoint` / `entryEndpoint` | 是 | 运行时端点 |
+| `required_scopes` / `requiredScopes` | 否 | 调用工具所需作用域 |
+| `tools` | 否 | 内联工具定义数组（见下） |
+
+工具定义取 `name` / `tool_name` / `toolName` 任一作为工具名，`description`、`input_schema`（JSON Schema）、`risk_level`（`low` / `medium` / `high`，非法值回落 `low`）可选。`tools/*.json` 文件里既可以放单个工具对象，也可以放工具数组；**同名时清单内联定义优先**。非 `.json` 文件被忽略，并在预览的 `ignored_files` 中返回。
+
+上限：整个包 ≤ 5 MB、条目数 ≤ 256、单条目 ≤ 1 MB。拒绝符号链接、绝对路径与 `..` 穿越。`/package/preview` 只解析并返回 `manifest_name` / `display_name` / `version` / `entry_endpoint` / `required_scopes` / `tools` / `manifest_file` / `ignored_files`，供上传前确认。
+
+**内置插件判定**（同时影响 `GET /v1/plugins` 的 `builtin` 字段与卸载保护）：`tenant_id == "__platform__"` **且** 清单 `name` 以 `com.chatmov.builtin.` 开头。平台租户里管理员上传的第三方插件不再被误判为内置，可以正常卸载。
 
 ### 内置只读插件 `com.chatmov.builtin.admin`（0.19.0 新增）
 
@@ -964,3 +996,5 @@ tenants 注册表在控制库；分库部署下这些端点始终作用于控制
 | 0.17.0 | 2026-10-20 | 插件与工具父子关系：`GET /v1/tools` 新增 `plugin` 参数（插件 `manifest_name`，只返回该插件在 `plugins.tools` 里声明的工具）。修复内置插件声明漂移——代码新增工具时已安装插件只补注册表、不更新 `plugins.tools`，导致按插件下钻漏工具（`document.*` 7 个、`ops.*` 7 个）；`plugin_upsert.sql` 的冲突分支此前也不更新 `tools`/`manifest_hash`，一并修正。API 进程启动时除控制库外也逐租户库执行内置插件引导，避免单独重启 API 后租户库声明陈旧 |
 | 0.18.0 | 2026-10-20 | **安全修复**：`/v1/plugins` 整组端点（上传/安装/卸载/列表/详情）此前**无任何认证**，且租户缺省为 `__platform__`，任何能连通 API 端口的请求都能上传或卸载平台级插件。现要求平台管理员令牌（`agentos.platform.manage` scope 或 `__platform__` 租户），普通租户 403，无令牌 401；作用域缺省为平台哨兵（保持原有归属语义），带 `X-AgentOS-Tenant` 时切换为目标租户 |
 | 0.19.0 | 2026-10-20 | 管理面只读子集做成内置插件 `com.chatmov.builtin.admin`，新增 `admin.list_plugins` / `admin.list_tools` 两个只读工具，让会话里的模型能回答「装了哪些插件、某插件含哪些工具、某工具是否可用」。租户取自调用上下文（参数不可指定），查询复用 `PluginService` / `ToolRegistryService`，与 HTTP 端点同口径；不含上传/安装/卸载/上下线。内置工具总数 21 → 23 |
+| 0.20.0 | 2026-10-20 | zip 插件包上传：新增 `POST /v1/plugins/package/preview`（只解析、不入库）与 `POST /v1/plugins/package`（解析 → 入库 → 默认直接安装）。包内只需 `plugin.json`（或 `manifest.json`）声明清单，工具可内联或放 `tools/*.json`；包只承载声明，不落盘、不执行其中代码。上限 5 MB / 256 条目 / 单条目 1 MB，拒绝符号链接与路径穿越。`PluginResponse` 新增 `builtin` 字段，内置判定由「平台租户」收敛为「平台租户且清单名以 `com.chatmov.builtin.` 开头」——修复管理员通过 zip 上传的第三方插件被误标内置、无法卸载的问题 |
+

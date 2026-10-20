@@ -255,6 +255,24 @@ JWKS 默认缓存 5 分钟。签发方（chat-auth）换了签名密钥而资源
 
 插件管理端点（`POST /v1/plugins` 及安装/卸载/列表）与工具管理同属运维动作，同样只对平台管理员开放。它有一个**与其它管理端点相反的缺省**：不带 `X-AgentOS-Tenant` 时作用域是平台哨兵 `__platform__`（插件默认是平台级安装包，内置插件也归属这里），而不是令牌自带租户；带上该头才切到租户自有插件。0.17.x 之前这组端点没有认证，任何能连通 API 端口的请求都能上传或卸载平台插件——现在无令牌 401、普通租户 403。
 
+#### 上传插件包：直接拖一个 zip
+
+不需要手填 manifest，也不需要手写工具数组。`POST /v1/plugins/package` 接收一个 zip 包，解析 → 入库 → 默认直接安装；`/package/preview` 只解析不入库，供界面在上传前给用户确认清单与工具。控制台的「AgentOS 插件」页就是这两步：拖入 zip → 显示解析结果 → 「上传并安装」。
+
+```
+my-plugin.zip
+├── plugin.json          # 或 manifest.json；取包内最浅的一层
+└── tools/
+    ├── echo.json        # 可选，也可把工具内联在清单的 tools 字段
+    └── ping.json
+```
+
+清单至少要 `name`、`display_name`、`version`、`entry_endpoint`；`description`、`required_scopes`、`tools` 可选。`tools/*.json` 里可放单个工具或工具数组，工具名取 `name`/`tool_name`/`toolName`，同名时清单内联优先；非 `.json` 文件忽略并在预览的 `ignored_files` 里列出。上限是整包 5 MB、256 个条目、单条目 1 MB，符号链接与 `..` 穿越一律拒绝。
+
+**包只承载声明**：解析全程在内存中完成，不落盘、不执行包内任何代码。工具真正的执行位置由清单的 `entry_endpoint` 决定（`inprocess://` 走进程内实现，`grpc://` 走外部服务），和 Codex / Claude Code 的「插件包 = 声明 + 引用」是同一模型。
+
+**内置插件的判定**是「`tenant_id == __platform__` 且清单名以 `com.chatmov.builtin.` 开头」，`PluginResponse.builtin` 直接返回该结果。早期规则只看平台租户，导致管理员通过 zip 上传的第三方插件也被标成「内置」而无法卸载；0.20.0 起按前缀收敛，上传的插件可以正常安装、卸载。
+
 #### 让模型自己回答「装了哪些插件」
 
 管理面同时有只读子集，作为内置插件 `com.chatmov.builtin.admin` 暴露给会话里的模型：
