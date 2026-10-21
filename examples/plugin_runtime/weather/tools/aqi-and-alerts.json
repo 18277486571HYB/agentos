@@ -1,0 +1,26 @@
+[
+  {
+    "tool_name": "weather.aqi",
+    "description": "查询城市当前空气质量：AQI 等级与 PM2.5、PM10 浓度",
+    "risk_level": "low",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "city": { "type": "string", "description": "城市名称，中文或英文均可" }
+      },
+      "required": ["city"]
+    }
+  },
+  {
+    "toolName": "weather.alerts",
+    "description": "按未来三天预报阈值推断的高温、强降水与大风提示（不是官方预警）",
+    "risk_level": "low",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "city": { "type": "string", "description": "城市名称，中文或英文均可" }
+      },
+      "required": ["city"]
+    }
+  }
+]

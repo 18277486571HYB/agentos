@@ -23,6 +23,7 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from typing import Annotated, Any
 
@@ -47,8 +48,11 @@ from agentos.security.ports import AuthorizationError, Principal
 
 router = APIRouter(prefix="/v1/plugins", tags=["plugins"])
 
+LOGGER = logging.getLogger(__name__)
+
 
 # ── 认证依赖 ─────────────────────────────────────────────────────────────
+
 
 async def get_platform_principal(request: Request) -> Principal:
     """平台管理员认证：验令牌 + 角色判定 + 绑定数据作用域。
@@ -84,6 +88,7 @@ def _tenant_id(request: Request) -> str:
 
 # ── DTOs ──────────────────────────────────────────────────────────────────
 
+
 class ToolDefinitionInput(BaseModel):
     name: str
     description: str = ""
@@ -95,13 +100,18 @@ class ToolDefinitionInput(BaseModel):
 
 
 class UploadPluginRequest(BaseModel):
-    manifest_name: str = Field(..., description="插件唯一标识符（反向域名格式，如 com.mycompany.myplugin）")
+    manifest_name: str = Field(
+        ..., description="插件唯一标识符（反向域名格式，如 com.mycompany.myplugin）"
+    )
     display_name: str
     version: str = "1.0.0"
     description: str = ""
     tools: list[ToolDefinitionInput] = Field(default_factory=list)
     required_scopes: list[str] = Field(default_factory=list)
-    entry_endpoint: str = Field(..., description="插件运行时端点，内置工具用 inprocess://xxx，外部工具用 grpc://host:port")
+    entry_endpoint: str = Field(
+        ...,
+        description="插件运行时端点，内置工具用 inprocess://xxx，外部工具用 grpc://host:port",
+    )
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -167,7 +177,26 @@ def _get_service(request: Request) -> PluginService:
     return PluginService(uow_factory=uow_factory)
 
 
+async def _propagate_to_tenant_databases(request: Request, tenant_id: str) -> None:
+    """平台作用域的写操作要传播到租户库，否则租户侧看不到插件工具。
+
+    分库模式下控制库与租户库是不同数据库，工具可见性 SQL 只在单库内生效；
+    不传播的话租户会话的工具清单里不会出现刚装的工具。传播失败不回滚已提交
+    的插件（启动时还会再同步一遍），只记录日志。
+    """
+    if tenant_id != PLATFORM_TENANT_ID:
+        return
+    sync = getattr(request.app.state.container, "plugin_sync", None)
+    if sync is None:
+        return
+    try:
+        await sync.sync_all()
+    except Exception:
+        LOGGER.exception("平台插件向租户库传播失败（API 重启时会重试）")
+
+
 # ── zip 插件包 ────────────────────────────────────────────────────────────
+
 
 async def _read_package(file: UploadFile) -> PluginPackage:
     """读取上传的 zip 并解析；先按声明大小拒绝，避免整包读进内存。"""
@@ -210,6 +239,7 @@ def _preview_response(package: PluginPackage) -> PluginPackagePreview:
 
 # ── 路由 ──────────────────────────────────────────────────────────────────
 
+
 @router.post("", response_model=PluginResponse, status_code=201)
 async def upload_plugin(
     body: UploadPluginRequest, request: Request, principal: PlatformPrincipalDep
@@ -230,7 +260,8 @@ async def upload_plugin(
             metadata=body.metadata,
         )
     except ConflictError as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    await _propagate_to_tenant_databases(request, tenant_id)
     return _to_response(plugin)
 
 
@@ -280,6 +311,7 @@ async def upload_plugin_package(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except NotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    await _propagate_to_tenant_databases(request, tenant_id)
     return _to_response(plugin)
 
 
@@ -305,11 +337,9 @@ async def get_plugin(
     service = _get_service(request)
     tenant_id = _tenant_id(request)
     try:
-        plugin = await service.get_plugin(
-            plugin_id=uuid.UUID(plugin_id), tenant_id=tenant_id
-        )
-    except (NotFoundError, ValueError):
-        raise HTTPException(status_code=404, detail="插件不存在")
+        plugin = await service.get_plugin(plugin_id=uuid.UUID(plugin_id), tenant_id=tenant_id)
+    except (NotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail="插件不存在") from exc
     return _to_response(plugin)
 
 
@@ -321,13 +351,12 @@ async def install_plugin(
     service = _get_service(request)
     tenant_id = _tenant_id(request)
     try:
-        plugin = await service.install_plugin(
-            plugin_id=uuid.UUID(plugin_id), tenant_id=tenant_id
-        )
-    except NotFoundError:
-        raise HTTPException(status_code=404, detail="插件不存在")
+        plugin = await service.install_plugin(plugin_id=uuid.UUID(plugin_id), tenant_id=tenant_id)
+    except NotFoundError as exc:
+        raise HTTPException(status_code=404, detail="插件不存在") from exc
     except ConflictError as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    await _propagate_to_tenant_databases(request, tenant_id)
     return _to_response(plugin)
 
 
@@ -339,11 +368,10 @@ async def uninstall_plugin(
     service = _get_service(request)
     tenant_id = _tenant_id(request)
     try:
-        plugin = await service.uninstall_plugin(
-            plugin_id=uuid.UUID(plugin_id), tenant_id=tenant_id
-        )
-    except NotFoundError:
-        raise HTTPException(status_code=404, detail="插件不存在")
+        plugin = await service.uninstall_plugin(plugin_id=uuid.UUID(plugin_id), tenant_id=tenant_id)
+    except NotFoundError as exc:
+        raise HTTPException(status_code=404, detail="插件不存在") from exc
     except ConflictError as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    await _propagate_to_tenant_databases(request, tenant_id)
     return _to_response(plugin)

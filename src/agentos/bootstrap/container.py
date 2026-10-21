@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from agentos.application.run_service import RunApplicationService
     from agentos.application.settings_service import SettingsApplicationService
     from agentos.application.tenant_manager import TenantManager
+    from agentos.bootstrap.platform_plugin_sync import PlatformPluginSync
     from agentos.domain.ports import EventStore
     from agentos.domain.ports_settings import SettingsResolver, SettingsSnapshot
     from agentos.infrastructure.postgres.unit_of_work import PostgresUnitOfWork
@@ -69,6 +70,8 @@ class ApplicationContainer:
     # 租户管理应用服务（控制面）：固定主池/控制库 UoW，有 provisioner 时注入。
     # tenants 注册表在控制库，不能用按租户路由的默认 uow_factory。
     tenant_manager: TenantManager | None = None
+    # 平台插件向租户库的传播器（分库模式）：插件写操作后由路由触发。
+    plugin_sync: PlatformPluginSync | None = None
 
 
 def build_container(config: AppConfig) -> ApplicationContainer:

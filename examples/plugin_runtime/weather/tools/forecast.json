@@ -1,0 +1,22 @@
+{
+  "name": "weather.forecast",
+  "description": "查询指定城市未来 1 到 7 天的逐日预报，包含最高/最低温与最大降水概率",
+  "risk_level": "low",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "city": {
+        "type": "string",
+        "description": "城市名称，中文或英文均可"
+      },
+      "days": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 7,
+        "default": 3,
+        "description": "预报天数，1 到 7"
+      }
+    },
+    "required": ["city"]
+  }
+}

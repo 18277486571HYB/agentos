@@ -25,11 +25,20 @@ class _PoolManagerPort(Protocol):
     async def pool_for(self, tenant_id: str) -> asyncpg.Pool: ...
 
 
+class _PlatformPluginSyncPort(Protocol):
+    async def sync_to(self, tenant_id: str) -> None: ...
+
+
 class TenantBuiltinBootstrap:
     """实现 TenantBootstrapPort:按租户取库并幂等预装内置数据。"""
 
-    def __init__(self, pool_manager: _PoolManagerPort) -> None:
+    def __init__(
+        self,
+        pool_manager: _PoolManagerPort,
+        platform_plugin_sync: _PlatformPluginSyncPort | None = None,
+    ) -> None:
         self._pool_manager = pool_manager
+        self._platform_plugin_sync = platform_plugin_sync
 
     async def bootstrap(self, tenant_id: str) -> None:
         pool = await self._pool_manager.pool_for(tenant_id)
@@ -40,4 +49,8 @@ class TenantBuiltinBootstrap:
             lambda: PostgresUnitOfWork(pool),
         )
         await bootstrap_builtin_plugins(uow_factory)
+        # 内置插件之外，管理员上传的平台插件也要立刻进来，否则新租户
+        # 的会话看不到这些工具，必须等 API 重启。
+        if self._platform_plugin_sync is not None:
+            await self._platform_plugin_sync.sync_to(tenant_id)
         LOGGER.info("租户库内置数据已引导：%s", tenant_id)

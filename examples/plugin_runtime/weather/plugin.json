@@ -1,0 +1,31 @@
+{
+  "name": "com.chatmov.demo.weather",
+  "displayName": "天气助手",
+  "version": "2.0.0",
+  "description": "查询城市实时天气、多日预报与空气质量，运行时由示例 gRPC 插件进程提供（数据源 Open-Meteo）",
+  "entryEndpoint": "grpc://127.0.0.1:50071",
+  "requiredScopes": [],
+  "tools": [
+    {
+      "name": "weather.current",
+      "description": "查询指定城市的实时天气：温度、体感、湿度、风速与天气现象",
+      "risk_level": "low",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "city": {
+            "type": "string",
+            "description": "城市名称，中文或英文均可，例如「杭州」或 Hangzhou"
+          },
+          "units": {
+            "type": "string",
+            "enum": ["celsius", "fahrenheit"],
+            "default": "celsius",
+            "description": "温度单位"
+          }
+        },
+        "required": ["city"]
+      }
+    }
+  ]
+}

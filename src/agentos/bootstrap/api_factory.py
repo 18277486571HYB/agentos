@@ -229,6 +229,15 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
 
         typed_uow_factory = cast(Callable[[], UnitOfWork], _uow_factory)
 
+        # 平台插件向租户库传播：可见性 SQL 只在单库内成立，控制库里的
+        # 管理员插件必须复制进租户库，否则模型看不到这些工具。
+        from agentos.bootstrap.platform_plugin_sync import PlatformPluginSync
+
+        platform_plugin_sync = PlatformPluginSync(
+            source_uow_factory=typed_uow_factory,
+            pool_manager=tenant_pools,
+        )
+
         (
             context_retriever,
             context_compressor,
@@ -254,6 +263,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             context_retriever=context_retriever,
             context_compressor=context_compressor,
             context_engine_factory=_context_engine_factory,
+            plugin_sync=platform_plugin_sync,
         )
         LOGGER.info(
             "数据库连接池初始化完成，RunApplicationService、UnitOfWork 工厂和 "
@@ -325,6 +335,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                         "租户库内置插件引导失败（跳过，下轮启动重试）",
                         extra={"tenant_id": tenant_id},
                     )
+            # 内置插件之后，把管理员上传的平台插件也补进各租户库。
+            await platform_plugin_sync.sync_all()
 
         # 租户管理（控制面）：tenants 注册表在控制库（未单独配置控制 DSN 时
         # 即主库），UoW 必须固定控制池，不能用按租户头路由的默认
@@ -356,7 +368,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             provisioner=provisioner,
             # 分库模式：新建租户即向该租户库预装内置插件/工具，无需重启 worker。
             bootstrapper=(
-                TenantBuiltinBootstrap(tenant_pools) if provisioner is not None else None
+                TenantBuiltinBootstrap(tenant_pools, platform_plugin_sync=platform_plugin_sync)
+                if provisioner is not None
+                else None
             ),
         )
         app.state.container = replace(app.state.container, tenant_manager=tenant_manager)
