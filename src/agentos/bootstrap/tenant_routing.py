@@ -36,6 +36,9 @@ def build_tenant_pool_manager(
         directory=directory,
         cache_size=config.tenant_pool_cache_size,
         idle_seconds=float(config.tenant_pool_idle_seconds),
+        # 与主池同口径：工具调用按步骤并发，租户池过小会让并发事务排队等连接。
+        pool_min_size=config.database_pool_min,
+        pool_max_size=config.database_pool_max,
     )
     if directory.multi_db_enabled:
         LOGGER.info("租户分库路由已启用（模板含 {tenant_id} 占位）")

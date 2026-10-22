@@ -329,7 +329,6 @@ async def test_fencing_failure_blocks_runner_write() -> None:
         await runner._lock_current_lease(
             cast(Any, _LeaseUow()),
             task_id=uuid.uuid4(),
-            lease_check=None,
             lease_worker_id="worker",
             fencing_token=1,
         )

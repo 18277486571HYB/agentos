@@ -696,11 +696,15 @@ class TaskLoopRunner:
         uow: UnitOfWork,
         *,
         task_id: uuid.UUID,
-        lease_check: Callable[[], Awaitable[None]] | None,
         lease_worker_id: str | None,
         fencing_token: int | None,
     ) -> None:
-        """在业务事务中锁定 fencing lease，避免检查后被接管再提交。"""
+        """在业务事务中锁定 fencing lease，避免检查后被接管再提交。
+
+        校验必须复用事务自身的连接(``uow.lock_task_lease``)。另取一条连接的
+        租约查询会在池连接全部被并发事务占满时永久等待：持有者等在池上，
+        等待者等在行锁上，直到 command_timeout 把等待者全部打成失败。
+        """
         if lease_worker_id is None or fencing_token is None:
             return
         current = await uow.lock_task_lease(
@@ -710,8 +714,6 @@ class TaskLoopRunner:
         )
         if current:
             return
-        if lease_check is not None:
-            await lease_check()
         raise RuntimeError("Task lease fencing 校验失败，禁止继续写入")
 
     async def _create_run(
@@ -731,6 +733,8 @@ class TaskLoopRunner:
             agent_id=agent_id,
             metadata={"task_id": str(task_id)},
         )
+        if lease_check is not None:
+            await lease_check()
         uow = self._uow_factory()
         async with uow as u:
             await self._lock_session_for_write(
@@ -741,15 +745,10 @@ class TaskLoopRunner:
             await self._lock_current_lease(
                 u,
                 task_id=task_id,
-                lease_check=lease_check,
                 lease_worker_id=lease_worker_id,
                 fencing_token=fencing_token,
             )
-            if lease_check is not None:
-                await lease_check()
             await u.runs.save_run(run)
-            if lease_check is not None:
-                await lease_check()
             await u.commit()
         return run
 
@@ -1023,12 +1022,15 @@ class TaskLoopRunner:
         lease_worker_id: str | None = None,
         fencing_token: int | None = None,
     ) -> None:
-        """持久化一轮推理步骤：AgentStep + MODEL_RESPONSE 事件 + UsageRecord + usage_recorded 事件。"""
+        """持久化一轮推理步骤：AgentStep + MODEL_RESPONSE 事件 + UsageRecord +
+        usage_recorded 事件。"""
         step = AgentStep.create(
             run_id=run_id,
             tenant_id=tenant_id,
             step_index=step_index,
         )
+        if lease_check is not None:
+            await lease_check()
         uow = self._uow_factory()
         async with uow as u:
             await self._lock_session_for_write(
@@ -1039,12 +1041,9 @@ class TaskLoopRunner:
             await self._lock_current_lease(
                 u,
                 task_id=task_id,
-                lease_check=lease_check,
                 lease_worker_id=lease_worker_id,
                 fencing_token=fencing_token,
             )
-            if lease_check is not None:
-                await lease_check()
             await u.runs.save_step(step)
 
             # MODEL_RESPONSE 事件
@@ -1111,8 +1110,6 @@ class TaskLoopRunner:
                     },
                 )
                 await u.events.append(usage_event)
-            if lease_check is not None:
-                await lease_check()
             await u.commit()
 
     async def _publish_index_message(
@@ -1208,6 +1205,8 @@ class TaskLoopRunner:
             intent=f"执行工具 {tool_call.tool_name}（step_index={step_index}）",
             metadata={"tool_call_id": tool_call.id, "tool_name": tool_call.tool_name},
         )
+        if lease_check is not None:
+            await lease_check()
         uow = self._uow_factory()
         async with uow as u:
             await self._lock_session_for_write(
@@ -1218,15 +1217,10 @@ class TaskLoopRunner:
             await self._lock_current_lease(
                 u,
                 task_id=task_id,
-                lease_check=lease_check,
                 lease_worker_id=lease_worker_id,
                 fencing_token=fencing_token,
             )
-            if lease_check is not None:
-                await lease_check()
             await u.operations.save(op)
-            if lease_check is not None:
-                await lease_check()
             await u.commit()
 
         # 执行工具（副作用已发出后更新 Operation）
@@ -1345,12 +1339,9 @@ class TaskLoopRunner:
             await self._lock_current_lease(
                 u2,
                 task_id=task_id,
-                lease_check=lease_check,
                 lease_worker_id=lease_worker_id,
                 fencing_token=fencing_token,
             )
-            if lease_check is not None:
-                await lease_check()
             await u2.operations.save(final_op)
             tool_event = AgentEvent.create(
                 tenant_id=tenant_id,
@@ -1363,8 +1354,6 @@ class TaskLoopRunner:
             )
             persisted_tool_event = await u2.events.append(tool_event)
             await self._publish_index_message(u2, persisted_tool_event)
-            if lease_check is not None:
-                await lease_check()
             await u2.commit()
 
         if cancellation_requested:
@@ -1383,6 +1372,8 @@ class TaskLoopRunner:
         fencing_token: int | None = None,
     ) -> None:
         """将 AgentRun 迁移到终态。"""
+        if lease_check is not None:
+            await lease_check()
         uow = self._uow_factory()
         async with uow as u:
             await self._lock_session_for_write(
@@ -1393,16 +1384,11 @@ class TaskLoopRunner:
             await self._lock_current_lease(
                 u,
                 task_id=task_id,
-                lease_check=lease_check,
                 lease_worker_id=lease_worker_id,
                 fencing_token=fencing_token,
             )
-            if lease_check is not None:
-                await lease_check()
             updated = run.with_status(status)
             await u.runs.save_run(updated)
-            if lease_check is not None:
-                await lease_check()
             await u.commit()
 
     async def _load_tool_definitions(
