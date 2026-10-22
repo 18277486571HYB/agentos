@@ -446,6 +446,10 @@ async def _event_stream(
 
     subscriber = cast(TokenStreamSubscriber | None, stream_subscriber)
     if subscriber is None:
+        # 没有 Redis delta 订阅时只能轮询：同样要有心跳，否则安静的事件流
+        # 对代理和浏览器就是一条永不响应的连接。
+        fallback_loop = asyncio.get_running_loop()
+        fallback_last_emit = fallback_loop.time()
         while True:
             await asyncio.sleep(1)
             try:
@@ -459,11 +463,16 @@ async def _event_stream(
                     "SSE 轮询失败，跳过本轮",
                     extra={"session_id": str(session_id), "tenant_id": tenant_id},
                 )
-                continue
+                new_events = []
             for event in new_events:
                 if event.sequence is not None:
                     current_seq = event.sequence
                 yield event_frame(event)
+            if new_events:
+                fallback_last_emit = fallback_loop.time()
+            elif fallback_loop.time() - fallback_last_emit >= 15.0:
+                fallback_last_emit = fallback_loop.time()
+                yield ": ping\n\n"
         return
 
     delta_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
@@ -499,20 +508,26 @@ async def _event_stream(
     subscriber_task = asyncio.create_task(forward_deltas(), name="sse-delta-subscriber")
     poll_task = asyncio.create_task(poll_events(), name="sse-event-poll")
     delta_task = asyncio.create_task(delta_queue.get(), name="sse-delta-read")
+    # 心跳必须按「距上次出帧多久」判断，不能依赖 asyncio.wait 超时：
+    # poll_events 是瞬时完成的查询，wait 每次都立即返回，超时分支永远进不去，
+    # 事件流一旦安静下来就不会再吐任何字节，代理侧只能一直阻塞在 read 上。
+    heartbeat_seconds = 15.0
+    poll_interval_seconds = 1.0
+    loop = asyncio.get_running_loop()
+    last_emit = loop.time()
     try:
         while True:
             done, _ = await asyncio.wait(
                 {poll_task, delta_task},
-                timeout=15.0,
+                timeout=heartbeat_seconds,
                 return_when=asyncio.FIRST_COMPLETED,
             )
-            if not done:
-                yield ": ping\n\n"
-                continue
+            emitted = False
 
             if delta_task in done:
                 yield delta_frame(delta_task.result())
                 delta_task = asyncio.create_task(delta_queue.get(), name="sse-delta-read")
+                emitted = True
 
             if poll_task in done:
                 try:
@@ -527,7 +542,17 @@ async def _event_stream(
                         if event.sequence is not None:
                             current_seq = event.sequence
                         yield event_frame(event)
+                        emitted = True
+                # 轮询本身没有等待时间，必须补一个间隔，否则循环会以数据库
+                # 查询的速度空转。
+                await asyncio.sleep(poll_interval_seconds)
                 poll_task = asyncio.create_task(poll_events(), name="sse-event-poll")
+
+            if emitted:
+                last_emit = loop.time()
+            elif loop.time() - last_emit >= heartbeat_seconds:
+                last_emit = loop.time()
+                yield ": ping\n\n"
     finally:
         for task in (subscriber_task, poll_task, delta_task):
             if not task.done():
