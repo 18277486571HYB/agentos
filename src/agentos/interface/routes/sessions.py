@@ -395,6 +395,20 @@ async def cancel_task(
 # ---------------------------------------------------------------------------
 
 
+def _event_payload(event: Any) -> dict[str, Any]:
+    """事件的 JSON 投影；SSE 帧与历史查询共用，保证两条路径字段一致。"""
+    return {
+        "id": str(event.id),
+        "event_type": event.event_type,
+        "session_id": str(event.session_id),
+        "task_id": str(event.task_id) if event.task_id else None,
+        "sequence": event.sequence,
+        "step_index": event.step_index,
+        "payload": event.payload,
+        "occurred_at": event.occurred_at.isoformat(),
+    }
+
+
 async def _event_stream(
     *,
     tenant_id: str,
@@ -411,19 +425,7 @@ async def _event_stream(
     current_seq = after_sequence
 
     def event_frame(event: Any) -> str:
-        data = json.dumps(
-            {
-                "id": str(event.id),
-                "event_type": event.event_type,
-                "session_id": str(event.session_id),
-                "task_id": str(event.task_id) if event.task_id else None,
-                "sequence": event.sequence,
-                "step_index": event.step_index,
-                "payload": event.payload,
-                "occurred_at": event.occurred_at.isoformat(),
-            },
-            ensure_ascii=False,
-        )
+        data = json.dumps(_event_payload(event), ensure_ascii=False)
         return f"id: {event.sequence}\nevent: agent_event\ndata: {data}\n\n"
 
     def delta_frame(frame: dict[str, Any]) -> str:
@@ -558,6 +560,33 @@ async def _event_stream(
             if not task.done():
                 task.cancel()
         await asyncio.gather(subscriber_task, poll_task, delta_task, return_exceptions=True)
+
+
+@router.get(
+    "/sessions/{session_id}/events/history",
+    summary="按序查询 Session 的已落库事件",
+    description=(
+        "以 JSON 数组一次性返回 Session 的事件，供控制台从事实源重建历史对话。\n\n"
+        "与 SSE 接口共用同一份事件和字段结构，但读完即返回，不建立长连接。"
+        "`after_sequence` 可选，用于增量补齐。"
+    ),
+)
+async def list_session_events(
+    session_id: uuid.UUID,
+    principal: PrincipalDep,
+    request: Request,
+    after_sequence: int | None = None,
+) -> list[dict[str, Any]]:
+    svc = _get_task_svc(request)
+    try:
+        events = await svc.load_session_events(
+            tenant_id=principal.tenant_id,
+            session_id=session_id,
+            after_sequence=after_sequence,
+        )
+    except NotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return [_event_payload(event) for event in events]
 
 
 @router.get(

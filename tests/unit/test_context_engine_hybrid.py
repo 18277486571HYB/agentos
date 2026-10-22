@@ -224,3 +224,136 @@ async def test_retrieval_failure_keeps_recent_and_middle_fallback() -> None:
     )
 
     assert [message.content for message in messages] == ["message-2", "message-3"]
+
+
+@pytest.mark.asyncio
+async def test_failed_task_tool_output_is_dropped_so_user_question_survives_budget() -> None:
+    """失败任务的大段工具输出不能挤掉用户最初的提问。
+
+    回归场景：用户问一句 → 任务跑了十几步检索后失败 → 用户只说「继续」。
+    若失败任务的工具结果全部留在上下文里，预算裁剪会把最开始那条用户消息
+    挤出窗口，模型只能看到一串 assistant 和「继续」，于是回复「没有上下文」。
+    """
+    failed_task = uuid.uuid4()
+    followup_task = uuid.uuid4()
+    huge_output = "检索结果" * 3000
+    events = [
+        _event(
+            1,
+            EventType.USER_MESSAGE,
+            task_id=failed_task,
+            payload={"content": "最近有日志报错吗"},
+        ),
+    ]
+    for index in range(2, 8):
+        call_id = f"call-{index}"
+        events.append(
+            _event(
+                index * 10,
+                EventType.MODEL_RESPONSE,
+                task_id=failed_task,
+                payload={
+                    "content": f"第 {index} 步的判断",
+                    "tool_calls": [{"id": call_id, "name": "ops.list_events", "arguments": "{}"}],
+                },
+            )
+        )
+        events.append(
+            _event(
+                index * 10 + 1,
+                EventType.TOOL_RESULT,
+                task_id=failed_task,
+                correlation_id=call_id,
+                payload={"output": huge_output},
+            )
+        )
+    events.append(
+        _event(99, EventType.TASK_FAILED, task_id=failed_task, payload={"error": "模型服务不可用"})
+    )
+    events.append(
+        _event(100, EventType.USER_MESSAGE, task_id=followup_task, payload={"content": "继续"})
+    )
+
+    engine = ContextEngine(_Store(events), _Retriever())
+    messages = await engine.build_context(
+        session_id=SESSION_ID,
+        tenant_id="tenant-a",
+        query="继续",
+        loop_config=LoopConfig(max_context_chars=20_000, context_recent_window=20),
+        current_input="继续",
+    )
+
+    contents = [message.content for message in messages]
+    # 最初的提问必须还在，且上下文以用户消息开头。
+    assert contents[0] == "最近有日志报错吗"
+    assert contents[-1] == "继续"
+    assert messages[0].role == MessageRole.USER
+    # 失败任务的工具结果被丢弃，模型自己的结论保留。
+    assert not any(message.role == MessageRole.TOOL for message in messages)
+    assert "第 7 步的判断" in contents
+    # 每条 assistant 都不再引用已丢弃的工具调用，避免出现孤立配对。
+    assert all(not message.tool_calls for message in messages)
+
+
+@pytest.mark.asyncio
+async def test_budget_trim_keeps_previous_user_turn_when_it_fits() -> None:
+    """预算只够一段时，从上一个用户轮次起保留，而不是从中间截断。"""
+    events = [
+        _event(1, EventType.USER_MESSAGE, payload={"content": "上一个问题"}),
+        _event(2, EventType.MODEL_RESPONSE, payload={"content": "上一条回答"}),
+        _event(3, EventType.USER_MESSAGE, payload={"content": "继续"}),
+        _event(4, EventType.MODEL_RESPONSE, payload={"content": "这一条回答"}),
+    ]
+    engine = ContextEngine(_Store(events), _Retriever())
+
+    messages = await engine.build_context(
+        session_id=SESSION_ID,
+        tenant_id="tenant-a",
+        query="继续",
+        loop_config=LoopConfig(max_context_chars=1000, context_recent_window=20),
+        current_input="继续",
+    )
+
+    assert [message.content for message in messages] == [
+        "上一个问题",
+        "上一条回答",
+        "继续",
+        "这一条回答",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_budget_trim_never_drops_current_user_message() -> None:
+    """单轮就超预算时，丢弃轮内工具组也要保住用户消息本身。"""
+    call_id = "call-1"
+    events = [
+        _event(1, EventType.USER_MESSAGE, payload={"content": "当前问题"}),
+        _event(
+            2,
+            EventType.MODEL_RESPONSE,
+            payload={
+                "content": "查一下",
+                "tool_calls": [{"id": call_id, "name": "ops.list_events", "arguments": "{}"}],
+            },
+        ),
+        _event(
+            3,
+            EventType.TOOL_RESULT,
+            correlation_id=call_id,
+            payload={"output": "结果" * 5000},
+        ),
+        _event(4, EventType.MODEL_RESPONSE, payload={"content": "最终答复"}),
+    ]
+    engine = ContextEngine(_Store(events), _Retriever())
+
+    messages = await engine.build_context(
+        session_id=SESSION_ID,
+        tenant_id="tenant-a",
+        query="当前问题",
+        loop_config=LoopConfig(max_context_chars=1000, context_recent_window=20),
+        current_input="当前问题",
+    )
+
+    assert messages[0].role == MessageRole.USER
+    assert messages[0].content == "当前问题"
+    assert messages[-1].content == "最终答复"

@@ -557,6 +557,19 @@ active → archived
 
 ---
 
+### GET /v1/sessions/{session_id}/events/history — 历史事件查询
+
+一次性返回 Session 已落库的事件（JSON 数组，按 `sequence` 升序），用于控制台从事实源重建历史对话。与 SSE 接口共用同一份事件和字段结构（`id`、`event_type`、`session_id`、`task_id`、`sequence`、`step_index`、`payload`、`occurred_at`），但读完即返回，不建立长连接。
+
+| 参数 | 位置 | 必填 | 说明 |
+|---|---|---|---|
+| `session_id` | path | 是 | 目标 Session |
+| `after_sequence` | query | 否 | 只返回该 sequence 之后的事件，用于增量补齐 |
+
+**响应（200）**：事件对象数组，可直接按事件类型复用 SSE 的渲染逻辑；事件不存在时返回空数组，Session 不存在返回 404。
+
+---
+
 ## 平台管理域接口（0.11.0 新增）
 
 供管理控制台（chat-console）使用的平台管理面，全部要求**平台管理员**身份。
@@ -999,3 +1012,4 @@ my-plugin.zip
 | 0.20.0 | 2026-10-20 | zip 插件包上传：新增 `POST /v1/plugins/package/preview`（只解析、不入库）与 `POST /v1/plugins/package`（解析 → 入库 → 默认直接安装）。包内只需 `plugin.json`（或 `manifest.json`）声明清单，工具可内联或放 `tools/*.json`；包只承载声明，不落盘、不执行其中代码。上限 5 MB / 256 条目 / 单条目 1 MB，拒绝符号链接与路径穿越。`PluginResponse` 新增 `builtin` 字段，内置判定由「平台租户」收敛为「平台租户且清单名以 `com.chatmov.builtin.` 开头」——修复管理员通过 zip 上传的第三方插件被误标内置、无法卸载的问题 |
 | 0.21.0 | 2026-10-21 | **分库修复**：平台作用域上传 / 安装 / 卸载插件后，控制库的插件与工具会幂等复制进每个租户库（行 id 不变，内置插件除外），新建租户库时同步；API 启动时补一次历史数据。此前工具可见性 SQL（`tenant_id IN (租户, '__platform__')`）只在单库内成立，租户库没有这些行，会话的工具清单里根本没有刚装插件的工具，模型也就无从调用。单库部署行为不变 |
 
+| 0.22.0 | 2026-10-22 | 新增 `GET /v1/sessions/{session_id}/events/history`：一次性返回会话已落库事件（JSON 数组，支持 `after_sequence` 增量），与 SSE 共用同一份事件与字段结构，供控制台从事实源重建历史对话。上下文重建同时修复两处缺陷：失败任务的工具过程不再进入后续上下文（避免上万字工具输出挤掉用户提问），预算裁剪改为从用户轮次切分而非从头部丢弃消息组 |

@@ -197,6 +197,10 @@ class ContextEngine:
             return self._fallback_current_input(current_input)
 
         compaction_event, post_compaction = self._split_at_last_compaction(all_events)
+        # 失败任务的中间步骤先剔除，再切窗口：失败任务常留下成批的检索/工具
+        # 结果，它们对后续对话没有推进作用，却足以把预算吃满，进而把用户
+        # 最初的那句提问挤出窗口。
+        post_compaction = self._drop_failed_task_steps(post_compaction)
         legacy_task_ids = self._legacy_task_ids(post_compaction)
         recent_tail, middle_window = self._split_recent_tail(
             post_compaction,
@@ -417,6 +421,43 @@ class ContextEngine:
         )
 
     @staticmethod
+    def _drop_failed_task_steps(events: list[AgentEvent]) -> list[AgentEvent]:
+        """剔除已失败任务的中间工具过程，保留它各步的结论正文。
+
+        失败任务的工具结果既不能推进对话（任务已经中止），又往往是大段检索
+        原文；把它们留在上下文里会挤占预算，导致更早的用户提问被裁掉，模型
+        随后只能看到一串 assistant/tool 和一句「继续」。各步 assistant 正文
+        是模型自己的判断，篇幅很小，去掉 tool_calls 后作为普通回复保留。
+        """
+        failed_task_ids = {
+            event.task_id
+            for event in events
+            if event.event_type == EventType.TASK_FAILED and event.task_id is not None
+        }
+        if not failed_task_ids:
+            return events
+        kept: list[AgentEvent] = []
+        for event in events:
+            if event.task_id not in failed_task_ids:
+                kept.append(event)
+                continue
+            if event.event_type in {EventType.TOOL_RESULT, EventType.TOOL_ERROR}:
+                continue
+            if event.event_type == EventType.MODEL_RESPONSE:
+                content = str(event.payload.get("content", "")).strip()
+                if not content:
+                    # 失败任务里纯工具调用或空响应都没有正文可留，留着只会
+                    # 在上下文里形成无信息的连续 assistant 消息。
+                    continue
+                if event.payload.get("tool_calls"):
+                    # 工具调用与结果成对才能进消息列表；结果既然不保留，调用也一并
+                    # 摘掉，使这条正文退化为不需要配对的历史回复。
+                    kept.append(replace(event, payload={**event.payload, "tool_calls": []}))
+                    continue
+            kept.append(event)
+        return kept
+
+    @staticmethod
     def _legacy_task_ids(events: list[AgentEvent]) -> set[uuid.UUID]:
         user_task_ids = {
             event.task_id
@@ -530,8 +571,45 @@ class ContextEngine:
         groups = message_groups(messages)
         system_groups = [group for group in groups if group[0].role == MessageRole.SYSTEM]
         non_system_groups = [group for group in groups if group[0].role != MessageRole.SYSTEM]
-        total = sum(message_size(message) for group in groups for message in group)
-        while non_system_groups and total > budget:
-            removed = non_system_groups.pop(0)
-            total -= sum(message_size(message) for message in removed)
-        return [message for group in system_groups + non_system_groups for message in group]
+        if not non_system_groups:
+            return [message for group in system_groups for message in group]
+
+        def group_size(group: list[ModelMessage]) -> int:
+            return sum(message_size(message) for message in group)
+
+        def assemble(kept: list[list[ModelMessage]]) -> list[ModelMessage]:
+            return [message for group in system_groups + kept for message in group]
+
+        # 用户消息是唯一可靠的裁剪锚点：从它处切开，剩下的上下文仍能自洽地
+        # 回答「我在回应什么」。无差别从头部丢弃消息组会让上下文退化成以
+        # assistant/tool 开头，用户随后追问「继续」时模型无从判断所指。
+        user_positions = [
+            index
+            for index, group in enumerate(non_system_groups)
+            if group[0].role == MessageRole.USER
+        ]
+        current_anchor = user_positions[-1] if user_positions else 0
+        # 上一轮提问也尽量留住：单字追问（「继续」「好的」）本身不带信息，
+        # 全靠它前一格的提问才有意义。
+        previous_anchor = (
+            user_positions[-2] if len(user_positions) >= 2 else current_anchor
+        )
+        if sum(group_size(group) for group in non_system_groups[previous_anchor:]) <= budget:
+            return assemble(non_system_groups[previous_anchor:])
+
+        # 最近两轮就超预算：退回只保当前轮，再在轮内从旧到新丢弃工具组，
+        # 但用户消息和它之后的最后一条回复必须留下。
+        kept = non_system_groups[current_anchor:]
+        while len(kept) > 1 and sum(group_size(group) for group in kept) > budget:
+            removable = next(
+                (
+                    index
+                    for index in range(1, len(kept))
+                    if kept[index][0].role != MessageRole.USER
+                ),
+                None,
+            )
+            if removable is None:
+                break
+            kept = kept[:removable] + kept[removable + 1:]
+        return assemble(kept)
