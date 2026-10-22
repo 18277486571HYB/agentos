@@ -454,3 +454,67 @@ async def test_artifact_service_hides_cross_session_access(tmp_path: Path) -> No
         await svc.read_content(
             tenant_id="tenant", session_id=session_id, artifact_id=artifact.id
         )
+
+
+# ── 分块写入 ──────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_chunked_write_joins_chunks_on_finalize() -> None:
+    sink = _FakeSink()
+    ctx = ToolInvocationContext(tenant_id="t", task_id=str(uuid.uuid4()), artifact_sink=sink)
+    from agentos.infrastructure.tools.builtin_tools import (
+        document_write_append,
+        document_write_finalize,
+        document_write_start,
+    )
+
+    started = json.loads(
+        await document_write_start({"display_name": "长报告.md", "content": "# 标题\n"}, ctx)
+    )
+    draft_id = started["draft_id"]
+    appended = json.loads(
+        await document_write_append({"draft_id": draft_id, "content": "第一段。"}, ctx)
+    )
+    assert appended["chars"] == len("# 标题\n") + len("第一段。")
+
+    output = json.loads(await document_write_finalize({"draft_id": draft_id}, ctx))
+    assert output["saved"] is True
+    assert output["display_name"] == "长报告.md"
+    assert sink.calls[0]["content"].decode("utf-8") == "# 标题\n第一段。"
+    assert sink.calls[0]["mime_type"].startswith("text/markdown")
+
+
+@pytest.mark.asyncio
+async def test_finalize_consumes_draft_once() -> None:
+    sink = _FakeSink()
+    ctx = ToolInvocationContext(tenant_id="t", task_id=str(uuid.uuid4()), artifact_sink=sink)
+    from agentos.infrastructure.tools.builtin_tools import (
+        document_write_finalize,
+        document_write_start,
+    )
+
+    draft_id = json.loads(
+        await document_write_start({"display_name": "a.md", "content": "正文"}, ctx)
+    )["draft_id"]
+    await document_write_finalize({"draft_id": draft_id}, ctx)
+    again = await document_write_finalize({"draft_id": draft_id}, ctx)
+    assert "草稿不存在或已结束" in again
+
+
+@pytest.mark.asyncio
+async def test_draft_is_scoped_to_task() -> None:
+    """同一 draft_id 在另一个任务里不可用，避免跨任务串稿。"""
+    sink = _FakeSink()
+    task_a = ToolInvocationContext(tenant_id="t", task_id=str(uuid.uuid4()), artifact_sink=sink)
+    task_b = ToolInvocationContext(tenant_id="t", task_id=str(uuid.uuid4()), artifact_sink=sink)
+    from agentos.infrastructure.tools.builtin_tools import (
+        document_write_append,
+        document_write_start,
+    )
+
+    draft_id = json.loads(
+        await document_write_start({"display_name": "a.md", "content": "甲"}, task_a)
+    )["draft_id"]
+    blocked = await document_write_append({"draft_id": draft_id, "content": "乙"}, task_b)
+    assert "草稿不存在或已结束" in blocked

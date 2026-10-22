@@ -77,7 +77,9 @@ def test_parse_time_bound_accepts_iso_date_and_relative() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _event(index: int = 1, *, preview: str = '{"error":"boom"}') -> AdminEventSummary:
+def _event(
+    index: int = 1, *, preview: str = '{"error":"boom"}', size: int = 0
+) -> AdminEventSummary:
     return AdminEventSummary(
         id=uuid.UUID(int=index),
         session_id=uuid.UUID(int=100 + index),
@@ -85,6 +87,7 @@ def _event(index: int = 1, *, preview: str = '{"error":"boom"}') -> AdminEventSu
         event_type="task_failed",
         occurred_at=datetime(2026, 10, 19, 10, index, tzinfo=UTC),
         payload_preview=preview,
+        payload_size=size,
     )
 
 
@@ -95,7 +98,18 @@ def test_events_page_has_footer_with_next_offset() -> None:
     assert "offset=2" in text
     assert "还有 3 条" in text
     assert "task_failed" in text
-    assert '{"error":"boom"}' in text
+    assert "payload_chars=" in text
+
+
+def test_events_page_hides_payload_unless_requested() -> None:
+    page = AdminPageView(items=[_event(1, preview='{"error":"boom"}', size=16)], total=1)
+    default = format_events_page(page, offset=0)
+    assert "payload_chars=16" in default
+    assert '{"error":"boom"}' not in default
+    assert "ops.get_event" in default
+
+    with_payload = format_events_page(page, offset=0, include_payload=True)
+    assert '{"error":"boom"}' in with_payload
 
 
 def test_events_page_last_page_and_empty_hint() -> None:
@@ -109,11 +123,11 @@ def test_events_page_last_page_and_empty_hint() -> None:
 
 def test_events_preview_is_truncated_with_original_length() -> None:
     page = AdminPageView(items=[_event(1, preview="x" * 800)], total=1)
-    text = format_events_page(page, offset=0)
+    text = format_events_page(page, offset=0, include_payload=True)
     assert "已截断，原长 800 字符" in text
 
 
-def test_tasks_page_prioritises_error_and_previews() -> None:
+def test_tasks_page_prioritises_error_and_hides_previews_by_default() -> None:
     task = AdminTaskSummary(
         id=uuid.UUID(int=7),
         session_id=uuid.UUID(int=8),
@@ -126,10 +140,14 @@ def test_tasks_page_prioritises_error_and_previews() -> None:
         updated_at=datetime(2026, 10, 19, 9, 1, tzinfo=UTC),
         finished_at=datetime(2026, 10, 19, 9, 1, tzinfo=UTC),
     )
-    text = format_tasks_page(AdminPageView(items=[task], total=1), offset=0)
-    assert "status=failed" in text
-    assert "error: model timeout" in text
-    assert "input: 写一份周报" in text
+    page = AdminPageView(items=[task], total=1)
+    default = format_tasks_page(page, offset=0)
+    assert "status=failed" in default
+    assert "error: model timeout" in default
+    assert "input:" not in default
+
+    with_preview = format_tasks_page(page, offset=0, include_preview=True)
+    assert "input: 写一份周报" in with_preview
 
 
 def test_sessions_page_renders_title_and_status() -> None:

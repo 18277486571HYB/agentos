@@ -357,3 +357,104 @@ async def test_budget_trim_never_drops_current_user_message() -> None:
     assert messages[0].role == MessageRole.USER
     assert messages[0].content == "当前问题"
     assert messages[-1].content == "最终答复"
+
+
+@pytest.mark.asyncio
+async def test_oversized_tool_group_is_projected_and_kept_in_context() -> None:
+    """超大工具组压缩为摘要：配对保留、短参数保留、长内容标注原长。
+
+    回归场景：模型把整篇文档塞进 document.write_text 的 content 参数，
+    又把一次全文查询结果原样留在历史里。不压缩时这一组就超过预算，随后
+    被整组裁掉，模型再也看不到「刚才做过什么」。
+    """
+    task_id = uuid.uuid4()
+    events = [
+        _event(1, EventType.USER_MESSAGE, task_id=task_id, payload={"content": "写方案"}),
+        _event(
+            2,
+            EventType.MODEL_RESPONSE,
+            task_id=task_id,
+            payload={
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call-write",
+                        "type": "function",
+                        "name": "document.write_text",
+                        "arguments": {"display_name": "方案.md", "content": "正文" * 5000},
+                    }
+                ],
+                "reasoning_content": "先写文件",
+            },
+        ),
+        _event(
+            3,
+            EventType.TOOL_RESULT,
+            task_id=task_id,
+            correlation_id="call-write",
+            payload={
+                "tool_call_id": "call-write",
+                "tool_name": "document.write_text",
+                "output": "结果" * 5000,
+            },
+        ),
+        _event(4, EventType.MODEL_RESPONSE, task_id=task_id, payload={"content": "已生成"}),
+    ]
+    engine = ContextEngine(_Store(events), _Retriever())
+
+    messages = await engine.build_context(
+        session_id=SESSION_ID,
+        tenant_id="tenant-a",
+        query="写方案",
+        loop_config=LoopConfig(max_context_chars=20000, context_recent_window=20),
+    )
+
+    assert [message.role for message in messages] == [
+        MessageRole.USER,
+        MessageRole.ASSISTANT,
+        MessageRole.TOOL,
+        MessageRole.ASSISTANT,
+    ]
+    call = messages[1].tool_calls[0]
+    assert call.id == "call-write"
+    assert call.args["display_name"] == "方案.md"
+    assert "原长 10000 字符" in call.args["content"]
+    assert messages[1].reasoning_content is None
+    assert messages[2].tool_call_id == "call-write"
+    assert "原长 10000 字符" in messages[2].content
+
+
+@pytest.mark.asyncio
+async def test_small_tool_group_is_not_projected() -> None:
+    task_id = uuid.uuid4()
+    events = [
+        _event(1, EventType.USER_MESSAGE, task_id=task_id, payload={"content": "几点了"}),
+        _event(
+            2,
+            EventType.MODEL_RESPONSE,
+            task_id=task_id,
+            payload={
+                "content": "",
+                "tool_calls": [{"id": "call-time", "name": "time.now", "arguments": {}}],
+                "reasoning_content": "直接调用",
+            },
+        ),
+        _event(
+            3,
+            EventType.TOOL_RESULT,
+            task_id=task_id,
+            correlation_id="call-time",
+            payload={"tool_call_id": "call-time", "output": "2026-10-22T10:00:00Z"},
+        ),
+    ]
+    engine = ContextEngine(_Store(events), _Retriever())
+
+    messages = await engine.build_context(
+        session_id=SESSION_ID,
+        tenant_id="tenant-a",
+        query="几点了",
+        loop_config=LoopConfig(max_context_chars=20000, context_recent_window=20),
+    )
+
+    assert messages[1].reasoning_content == "直接调用"
+    assert messages[2].content == "2026-10-22T10:00:00Z"

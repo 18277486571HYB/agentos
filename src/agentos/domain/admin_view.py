@@ -69,7 +69,11 @@ class AdminRunSummary:
 
 @dataclass(frozen=True, slots=True)
 class AdminEventSummary:
-    """事件列表项：payload_preview 为 payload 文本的截断（≤512 字符）。"""
+    """事件列表项：payload_preview 为 payload 文本的截断（≤512 字符）。
+
+    payload_size 是 payload 全文的字符数，供调用方在不取正文的前提下判断
+    是否需要 ops.get_event 细看——预览被截断时，长度差异是唯一的信号。
+    """
 
     id: uuid.UUID
     session_id: uuid.UUID
@@ -77,3 +81,4 @@ class AdminEventSummary:
     event_type: str
     occurred_at: datetime
     payload_preview: str
+    payload_size: int = 0

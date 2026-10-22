@@ -245,6 +245,7 @@ def test_admin_repo_maps_event_rows() -> None:
                 "event_type": "task_completed",
                 "occurred_at": now,
                 "payload_preview": '{"x": 1}',
+                "payload_size": 8,
                 "total_count": 1,
             }
         ]
@@ -254,6 +255,7 @@ def test_admin_repo_maps_event_rows() -> None:
         repo.list_events(tenant_id="acme", q="x", limit=100, offset=0)
     )
     assert page.items[0].payload_preview == '{"x": 1}'
+    assert page.items[0].payload_size == 8
     assert page.items[0].sequence == 3
     args = conn.calls[0][1]
     # 参数顺序：tenant_id, session_id, event_type, since, until, q, limit, offset

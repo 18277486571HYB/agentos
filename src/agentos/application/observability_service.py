@@ -56,6 +56,17 @@ def _optional_uuid(raw: Any) -> uuid.UUID | None:
         return None
 
 
+def _optional_bool(raw: Any) -> bool:
+    """可选开关：只把明确的真值视为开启，其余（含字符串 "false"）都是关闭。"""
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        return raw.strip().lower() in {"1", "true", "yes", "on"}
+    if isinstance(raw, (int, float)):
+        return raw != 0
+    return False
+
+
 def _uuid_error(field: str, raw: Any) -> str:
     return (
         f"参数 {field} 不是合法的 UUID：{raw!r}。"
@@ -89,7 +100,9 @@ class ObservabilityQueries:
                     limit=limit,
                     offset=offset,
                 )
-        return format_events_page(page, offset=offset)
+        return format_events_page(
+            page, offset=offset, include_payload=_optional_bool(args.get("include_payload"))
+        )
 
     async def get_event(self, tenant_id: str, args: dict[str, Any]) -> str:
         raw_event = args.get("event_id")
@@ -121,11 +134,14 @@ class ObservabilityQueries:
                     limit=limit,
                     offset=offset,
                 )
-        return format_tasks_page(page, offset=offset)
+        return format_tasks_page(
+            page, offset=offset, include_preview=_optional_bool(args.get("include_preview"))
+        )
 
     async def list_failed_tasks(self, tenant_id: str, args: dict[str, Any]) -> str:
         limit = clamp_limit(args.get("limit"))
         offset = clamp_offset(args.get("offset"))
+        include_preview = _optional_bool(args.get("include_preview"))
         with self._scope(tenant_id):
             async with self._uow_factory() as uow:
                 page = await uow.admin_queries.list_tasks(
@@ -136,7 +152,7 @@ class ObservabilityQueries:
                 )
         since = parse_time_bound(args.get("since"))
         if since is None:
-            return format_tasks_page(page, offset=offset)
+            return format_tasks_page(page, offset=offset, include_preview=include_preview)
         # 管理查询端口不支持下限时间参数；失败任务量小，取一页后本地过滤足够。
         filtered = AdminPageView[AdminTaskSummary](
             items=[item for item in page.items if item.created_at >= since],
@@ -148,7 +164,7 @@ class ObservabilityQueries:
                 f"（该窗口外共 {page.total} 条失败任务）。"
                 "\n提示：去掉 since 参数可查看全部失败任务。"
             )
-        return format_tasks_page(filtered, offset=offset)
+        return format_tasks_page(filtered, offset=offset, include_preview=include_preview)
 
     async def list_sessions(self, tenant_id: str, args: dict[str, Any]) -> str:
         limit = clamp_limit(args.get("limit"))

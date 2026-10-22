@@ -34,6 +34,8 @@ MAX_LIST_LIMIT = 50
 # 事件详情 payload 默认与上限：工具结果要能放下一份完整报错栈，但不能无界。
 DEFAULT_EVENT_PAYLOAD_CHARS = 4000
 MAX_EVENT_PAYLOAD_CHARS = 20000
+# 任务错误信息保留上限：堆栈开头通常足以定位原因，尾部多为重复帧。
+MAX_ERROR_CHARS = 400
 
 _RELATIVE_WINDOW = re.compile(r"^(\d+)([mhd])$")
 _TPage = TypeVar("_TPage")
@@ -144,19 +146,35 @@ def _empty(kind: str) -> str:
     return f"未找到匹配的{kind}（共 0 条）。"
 
 
-def format_events_page(page: AdminPageView[AdminEventSummary], *, offset: int) -> str:
-    """事件列表：时间、类型、事件 ID、会话、序号与 payload 预览。"""
+def format_events_page(
+    page: AdminPageView[AdminEventSummary],
+    *,
+    offset: int,
+    include_payload: bool = False,
+) -> str:
+    """事件列表：时间、类型、事件 ID、会话、序号；payload 仅给长度。
+
+    默认不渲染 payload 预览。列表项塞预览是当前上下文膨胀的最大来源
+    （每条最多 512 字符，25 条就超过 13K），而排障只需要知道「哪条值得看」；
+    要正文的模型可以按 event_id 调 ops.get_event 精确取一次。
+    """
     if not page.items:
         return _empty("事件") + _hint_events()
     lines = [f"事件 {len(page.items)} 条（共 {page.total} 条）："]
     for index, item in enumerate(page.items, start=1):
-        preview = item.payload_preview.strip() or "{}"
+        size = item.payload_size or len(item.payload_preview)
         lines.append(
             f"[{index}] {format_time(item.occurred_at)} type={item.event_type} "
-            f"event_id={item.id} session_id={item.session_id} seq={item.sequence}"
+            f"event_id={item.id} session_id={item.session_id} seq={item.sequence} "
+            f"payload_chars={size}"
         )
-        lines.append(f"    payload: {_truncate(preview, 512)}")
-    return "\n".join(lines) + _page_footer(page, offset=offset)
+        if include_payload:
+            preview = item.payload_preview.strip() or "{}"
+            lines.append(f"    payload: {_truncate(preview, 512)}")
+    footer = _page_footer(page, offset=offset)
+    if not include_payload:
+        footer += "\n需要某条事件的完整 payload 时用 ops.get_event（传 event_id）。"
+    return "\n".join(lines) + footer
 
 
 def format_event_detail(event: AgentEvent, *, max_chars: int) -> str:
@@ -176,8 +194,18 @@ def format_event_detail(event: AgentEvent, *, max_chars: int) -> str:
     )
 
 
-def format_tasks_page(page: AdminPageView[AdminTaskSummary], *, offset: int) -> str:
-    """任务列表：状态与错误优先，便于直接判断失败原因。"""
+def format_tasks_page(
+    page: AdminPageView[AdminTaskSummary],
+    *,
+    offset: int,
+    include_preview: bool = False,
+) -> str:
+    """任务列表：状态与错误优先，便于直接判断失败原因。
+
+    输入/输出预览默认不渲染：每条任务最多带 400 字符预览，翻两页就能把
+    上下文预算吃光，而排障通常只需要状态与错误原因。错误信息始终保留并
+    截断——它是「为什么失败」的唯一答案，砍掉就得让模型再查一次。
+    """
     if not page.items:
         return _empty("任务") + _hint_tasks()
     lines = [f"任务 {len(page.items)} 条（共 {page.total} 条）："]
@@ -188,11 +216,12 @@ def format_tasks_page(page: AdminPageView[AdminTaskSummary], *, offset: int) -> 
             f"finished={format_time(item.finished_at)}"
         )
         if item.error_message:
-            lines.append(f"    error: {item.error_message}")
-        if item.input_preview:
-            lines.append(f"    input: {item.input_preview}")
-        if item.output_preview:
-            lines.append(f"    output: {item.output_preview}")
+            lines.append(f"    error: {_truncate(item.error_message.strip(), MAX_ERROR_CHARS)}")
+        if include_preview:
+            if item.input_preview:
+                lines.append(f"    input: {_truncate(item.input_preview.strip(), 200)}")
+            if item.output_preview:
+                lines.append(f"    output: {_truncate(item.output_preview.strip(), 200)}")
     return "\n".join(lines) + _page_footer(page, offset=offset)
 
 

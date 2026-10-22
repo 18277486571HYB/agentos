@@ -6,6 +6,7 @@ ContextRetrieverPort 从 Elasticsearch 召回。该模块不依赖任何基础�
 
 from __future__ import annotations
 
+import json
 import logging
 import uuid
 from dataclasses import replace
@@ -44,6 +45,18 @@ _INDEXABLE_TYPES = frozenset(
         EventType.TOOL_ERROR,
     }
 )
+
+# 单个工具组的投影阈值：组内消息字符之和超过它才压缩。取预算的四分之一
+# （不低于下限）——一个组独占四分之一以上预算时，剩下的历史已放不下多少
+# 有效对话，压缩它比整组丢弃更划算。
+_MIN_SHRINK_GROUP_CHARS = 4000
+# 压缩后工具结果保留的开头字符数：足以看出成败、错误码与结果形状。
+_SHRINK_RESULT_HEAD_CHARS = 400
+# 压缩后工具参数中长字符串保留的字符数：短值（各类 ID、文件名）原样保留，
+# 模型才能继续引用它们。
+_SHRINK_ARG_VALUE_CHARS = 120
+# 嵌套参数整体转为占位说明的字符阈值，避免把大数组塞回上下文。
+_SHRINK_NESTED_CHARS = 600
 
 
 def _event_content(event: AgentEvent) -> str:
@@ -240,7 +253,10 @@ class ContextEngine:
 
         if current_input and not self._contains_current_user(messages, current_input):
             messages.append(ModelMessage(role=MessageRole.USER, content=current_input))
-        return self._budget_trim(messages, loop_config)
+        # 先投影再裁窗：超大的已完成工具组压缩成摘要后，整组通常就能留在
+        # 预算内，不必再按用户轮次成组丢弃——丢的是「这轮发生过什么」。
+        projected = self._shrink_oversized_groups(messages, loop_config)
+        return self._budget_trim(projected, loop_config)
 
     async def maybe_compress(
         self,
@@ -566,6 +582,35 @@ class ContextEngine:
         return ordered
 
     @staticmethod
+    def _shrink_oversized_groups(
+        messages: list[ModelMessage], loop_config: LoopConfig
+    ) -> list[ModelMessage]:
+        """把超大的已完成工具组投影成等价的紧凑摘要。
+
+        事实源是事件库，这里只改变发给模型的派生视图：一次整篇文档写入或
+        一次全文附件读取就能占掉数万字符，随后每一轮都要重复发送，直到它被
+        预算裁剪整组丢掉——丢掉的还包括「当时做过什么」。摘要在保留工具名、
+        tool_call_id 与参数键的前提下压缩体积，协议配对不变，模型仍能看懂
+        这一步调用了什么、返回了什么、原内容有多长。
+
+        按组处理而不是按单条消息：只裁 assistant 参数或只裁 tool 结果都会
+        让同一步骤前后不一致，也会把调用与结果的信息量压到同一侧。
+        """
+        limit = max(_MIN_SHRINK_GROUP_CHARS, loop_config.max_context_chars // 4)
+        groups = message_groups(messages)
+        projected: list[ModelMessage] = []
+        for group in groups:
+            if not group[0].tool_calls:
+                # 普通对话消息不动：用户原话与模型正文本身就是最值得保留的信息。
+                projected.extend(group)
+                continue
+            if sum(message_size(message) for message in group) <= limit:
+                projected.extend(group)
+                continue
+            projected.extend(_shrink_tool_group(group))
+        return projected
+
+    @staticmethod
     def _budget_trim(messages: list[ModelMessage], loop_config: LoopConfig) -> list[ModelMessage]:
         budget = loop_config.max_context_chars
         groups = message_groups(messages)
@@ -613,3 +658,50 @@ class ContextEngine:
                 break
             kept = kept[:removable] + kept[removable + 1:]
         return assemble(kept)
+
+
+def _shrink_tool_group(group: list[ModelMessage]) -> list[ModelMessage]:
+    """压缩一个超限工具组：参数长值摘要化、结果只留开头、丢弃历史推理。"""
+    head = group[0]
+    projected_head = replace(
+        head,
+        tool_calls=tuple(_shrink_tool_call(call) for call in head.tool_calls),
+        # reasoning 是当前轮推理的产物，历史组里重复发送只有体积没有信息。
+        reasoning_content=None,
+    )
+    projected_results = [
+        replace(message, content=_head_with_note(message.content, _SHRINK_RESULT_HEAD_CHARS))
+        for message in group[1:]
+    ]
+    return [projected_head, *projected_results]
+
+
+def _shrink_tool_call(call: ToolCall) -> ToolCall:
+    """参数逐键压缩；丢掉原始 JSON 文本，让发送时按压缩后的 args 重新序列化。"""
+    return replace(
+        call,
+        args={key: _shrink_arg_value(value) for key, value in call.args.items()},
+        arguments_json=None,
+    )
+
+
+def _shrink_arg_value(value: Any) -> Any:
+    """长字符串只留开头并标注原长；嵌套结构过大时整体换成占位说明。
+
+    短值必须原样保留：attachment_id、session_id、display_name 这类标识
+    参数是模型后续追问的唯一线索，摘要掉它们等于让模型失忆。
+    """
+    if isinstance(value, str):
+        return _head_with_note(value, _SHRINK_ARG_VALUE_CHARS)
+    if isinstance(value, (dict, list)):
+        size = len(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+        if size > _SHRINK_NESTED_CHARS:
+            return f"<{type(value).__name__} 参数，{size} 字符，已省略>"
+    return value
+
+
+def _head_with_note(text: str, limit: int) -> str:
+    """保留开头并标注原长，避免模型以为内容到此为止。"""
+    if len(text) <= limit:
+        return text
+    return f"{text[:limit]}…（已省略，原长 {len(text)} 字符）"

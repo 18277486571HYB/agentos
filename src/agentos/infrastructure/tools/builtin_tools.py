@@ -15,7 +15,7 @@ import json
 import re
 import uuid as uuid_mod
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 from agentos.capability.attachment_catalog import DEFAULT_CATALOG
 from agentos.domain.artifact import ArtifactType
@@ -25,8 +25,38 @@ from agentos.infrastructure.tools.tool_context import ToolInvocationContext, Wri
 _ATTACHMENT_ONLY_NOTE = (
     "[错误] 该版本 document.read_text 不再接受 content_base64。"
     "请在消息的附件清单中找到 attachment_id，改用 document.read_attachment 工具，"
-    "参数为 {'attachment_id': '<附件ID>', 'max_chars': 20000}。"
+    "参数为 {'attachment_id': '<附件ID>', 'mode': 'outline'}。"
 )
+
+# 所有可读错误统一前缀，调用方据此跳过目录渲染。
+_ERROR_PREFIX = "[错误]"
+
+# 附件读取：默认只给目录与开头，正文按章节/区间二次读取。
+# 长文档一次性全文返回是上下文膨胀的主要来源（单份交底书就有 9000+ 字符），
+# 而分析任务通常只需要其中一两节。
+READ_MODE_OUTLINE = "outline"
+READ_MODE_SECTION = "section"
+READ_MODE_RANGE = "range"
+READ_MODE_FULL = "full"
+_OUTLINE_HEAD_CHARS = 800
+_SECTION_DEFAULT_CHARS = 6000
+_MAX_SECTION_CHARS = 20000
+
+# 标题识别：Markdown 井号、中文序号（一、二、）、多级数字编号（3.2.1 ）
+_HEADING_PATTERN = re.compile(
+    r"^(?:#{1,6}\s+\S|[一二三四五六七八九十百]+[、.．]\s*\S|\d+(?:\.\d+)*[、.．]\s*\S)"
+)
+_NUMBERING_PREFIX = re.compile(
+    r"^(?:#{1,6}\s+|[一二三四五六七八九十百]+[、.．]|\d+(?:\.\d+)*[、.．])\s*"
+)
+
+
+class _Section(NamedTuple):
+    """文档中的一节：标题、在全文中的 [start, end) 字符区间。"""
+
+    title: str
+    start: int
+    end: int
 
 
 # ── 文档工具 ───────────────────────────────────────────────────────────────
@@ -56,7 +86,7 @@ async def document_read_text(args: dict[str, Any], ctx: ToolInvocationContext) -
 
 async def _read_attachment_text(args: dict[str, Any], ctx: ToolInvocationContext) -> str:
     attachment_id = str(args.get("attachment_id", "")).strip()
-    max_chars = int(args.get("max_chars", 20000))
+    mode = str(args.get("mode", "") or "").strip().lower() or READ_MODE_OUTLINE
     if not attachment_id:
         return "[错误] 缺少 attachment_id 参数；请使用附件清单中的附件 ID。"
     if ctx.attachment_resolver is None:
@@ -74,9 +104,126 @@ async def _read_attachment_text(args: dict[str, Any], ctx: ToolInvocationContext
         return f"[错误] 无法读取附件 {attachment_id}：{exc}"
 
     text = _extract_text(resolved.content, resolved.extension)
-    if len(text) > max_chars:
-        text = text[:max_chars] + f"\n...(已截断，原文 {len(text)} 字符)"
-    return text
+    if text.startswith(_ERROR_PREFIX):
+        # 解析失败或图片：原样返回，不再套目录。
+        return text
+    return _render_attachment(resolved.display_name, text, mode=mode, args=args)
+
+
+def _render_attachment(display_name: str, text: str, *, mode: str, args: dict[str, Any]) -> str:
+    """按读取模式渲染附件内容：目录 / 章节 / 区间 / 全文。"""
+    if mode == READ_MODE_FULL:
+        return _slice_with_note(text, 0, _clamp_chars(args.get("max_chars"), 20000))
+    if mode == READ_MODE_RANGE:
+        offset = _clamp_offset(args.get("offset"))
+        return _slice_with_note(text, offset, _clamp_chars(args.get("max_chars"), 4000))
+    if mode == READ_MODE_SECTION:
+        heading = str(args.get("heading", "")).strip()
+        if not heading:
+            return (
+                "[错误] mode=section 需要 heading 参数。"
+                "先用 mode=outline 查看章节目录，再按标题名读取。"
+            )
+        sections = _split_sections(text)
+        matched = _match_section(sections, heading)
+        if matched is None:
+            titles = "\n".join(f"  - {section.title}" for section in sections[:20])
+            available = titles or "（该文档没有可识别的标题行）"
+            return f"[错误] 未找到章节「{heading}」。可用章节：\n{available}"
+        limit = _clamp_chars(args.get("max_chars"), _SECTION_DEFAULT_CHARS)
+        body = text[matched.start : matched.end]
+        rendered = _slice_with_note(body, 0, limit, base_offset=matched.start)
+        return f"章节：{matched.title}（字符 {matched.start}-{matched.end}）\n\n{rendered}"
+    return _render_outline(display_name, text)
+
+
+def _render_outline(display_name: str, text: str) -> str:
+    """文档概览：元信息 + 章节目录 + 开头片段。"""
+    sections = _split_sections(text)
+    lines = [
+        f"文档：{display_name}",
+        f"总字符数：{len(text)}",
+    ]
+    if len(sections) <= 1 and not sections[0].title:
+        lines.append("章节：未识别到标题行（可按 mode=range + offset 分段读取）")
+    else:
+        lines.append(f"章节 {len(sections)} 个：")
+        for index, section in enumerate(sections, start=1):
+            lines.append(
+                f"  [{index}] {section.title or '（前言）'} "
+                f"chars={section.end - section.start} start={section.start}"
+            )
+    head = text[:_OUTLINE_HEAD_CHARS]
+    lines.append(f"\n开头片段（前 {_OUTLINE_HEAD_CHARS} 字符）：\n{head}")
+    if len(text) > _OUTLINE_HEAD_CHARS:
+        lines.append(
+            "\n后续内容未返回。用 mode=section + heading 读取某一章，"
+            "或用 mode=range + offset/max_chars 读取指定片段；"
+            "整篇确实需要时再用 mode=full。"
+        )
+    return "\n".join(lines)
+
+
+def _split_sections(text: str) -> list[_Section]:
+    """按标题行切分文本；无标题时返回单个覆盖全文的节。"""
+    sections: list[_Section] = []
+    current_title = ""
+    current_start = 0
+    cursor = 0
+    for raw_line in text.splitlines(keepends=True):
+        stripped = raw_line.strip()
+        if _HEADING_PATTERN.match(stripped):
+            if cursor > current_start:
+                # 首个标题之前若有正文，单独成节（标题为空，渲染为「前言」）。
+                sections.append(_Section(current_title, current_start, cursor))
+                current_start = cursor
+            current_title = stripped[:80]
+        cursor += len(raw_line)
+    sections.append(_Section(current_title, current_start, len(text)))
+    return sections
+
+
+def _match_section(sections: list[_Section], heading: str) -> _Section | None:
+    """按标题匹配：先精确、再忽略编号、最后子串。"""
+    needle = heading.strip().lower()
+    for section in sections:
+        if section.title.strip().lower() == needle:
+            return section
+    bare = _NUMBERING_PREFIX.sub("", needle).strip()
+    for section in sections:
+        if _NUMBERING_PREFIX.sub("", section.title.strip().lower()).strip() == bare and bare:
+            return section
+    for section in sections:
+        if needle and needle in section.title.strip().lower():
+            return section
+    return None
+
+
+def _slice_with_note(text: str, offset: int, limit: int, *, base_offset: int = 0) -> str:
+    """取 [offset, offset+limit) 区间并标注剩余量，让模型知道还能继续读。"""
+    chunk = text[offset : offset + limit]
+    consumed = offset + len(chunk)
+    if consumed >= len(text):
+        return chunk
+    return (
+        f"{chunk}\n\n…（已返回 {len(chunk)} 字符，剩余 {len(text) - consumed} 字符；"
+        f"用 offset={base_offset + consumed} 继续）"
+    )
+
+
+def _clamp_chars(raw: Any, default: int) -> int:
+    try:
+        parsed = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return max(200, min(parsed, _MAX_SECTION_CHARS))
+
+
+def _clamp_offset(raw: Any) -> int:
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return 0
 
 
 def _extract_text(raw: bytes, file_type: str) -> str:
@@ -85,8 +232,9 @@ def _extract_text(raw: bytes, file_type: str) -> str:
         # 图片无法作为文本读取。不返回乱码，明确告知模型此工具读不了图片，
         # 让它据此向用户说明或另作处理（图片本身已随消息原生发送）。
         return (
-            "[错误] 该附件是图片，document.read_attachment 只能读取文档文本，无法解析图片内容。"
-            "图片已随消息原生发送；若你无法查看，请直接向用户说明当前模型无法查看该图片。"
+            f"{_ERROR_PREFIX} 该附件是图片，document.read_attachment 只能读取文档文本，"
+            "无法解析图片内容。图片已随消息原生发送；若你无法查看，"
+            "请直接向用户说明当前模型无法查看该图片。"
         )
     if file_type in {"txt", "md", ""}:
         return raw.decode("utf-8", errors="replace")
@@ -107,9 +255,9 @@ def _extract_pdf_text(raw: bytes) -> str:
         pages = [page.extract_text() or "" for page in reader.pages]
         return "\n\n".join(pages)
     except ImportError:
-        return "[PDF 文本提取需要安装 pypdf：uv add --optional document pypdf]"
+        return f"{_ERROR_PREFIX} PDF 文本提取需要安装 pypdf：uv add --optional document pypdf"
     except Exception as exc:
-        return f"[PDF 解析失败：{exc}]"
+        return f"{_ERROR_PREFIX} PDF 解析失败：{exc}"
 
 
 def _extract_docx_text(raw: bytes) -> str:
@@ -122,9 +270,12 @@ def _extract_docx_text(raw: bytes) -> str:
         paragraphs = [p.text for p in doc.paragraphs if p.text.strip()]
         return "\n\n".join(paragraphs)
     except ImportError:
-        return "[DOCX 文本提取需要安装 python-docx：uv add --optional document python-docx]"
+        return (
+            f"{_ERROR_PREFIX} DOCX 文本提取需要安装 python-docx："
+            "uv add --optional document python-docx"
+        )
     except Exception as exc:
-        return f"[DOCX 解析失败：{exc}]"
+        return f"{_ERROR_PREFIX} DOCX 解析失败：{exc}"
 
 
 @register_tool("document.chunk_text")
@@ -176,10 +327,191 @@ _WRITE_TEXT_TYPES: dict[str, tuple[str, ArtifactType]] = {
     "html": ("text/html; charset=utf-8", ArtifactType.DOCUMENT),
 }
 _DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+_PDF_MIME = "application/pdf"
 _NO_SINK_NOTE = (
     "[错误] 当前运行环境未启用产物写入（AGENTOS_ARTIFACT_STORAGE_DIR 未配置），"
     "无法把内容保存为文件。请直接在回复中给出内容。"
 )
+
+# 分块写入草稿：工具调用之间不共享执行器实例，草稿只能挂在模块级。
+# 键包含租户/会话/任务，避免不同任务之间串稿；进程重启后草稿丢失，
+# finalize 会返回明确错误，模型据此重新开始。
+_MAX_DRAFT_CHARS = 200_000
+_MAX_DRAFTS = 8
+# 建议的单次追加长度，写进工具描述：一次调用塞整篇文档正是事件膨胀的来源。
+DRAFT_CHUNK_HINT_CHARS = 3000
+
+
+class _Draft:
+    __slots__ = ("chars", "display_name", "parts")
+
+    def __init__(self, display_name: str) -> None:
+        self.display_name = display_name
+        self.parts: list[str] = []
+        self.chars = 0
+
+
+_drafts: dict[tuple[str, str, str, str], _Draft] = {}
+
+
+def _draft_key(ctx: ToolInvocationContext, draft_id: str) -> tuple[str, str, str, str]:
+    return (ctx.tenant_id, ctx.session_id or "", ctx.task_id or "", draft_id)
+
+
+def _register_draft(ctx: ToolInvocationContext, draft: _Draft) -> str:
+    """登记草稿并返回 draft_id；超出容量时淘汰最早的一份。"""
+    draft_id = uuid_mod.uuid4().hex
+    while len(_drafts) >= _MAX_DRAFTS:
+        _drafts.pop(next(iter(_drafts)))
+    _drafts[_draft_key(ctx, draft_id)] = draft
+    return draft_id
+
+
+async def _write_document(
+    *, display_name: str, text: str, title: str, ctx: ToolInvocationContext
+) -> str:
+    """按扩展名渲染并写入产物；模型只提交展示名与正文。"""
+    if ctx.artifact_sink is None:
+        return _NO_SINK_NOTE
+    extension = display_name.rpartition(".")[2].lower() if "." in display_name else ""
+    if extension == "docx":
+        try:
+            payload = _build_docx(text, title=title)
+        except ImportError:
+            return (
+                "[错误] 当前环境缺少 python-docx，无法生成 .docx；"
+                "请改用 document.write_text 写 .md。"
+            )
+        except Exception as exc:
+            return f"[错误] 生成 .docx 失败：{exc}"
+        return await _save_artifact(ctx, display_name, payload, _DOCX_MIME, ArtifactType.DOCUMENT)
+    if extension == "pdf":
+        try:
+            payload = _build_pdf(text, title=title)
+        except ImportError:
+            return (
+                "[错误] 当前环境缺少 reportlab，无法生成 .pdf；"
+                "请改用 document.write_docx 或 document.write_text。"
+            )
+        except Exception as exc:
+            return f"[错误] 生成 .pdf 失败：{exc}"
+        return await _save_artifact(ctx, display_name, payload, _PDF_MIME, ArtifactType.DOCUMENT)
+    mime_type, artifact_type = _WRITE_TEXT_TYPES.get(
+        extension, ("text/plain; charset=utf-8", ArtifactType.TEXT)
+    )
+    return await _save_artifact(
+        ctx, display_name, text.encode("utf-8"), mime_type, artifact_type
+    )
+
+
+async def _save_artifact(
+    ctx: ToolInvocationContext,
+    display_name: str,
+    payload: bytes,
+    mime_type: str,
+    artifact_type: ArtifactType,
+) -> str:
+    sink = ctx.artifact_sink
+    if sink is None:
+        return _NO_SINK_NOTE
+    try:
+        written = await sink.write(
+            display_name=display_name,
+            content=payload,
+            mime_type=mime_type,
+            artifact_type=artifact_type,
+        )
+    except Exception as exc:  # 需给模型可读原因，便于它告知用户而非静默失败
+        return f"[错误] 写入文件失败：{exc}"
+    return _written_artifact_result(written)
+
+
+@register_tool("document.write_start")
+async def document_write_start(args: dict[str, Any], ctx: ToolInvocationContext) -> str:
+    """开始一份分块写入的文档草稿，返回 draft_id。"""
+    if ctx.artifact_sink is None:
+        return _NO_SINK_NOTE
+    display_name = str(args.get("display_name", "")).strip()
+    if not display_name:
+        return "[错误] 缺少 display_name（含扩展名，如 方案.md）。"
+    draft = _Draft(display_name)
+    first = str(args.get("content", ""))
+    if first:
+        draft.parts.append(first)
+        draft.chars = len(first)
+    draft_id = _register_draft(ctx, draft)
+    return json.dumps(
+        {
+            "draft_id": draft_id,
+            "display_name": display_name,
+            "chars": draft.chars,
+            "note": (
+                "用 document.write_append 追加后续内容"
+                f"（每段建议不超过 {DRAFT_CHUNK_HINT_CHARS} 字符），"
+                "写完调用 document.write_finalize 生成文件。"
+            ),
+        },
+        ensure_ascii=False,
+    )
+
+
+@register_tool("document.write_append")
+async def document_write_append(args: dict[str, Any], ctx: ToolInvocationContext) -> str:
+    """向草稿追加一段内容；返回累计字符数。"""
+    if ctx.artifact_sink is None:
+        return _NO_SINK_NOTE
+    draft_id = str(args.get("draft_id", "")).strip()
+    if not draft_id:
+        return "[错误] 缺少 draft_id；请先调用 document.write_start。"
+    draft = _drafts.get(_draft_key(ctx, draft_id))
+    if draft is None:
+        return (
+            f"[错误] 草稿不存在或已结束（draft_id={draft_id}）。"
+            "请重新调用 document.write_start 开始。"
+        )
+    chunk = str(args.get("content", ""))
+    if not chunk:
+        return "[错误] content 为空，未追加。"
+    if draft.chars + len(chunk) > _MAX_DRAFT_CHARS:
+        return (
+            f"[错误] 草稿总长将超过上限 {_MAX_DRAFT_CHARS} 字符。"
+            "请精简内容，或先 finalize 生成文件后另起一份。"
+        )
+    draft.parts.append(chunk)
+    draft.chars += len(chunk)
+    return json.dumps(
+        {
+            "draft_id": draft_id,
+            "chars": draft.chars,
+            "note": "继续 write_append，或调用 document.write_finalize 结束。",
+        },
+        ensure_ascii=False,
+    )
+
+
+@register_tool("document.write_finalize")
+async def document_write_finalize(args: dict[str, Any], ctx: ToolInvocationContext) -> str:
+    """结束草稿并把累计内容写成正式产物。"""
+    if ctx.artifact_sink is None:
+        return _NO_SINK_NOTE
+    draft_id = str(args.get("draft_id", "")).strip()
+    if not draft_id:
+        return "[错误] 缺少 draft_id；请先调用 document.write_start。"
+    draft = _drafts.pop(_draft_key(ctx, draft_id), None)
+    if draft is None:
+        return (
+            f"[错误] 草稿不存在或已结束（draft_id={draft_id}）。"
+            "请重新调用 document.write_start 开始。"
+        )
+    text = "".join(draft.parts)
+    if not text.strip():
+        return "[错误] 草稿为空，未写入文件。"
+    return await _write_document(
+        display_name=draft.display_name,
+        text=text,
+        title=str(args.get("title", "")).strip(),
+        ctx=ctx,
+    )
 
 
 @register_tool("document.write_text")
@@ -191,20 +523,12 @@ async def document_write_text(args: dict[str, Any], ctx: ToolInvocationContext) 
     if not content.strip():
         return "[错误] content 为空，未写入文件。"
     display_name = str(args.get("display_name", "")).strip() or "artifact.md"
-    extension = display_name.rpartition(".")[2].lower() if "." in display_name else ""
-    mime_type, artifact_type = _WRITE_TEXT_TYPES.get(
-        extension, ("text/plain; charset=utf-8", ArtifactType.TEXT)
+    return await _write_document(
+        display_name=display_name,
+        text=content,
+        title=str(args.get("title", "")).strip(),
+        ctx=ctx,
     )
-    try:
-        written = await ctx.artifact_sink.write(
-            display_name=display_name,
-            content=content.encode("utf-8"),
-            mime_type=mime_type,
-            artifact_type=artifact_type,
-        )
-    except Exception as exc:  # 需给模型可读原因，便于它告知用户而非静默失败
-        return f"[错误] 写入文件失败：{exc}"
-    return _written_artifact_result(written)
 
 
 @register_tool("document.write_docx")
@@ -218,29 +542,12 @@ async def document_write_docx(args: dict[str, Any], ctx: ToolInvocationContext) 
     display_name = str(args.get("display_name", "")).strip() or "artifact.docx"
     if not display_name.lower().endswith(".docx"):
         display_name += ".docx"
-    title = str(args.get("title", "")).strip()
-    try:
-        payload = _build_docx(content, title=title)
-    except ImportError:
-        return (
-            "[错误] 当前环境缺少 python-docx，无法生成 .docx；"
-            "请改用 document.write_text 写 .md。"
-        )
-    except Exception as exc:
-        return f"[错误] 生成 .docx 失败：{exc}"
-    try:
-        written = await ctx.artifact_sink.write(
-            display_name=display_name,
-            content=payload,
-            mime_type=_DOCX_MIME,
-            artifact_type=ArtifactType.DOCUMENT,
-        )
-    except Exception as exc:
-        return f"[错误] 写入文件失败：{exc}"
-    return _written_artifact_result(written)
-
-
-_PDF_MIME = "application/pdf"
+    return await _write_document(
+        display_name=display_name,
+        text=content,
+        title=str(args.get("title", "")).strip(),
+        ctx=ctx,
+    )
 
 
 @register_tool("document.write_pdf")
@@ -254,26 +561,12 @@ async def document_write_pdf(args: dict[str, Any], ctx: ToolInvocationContext) -
     display_name = str(args.get("display_name", "")).strip() or "artifact.pdf"
     if not display_name.lower().endswith(".pdf"):
         display_name += ".pdf"
-    title = str(args.get("title", "")).strip()
-    try:
-        payload = _build_pdf(content, title=title)
-    except ImportError:
-        return (
-            "[错误] 当前环境缺少 reportlab，无法生成 .pdf；"
-            "请改用 document.write_docx 或 document.write_text。"
-        )
-    except Exception as exc:
-        return f"[错误] 生成 .pdf 失败：{exc}"
-    try:
-        written = await ctx.artifact_sink.write(
-            display_name=display_name,
-            content=payload,
-            mime_type=_PDF_MIME,
-            artifact_type=ArtifactType.DOCUMENT,
-        )
-    except Exception as exc:
-        return f"[错误] 写入文件失败：{exc}"
-    return _written_artifact_result(written)
+    return await _write_document(
+        display_name=display_name,
+        text=content,
+        title=str(args.get("title", "")).strip(),
+        ctx=ctx,
+    )
 
 
 def _written_artifact_result(written: WrittenArtifact) -> str:

@@ -88,6 +88,7 @@ class _AdminEventItem(BaseModel):
     type: str = Field(..., description="事件类型")
     occurred_at: datetime = Field(..., description="发生时间（UTC）")
     payload_preview: str = Field(..., description="payload 文本截断预览（≤512 字符）")
+    payload_size: int = Field(0, description="payload 全文字符数")
 
 
 class _AdminEventDetail(BaseModel):
@@ -383,6 +384,7 @@ async def list_events(
                 type=item.event_type,
                 occurred_at=item.occurred_at,
                 payload_preview=item.payload_preview,
+                payload_size=item.payload_size,
             )
             for item in page.items
         ],

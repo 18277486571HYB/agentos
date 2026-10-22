@@ -165,6 +165,7 @@ class PostgresAdminQueryRepository:
                 event_type=str(row["event_type"]),
                 occurred_at=_utc(row["occurred_at"]) or datetime.now(UTC),
                 payload_preview=str(row["payload_preview"] or ""),
+                payload_size=int(row["payload_size"] or 0),
             )
             for row in rows
         ]

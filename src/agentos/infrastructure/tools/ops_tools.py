@@ -36,8 +36,8 @@ OPS_TOOLS: list[dict[str, Any]] = [
         "name": "ops.list_events",
         "description": (
             "查询当前租户的事件流（按发生时间倒序），用于排查 Agent 运行异常。"
-            "可按会话、事件类型、时间窗口和关键词过滤；"
-            "返回事件 ID、类型、时间与 payload 预览。"
+            "可按会话、事件类型、时间窗口和关键词过滤。"
+            "默认只返回事件 ID、类型、时间与 payload 长度，不返回正文；"
             "定位到某条事件后可用 ops.get_event 读取完整 payload。"
         ),
         "input_schema": {
@@ -61,6 +61,13 @@ OPS_TOOLS: list[dict[str, Any]] = [
                 "keyword": {
                     "type": "string",
                     "description": "在事件 payload 文本中做模糊匹配的关键词，如错误码或堆栈片段",
+                },
+                "include_payload": {
+                    "type": "boolean",
+                    "description": (
+                        "是否附带 payload 预览（每条约 512 字符）。"
+                        "默认 false；需要正文请优先用 ops.get_event 精确读取。"
+                    ),
                 },
                 "limit": {
                     "type": "integer",
@@ -91,7 +98,8 @@ OPS_TOOLS: list[dict[str, Any]] = [
     {
         "name": "ops.list_tasks",
         "description": (
-            "查询当前租户的任务列表（按创建时间倒序），含状态、输入/输出预览与错误信息。"
+            "查询当前租户的任务列表（按创建时间倒序），含状态与错误信息。"
+            "默认不返回输入/输出预览，只给错误原因。"
             "排查「某个请求为什么失败」时优先用 status=failed。"
         ),
         "input_schema": {
@@ -104,6 +112,10 @@ OPS_TOOLS: list[dict[str, Any]] = [
                     ),
                 },
                 "session_id": {"type": "string", "description": "会话 ID（UUID），可选"},
+                "include_preview": {
+                    "type": "boolean",
+                    "description": "是否附带输入/输出预览（各约 200 字符），默认 false",
+                },
                 "limit": {"type": "integer", "description": "返回条数，默认 20，最大 50"},
                 "offset": {"type": "integer", "description": "分页偏移，默认 0"},
             },
@@ -113,7 +125,7 @@ OPS_TOOLS: list[dict[str, Any]] = [
         "name": "ops.list_failed_tasks",
         "description": (
             "查询最近的失败任务（status=failed，按创建时间倒序），"
-            "直接返回错误信息与输入输出预览，是排障的第一入口。"
+            "直接返回错误信息，是排障的第一入口。"
         ),
         "input_schema": {
             "type": "object",
@@ -121,6 +133,10 @@ OPS_TOOLS: list[dict[str, Any]] = [
                 "since": {
                     "type": "string",
                     "description": "只看该时间之后创建的任务：ISO 8601 或相对窗口（2h / 1d），可选",
+                },
+                "include_preview": {
+                    "type": "boolean",
+                    "description": "是否附带输入/输出预览（各约 200 字符），默认 false",
                 },
                 "limit": {"type": "integer", "description": "返回条数，默认 20，最大 50"},
                 "offset": {"type": "integer", "description": "分页偏移，默认 0"},

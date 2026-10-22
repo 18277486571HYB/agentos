@@ -43,9 +43,12 @@ _BUILTIN_PLUGINS = [
             {
                 "name": "document.read_attachment",
                 "description": (
-                    "读取本次会话已上传文档附件的文本内容。"
+                    "读取本次会话已上传文档附件的内容。"
                     "参数 attachment_id 来自用户消息里的附件清单；"
                     "支持 docx / pdf / txt / md。分析文档内容前必须先调用本工具。"
+                    "默认 mode=outline，只返回文档概况、章节目录和开头片段，"
+                    "不会把全文塞进上下文；需要正文时用 mode=section 按标题读取，"
+                    "或用 mode=range 按字符区间读取。"
                 ),
                 "input_schema": {
                     "type": "object",
@@ -54,9 +57,32 @@ _BUILTIN_PLUGINS = [
                             "type": "string",
                             "description": "附件清单中给出的附件 ID（UUID）",
                         },
+                        "mode": {
+                            "type": "string",
+                            "enum": ["outline", "section", "range", "full"],
+                            "description": (
+                                "读取方式，默认 outline："
+                                "outline=概况+章节目录+开头片段；"
+                                "section=按 heading 读取某一章；"
+                                "range=按 offset/max_chars 读取片段；"
+                                "full=全文（谨慎使用，长文档会占满上下文）"
+                            ),
+                        },
+                        "heading": {
+                            "type": "string",
+                            "description": (
+                                "mode=section 时的章节标题（可用目录中的标题或标题片段）"
+                            ),
+                        },
+                        "offset": {
+                            "type": "integer",
+                            "description": "mode=range 时的起始字符偏移，默认 0",
+                        },
                         "max_chars": {
                             "type": "integer",
-                            "description": "最大返回字符数，默认 20000",
+                            "description": (
+                                "本次返回的最大字符数；section 默认 6000，range 默认 4000"
+                            ),
                         },
                     },
                     "required": ["attachment_id"],
@@ -75,9 +101,22 @@ _BUILTIN_PLUGINS = [
                             "type": "string",
                             "description": "附件清单中给出的附件 ID（UUID）",
                         },
+                        "mode": {
+                            "type": "string",
+                            "enum": ["outline", "section", "range", "full"],
+                            "description": "读取方式，默认 outline",
+                        },
+                        "heading": {
+                            "type": "string",
+                            "description": "mode=section 时的章节标题",
+                        },
+                        "offset": {
+                            "type": "integer",
+                            "description": "mode=range 时的起始字符偏移",
+                        },
                         "max_chars": {
                             "type": "integer",
-                            "description": "最大返回字符数，默认 20000",
+                            "description": "最大返回字符数",
                         },
                     },
                     "required": ["attachment_id"],
@@ -117,6 +156,8 @@ _BUILTIN_PLUGINS = [
                     "把你生成的文本保存为文件，用户可在会话中点击预览或下载。"
                     "支持 .md（推荐，适合报告/文档）、.txt、.json、.csv、.html。"
                     "当用户要求「生成/导出/保存一份文档」时使用，而不是把长文直接写在回复里。"
+                    "正文超过约 3000 字符时改用 document.write_start / write_append / "
+                    "write_finalize 分段写入，避免单次工具参数过大。"
                 ),
                 "input_schema": {
                     "type": "object",
@@ -134,11 +175,75 @@ _BUILTIN_PLUGINS = [
                 },
             },
             {
+                "name": "document.write_start",
+                "description": (
+                    "开始一份长文档的分块写入，返回 draft_id。适合超过约 3000 字符的"
+                    "报告/方案/交底书。可先带第一段内容；随后用 document.write_append "
+                    "逐段追加，全部写完后用 document.write_finalize 生成文件。"
+                ),
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "display_name": {
+                            "type": "string",
+                            "description": (
+                                "文件展示名（含扩展名），如 项目方案.md / 报告.docx / 方案.pdf"
+                            ),
+                        },
+                        "content": {
+                            "type": "string",
+                            "description": "第一段内容，可选；每段建议不超过 3000 字符",
+                        },
+                    },
+                    "required": ["display_name"],
+                },
+            },
+            {
+                "name": "document.write_append",
+                "description": (
+                    "向 document.write_start 创建的草稿追加一段内容。"
+                    "每段建议不超过约 3000 字符，分批写完再 finalize。"
+                ),
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "draft_id": {
+                            "type": "string",
+                            "description": "document.write_start 返回的 draft_id",
+                        },
+                        "content": {"type": "string", "description": "本段内容"},
+                    },
+                    "required": ["draft_id", "content"],
+                },
+            },
+            {
+                "name": "document.write_finalize",
+                "description": (
+                    "结束分块写入并把累计内容生成正式文件，返回 artifact_id。"
+                    "文件格式由 display_name 的扩展名决定（.md/.txt/.docx/.pdf 等）。"
+                ),
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "draft_id": {
+                            "type": "string",
+                            "description": "document.write_start 返回的 draft_id",
+                        },
+                        "title": {
+                            "type": "string",
+                            "description": "文档大标题（可选，用于 .docx/.pdf 封面）",
+                        },
+                    },
+                    "required": ["draft_id"],
+                },
+            },
+            {
                 "name": "document.write_docx",
                 "description": (
                     "把内容保存为 Word 文档（.docx），用户可下载。"
                     "content 支持简化 Markdown（# 标题、- 列表、**加粗**、代码块），"
                     "会转换为 Word 标题/列表/段落样式。"
+                    "正文超过约 3000 字符时改用 write_start / write_append / write_finalize。"
                 ),
                 "input_schema": {
                     "type": "object",
@@ -163,6 +268,7 @@ _BUILTIN_PLUGINS = [
                     "用户明确要求 PDF 格式时必须使用本工具，而不是写 HTML 或其他格式。"
                     "content 支持简化 Markdown（# 标题、- 列表、代码块），"
                     "会渲染为带中文字体的排版页面。"
+                    "正文超过约 3000 字符时改用 write_start / write_append / write_finalize。"
                 ),
                 "input_schema": {
                     "type": "object",

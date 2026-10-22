@@ -80,7 +80,7 @@ uv run mypy src
 
 文档附件**不落盘、不落库**：文件与任务在同一次 `multipart/form-data` 请求内提交，字节只随执行消息经 Outbox → RabbitMQ 传到 Worker，在本次 Task 执行期间以内存解析器提供，任务结束即释放。提交期单文件校验（大小与扩展名）依据本租户解析后的 Settings（`attachment.max_bytes` / `attachment.allowed_extensions`）；数据库无对应行时回落到**文件层默认值**（`.env` 的 `AGENTOS_ATTACHMENT_MAX_BYTES` / `AGENTOS_ATTACHMENT_ALLOWED_EXTENSIONS` / `AGENTOS_ATTACHMENT_NATIVE_IMAGES_ENABLED`），值域上界始终是代码内 Catalog。由于不做存储，崩溃后被 Recovery 接管的任务不携带文件字节，会在解析前以“附件不可用”失败。存储由业务侧负责，AgentOS 不参与。
 
-**图片附件走原生多模态通道**：`png/jpg/jpeg/gif/webp` 在首轮推理时以 base64 `image_url` 内容块随用户消息一并发送，模型可直接看到像素。若所选模型不接受原生图片（上游返回 4xx），Runner 会去掉图片重试一次，并把「图片已移除、你无法查看该图片」反馈给模型，由模型自行决定继续作答或向用户说明。其余扩展名（docx/pdf/txt/md 等）不进入模型消息，必须由模型调用 `document.read_attachment` 工具读为文本；平台不预判、不声明模型能力，一切交给模型决策。
+**图片附件走原生多模态通道**：`png/jpg/jpeg/gif/webp` 在首轮推理时以 base64 `image_url` 内容块随用户消息一并发送，模型可直接看到像素。若所选模型不接受原生图片（上游返回 4xx），Runner 会去掉图片重试一次，并把「图片已移除、你无法查看该图片」反馈给模型，由模型自行决定继续作答或向用户说明。其余扩展名（docx/pdf/txt/md 等）不进入模型消息，必须由模型调用 `document.read_attachment` 工具读为文本；平台不预判、不声明模型能力，一切交给模型决策。读取默认 `mode=outline`，只返回文档概况、章节目录与开头片段；正文按 `mode=section + heading` 或 `mode=range + offset/max_chars` 二次读取，避免整篇文档一次性塞进上下文。
 
 ### 配置分层：bootstrap / Catalog / Settings
 
@@ -119,6 +119,8 @@ SSE 的 `event: delta` 瞬时增量（reasoning / content token）经 **RabbitMQ
 ### 模型写出的文件（产物）
 
 内置工具 `document.write_text`（md / txt / json / csv / html）、`document.write_docx` 与 `document.write_pdf` 让模型把生成内容保存为 **Task 产物**，客户端可按任务列出并点击预览或下载。
+
+长文档用 `document.write_start` / `document.write_append` / `document.write_finalize` 分块写入：`start` 返回 `draft_id`，`append` 逐段追加（每段建议 ≤3000 字符），`finalize` 统一按扩展名生成文件。这样单次工具参数与单条事件都不会出现整篇正文，模型也不会因为一次性输出过长而触及输出上限。
 
 - **写入位置由服务端决定**：模型只提交 `display_name` 与内容；租户、Session、Task、Run 由执行器注入的受信任上下文提供，`display_name` 经安全化后仅作展示名，不参与路径拼接。落盘路径为 `root/<tenant_id>/<task_id>/<artifact_id>.<ext>`。
 - **开关**：`AGENTOS_ARTIFACT_STORAGE_DIR` 指向本地存储根目录（本地开发为 `agentos/.artifacts`，已在 `.gitignore` 中忽略）。留空则文档写入工具向模型返回「未启用产物写入」，读取接口返回 503。
@@ -189,7 +191,7 @@ API 进程暴露 `GET /metrics`（Prometheus 文本格式，无需认证——�
 | MCP `/v1/mcp`（Streamable HTTP）· 平台模式 | 外部 Agent / MCP 客户端 | `Authorization: Bearer` + 平台管理员 | `X-AgentOS-Tenant` 请求头 |
 | MCP `/v1/mcp`（Streamable HTTP）· 租户自助模式 | 租户自己的运维机器 | `Authorization: Bearer` + `agentos.observability.read` | 令牌里的 `tenant_id` |
 
-七个工具：`ops.list_sessions`、`ops.list_tasks`、`ops.list_failed_tasks`、`ops.list_runs`、`ops.list_events`、`ops.get_event`、`ops.get_usage_summary`。全部只读，单次调用独立开事务、不提交；分页 `limit` 夹在 1–50，`offset` ≥ 0，时间参数支持 `30m` / `2h` / `7d` 或 ISO 8601。事件列表只返回 ≤512 字符的 payload 预览，`ops.get_event` 按 `max_chars` 截断返回详情。
+七个工具：`ops.list_sessions`、`ops.list_tasks`、`ops.list_failed_tasks`、`ops.list_runs`、`ops.list_events`、`ops.get_event`、`ops.get_usage_summary`。全部只读，单次调用独立开事务、不提交；分页 `limit` 夹在 1–50，`offset` ≥ 0，时间参数支持 `30m` / `2h` / `7d` 或 ISO 8601。列表默认只返回 ID、类型/状态、时间与 `payload_chars`（或错误原因），不渲染 payload 正文与输入/输出预览——排障只需先判断「哪一条值得看」；需要正文时按 `event_id` 调 `ops.get_event`，或显式传 `include_payload` / `include_preview=true`。
 
 `ops.get_usage_summary` 直接聚合 `usage_records`，不必翻 `usage_recorded` 事件自己求和：返回输入/输出 token、工具调用次数、已确认费用（微美元）与按费用倒序的模型明细（`model_limit` 默认 10、上限 20，`since` 默认最近 24 小时）。**费用只累加已由成本对账确认的 `llm_cost` 行**；尚未取到权威费用的调用计入 `unresolved_cost_records`，返回文本会显式提示「金额可能偏低」，不会把未知费用当作 0 蒙混过去。
 
@@ -238,7 +240,7 @@ JWKS 默认缓存 5 分钟。签发方（chat-auth）换了签名密钥而资源
 
 | `origin` | 来源 | 行归属 | 上下线落点 |
 |---|---|---|---|
-| `builtin` | 随代码发布的 23 个内置工具，bootstrap 幂等同步 | `__platform__`，所有租户共享同一行 | 租户级覆盖表 `tool_tenant_overrides` |
+| `builtin` | 随代码发布的 26 个内置工具，bootstrap 幂等同步 | `__platform__`，所有租户共享同一行 | 租户级覆盖表 `tool_tenant_overrides` |
 | `external` | 租户上传插件里声明的工具 | 租户自己 | 工具行本身的 `status` |
 
 `GET /v1/tools` 列出本租户可见的工具，支持 `origin` / `status` 过滤、`q` 关键字搜索（匹配名称、展示名与描述，通配符按字面转义）与 `limit`/`offset` 分页；`total` 是应用全部过滤条件后的总条数。`POST /v1/tools/{id}/disable` 下线，`POST /v1/tools/{id}/enable` 重新上线。**下线是可逆的运维动作，不是删除**：历史事件、会话配置、已发布的 AgentVersion 都保持原样，重新上线即恢复。下线只影响「之后能否被调用」——已开始的 Run 用的是本轮推理开始时加载的工具 schema，下一轮才反映新状态。
@@ -432,7 +434,7 @@ uv run python scripts/migrate.py upgrade --all-tenants
 - **运维新建租户时**（`POST /v1/tenants` 且配置了分库模板）在注册完成后立即引导该租户库，无需重启 Worker 即可使用文档类工具；
 - 引导失败不会回滚租户创建——租户本身可用，缺失的内置行由下一次 Worker 启动兜底补齐。
 
-租户库的 `tool_registry` 为空会让该租户会话的全部工具在任务执行时被跳过注入（Worker 日志「部分工具不存在或不可调用，跳过注入」），模型因此看不到工具却能正常生成文本回复。排查时可直接核对：`SELECT count(*) FROM tool_registry;` 应为内置工具总数（当前 21）。
+租户库的 `tool_registry` 为空会让该租户会话的全部工具在任务执行时被跳过注入（Worker 日志「部分工具不存在或不可调用，跳过注入」），模型因此看不到工具却能正常生成文本回复。排查时可直接核对：`SELECT count(*) FROM tool_registry;` 应为内置工具总数（当前 26）。
 
 ## 可靠事件流与 Worker 运行语义
 

@@ -702,7 +702,7 @@ tenants 注册表在控制库；分库部署下这些端点始终作用于控制
 | `q` | string | 可选，payload 文本 ILIKE 模糊匹配（不依赖 Elasticsearch） |
 | `limit` / `offset` | int | 分页（limit 默认 100，上限 200） |
 
-按 `occurred_at` 降序。**items 元素**：`{id, session_id, sequence, type, occurred_at, payload_preview}`，`payload_preview` 为 payload 文本的截断预览（≤512 字符）。
+按 `occurred_at` 降序。**items 元素**：`{id, session_id, sequence, type, occurred_at, payload_preview, payload_size}`，`payload_preview` 为 payload 文本的截断预览（≤512 字符），`payload_size` 为 payload 全文的字符数——预览被截断时，用它与预览长度之差判断是否需要读取详情。
 
 #### GET /v1/admin/events/{id}
 
@@ -1013,3 +1013,4 @@ my-plugin.zip
 | 0.21.0 | 2026-10-21 | **分库修复**：平台作用域上传 / 安装 / 卸载插件后，控制库的插件与工具会幂等复制进每个租户库（行 id 不变，内置插件除外），新建租户库时同步；API 启动时补一次历史数据。此前工具可见性 SQL（`tenant_id IN (租户, '__platform__')`）只在单库内成立，租户库没有这些行，会话的工具清单里根本没有刚装插件的工具，模型也就无从调用。单库部署行为不变 |
 
 | 0.22.0 | 2026-10-22 | 新增 `GET /v1/sessions/{session_id}/events/history`：一次性返回会话已落库事件（JSON 数组，支持 `after_sequence` 增量），与 SSE 共用同一份事件与字段结构，供控制台从事实源重建历史对话。上下文重建同时修复两处缺陷：失败任务的工具过程不再进入后续上下文（避免上万字工具输出挤掉用户提问），预算裁剪改为从用户轮次切分而非从头部丢弃消息组 |
+| 0.23.0 | 2026-10-22 | **上下文体积治理**。① `ops.list_events` / `ops.list_tasks` / `ops.list_failed_tasks` 默认只返回 ID、状态、时间与错误摘要，不再回传 payload 正文与输入/输出预览（分别用 `include_payload` / `include_preview=true` 显式开启）；`GET /v1/admin/events` 每项新增 `payload_size`（payload 全文字符数），不取正文也能判断哪条需要 `ops.get_event` 细看。② `document.read_attachment` 新增 `mode`（`outline` 默认 / `section` / `range` / `full`）与 `heading` / `offset` / `max_chars`：默认只返回文档概况、章节目录与 800 字开头，长文档按章节或区间二次读取。③ 新增分块写入工具 `document.write_start` / `document.write_append` / `document.write_finalize`，长文档分段写入后由 `finalize` 统一生成，事件里不再出现整篇正文。④ 上下文投影：已完成的工具组超过预算四分之一时，长参数与长结果在**派生上下文**中压缩为带原长的摘要（`tool_call_id` 与协议配对不变），事件库原始记录不受影响 |
