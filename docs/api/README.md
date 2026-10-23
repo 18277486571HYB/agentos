@@ -385,9 +385,12 @@ active → archived
 {
   "agent_id": "550e8400-...",
   "agent_version_id": "661f9511-...",
+  "instructions": "你是一个通用办公助手，所有回复使用中文。",
   "title": "2026年Q3广告片制作"
 }
 ```
+
+`instructions` 为会话的通用系统指令，可选，缺省为空。它不写入事件流，而是在**每一轮**推理时作为首条 `system` 消息置于上下文最前面；留空则不添加该消息。`model_config`、`tool_names`、`runtime_policy` 与 `PATCH /v1/sessions/{session_id}/config` 语义一致。
 
 **响应（201）**：`SessionResponse`。
 
@@ -429,7 +432,7 @@ active → archived
 
 **响应（202）**：`TaskResponse`，`status` 为 `pending`，`id` 供后续 SSE 订阅使用。
 
-`TASK_CREATED` 事件的 `payload.attachments` 仅为展示用的清单（`[{"name", "size"}]`），不含内容，也不对外暴露附件 ID；模型读取附件时使用的 ID 只存在于执行消息中。
+`TASK_CREATED` 事件的 `payload.attachments` 仅为展示用的清单（`[{"name", "size"}]`），不含内容，也不对外暴露附件 ID。每个附件在执行消息中获得独立 ID，并在**每一轮**推理时以 `system` 消息形式（插在最后一条用户消息之后）随上下文注入，模型据此调用 `document.read_attachment`；一次提交多个文件时清单列出全部 ID，模型可在多步工具调用中逐个读取。清单不落库，任务结束即失效。
 
 ---
 
@@ -1014,3 +1017,4 @@ my-plugin.zip
 
 | 0.22.0 | 2026-10-22 | 新增 `GET /v1/sessions/{session_id}/events/history`：一次性返回会话已落库事件（JSON 数组，支持 `after_sequence` 增量），与 SSE 共用同一份事件与字段结构，供控制台从事实源重建历史对话。上下文重建同时修复两处缺陷：失败任务的工具过程不再进入后续上下文（避免上万字工具输出挤掉用户提问），预算裁剪改为从用户轮次切分而非从头部丢弃消息组 |
 | 0.23.0 | 2026-10-22 | **上下文体积治理**。① `ops.list_events` / `ops.list_tasks` / `ops.list_failed_tasks` 默认只返回 ID、状态、时间与错误摘要，不再回传 payload 正文与输入/输出预览（分别用 `include_payload` / `include_preview=true` 显式开启）；`GET /v1/admin/events` 每项新增 `payload_size`（payload 全文字符数），不取正文也能判断哪条需要 `ops.get_event` 细看。② `document.read_attachment` 新增 `mode`（`outline` 默认 / `section` / `range` / `full`）与 `heading` / `offset` / `max_chars`：默认只返回文档概况、章节目录与 800 字开头，长文档按章节或区间二次读取。③ 新增分块写入工具 `document.write_start` / `document.write_append` / `document.write_finalize`，长文档分段写入后由 `finalize` 统一生成，事件里不再出现整篇正文。④ 上下文投影：已完成的工具组超过预算四分之一时，长参数与长结果在**派生上下文**中压缩为带原长的摘要（`tool_call_id` 与协议配对不变），事件库原始记录不受影响 |
+| 0.24.0 | 2026-10-23 | **上下文正确性修复**（无接口签名变更）。① Session `instructions` 现在真正发给模型：它作为首条 `system` 消息进入每轮上下文（此前它被后续消息列表整体覆盖，模型从未收到）。② 附件清单改为**每轮注入**并插在最后一条用户消息之后：此前只在首轮注入，模型第一次工具调用后即丢失其余附件 ID，一次提交多个文件时只有第一个能被读取。③ 上下文投影的工具结果改为**保留首尾**（开头 400 + 结尾 120 字符，中间标注省略量与原长），此前只留开头会丢掉结构化结果的状态、`artifact_id` 与文档结论；多组中等体积工具结果累积超预算时改为统一压缩而非整组丢弃，整段历史得以保留 |

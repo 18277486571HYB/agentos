@@ -715,7 +715,7 @@ def _last_turn_index(groups: list[list[ModelMessage]]) -> int:
 
 
 def _shrink_tool_group(group: list[ModelMessage]) -> list[ModelMessage]:
-    """压缩一个超限工具组：参数长值摘要化、结果只留开头、丢弃历史推理。"""
+    """压缩一个超限工具组：参数长值摘要化、结果保留首尾、丢弃历史推理。"""
     head = group[0]
     projected_head = replace(
         head,
