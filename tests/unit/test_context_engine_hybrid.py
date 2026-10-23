@@ -7,6 +7,7 @@ import pytest
 from agentos.application.context_engine import ContextEngine
 from agentos.domain.event import AgentEvent, EventType
 from agentos.domain.loop import LoopConfig, MessageRole
+from agentos.domain.model_history import validate_history
 
 
 def _event(
@@ -458,3 +459,201 @@ async def test_small_tool_group_is_not_projected() -> None:
 
     assert messages[1].reasoning_content == "直接调用"
     assert messages[2].content == "2026-10-22T10:00:00Z"
+
+
+@pytest.mark.asyncio
+async def test_many_oversized_groups_keep_all_calls_and_conclusions() -> None:
+    """多组超大工具结果投影后预算仍有余：整段历史保留，不因锚点硬切只剩最后一轮。
+
+    回归场景：连续读取多份大文档，每组都超过投影阈值。旧逻辑把投影后的
+    历史仍按「倒数第二个用户消息」硬切，预算余量被浪费，模型被追问前面
+    几份文档的结论时只能重新调工具。
+    """
+    events: list[AgentEvent] = []
+    sequence = 1
+    for index in range(8):
+        task_id = uuid.uuid4()
+        call_id = f"call-{index}"
+        events.extend(
+            [
+                _event(
+                    sequence,
+                    EventType.USER_MESSAGE,
+                    task_id=task_id,
+                    payload={"content": f"第{index + 1}轮"},
+                ),
+                _event(
+                    sequence + 1,
+                    EventType.MODEL_RESPONSE,
+                    task_id=task_id,
+                    payload={
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": call_id,
+                                "type": "function",
+                                "name": "document.read_attachment",
+                                "arguments": {
+                                    "attachment_id": f"att-{index}",
+                                    "display_name": f"文档{index + 1}.docx",
+                                },
+                            }
+                        ],
+                    },
+                ),
+                _event(
+                    sequence + 2,
+                    EventType.TOOL_RESULT,
+                    task_id=task_id,
+                    correlation_id=call_id,
+                    payload={
+                        "tool_call_id": call_id,
+                        "tool_name": "document.read_attachment",
+                        "output": "正文" * 8000,
+                    },
+                ),
+                _event(
+                    sequence + 3,
+                    EventType.MODEL_RESPONSE,
+                    task_id=task_id,
+                    payload={"content": f"结论{index}"},
+                ),
+            ]
+        )
+        sequence += 4
+    events.append(
+        _event(sequence, EventType.USER_MESSAGE, payload={"content": "每份文档的结论？"})
+    )
+    engine = ContextEngine(_Store(events), _Retriever())
+
+    messages = await engine.build_context(
+        session_id=SESSION_ID,
+        tenant_id="tenant-a",
+        query="每份文档的结论？",
+        loop_config=LoopConfig(max_context_chars=24000, context_recent_window=100),
+    )
+
+    validate_history(messages)
+    assert messages[0].role == MessageRole.USER
+    assert messages[0].content == "第1轮"
+    assert messages[-1].content == "每份文档的结论？"
+    attachment_ids = [
+        call.args["attachment_id"] for message in messages for call in message.tool_calls
+    ]
+    assert attachment_ids == [f"att-{index}" for index in range(8)]
+    conclusions = [
+        message.content
+        for message in messages
+        if message.role == MessageRole.ASSISTANT and message.content.startswith("结论")
+    ]
+    assert conclusions == [f"结论{index}" for index in range(8)]
+
+
+@pytest.mark.asyncio
+async def test_medium_groups_accumulating_over_budget_are_projected_not_dropped() -> None:
+    """单组不到投影阈值但累积超预算：压缩历史工具组，而不是整段丢弃。"""
+    events: list[AgentEvent] = []
+    sequence = 1
+    for index in range(10):
+        task_id = uuid.uuid4()
+        call_id = f"call-{index}"
+        events.extend(
+            [
+                _event(
+                    sequence,
+                    EventType.USER_MESSAGE,
+                    task_id=task_id,
+                    payload={"content": f"第{index + 1}轮"},
+                ),
+                _event(
+                    sequence + 1,
+                    EventType.MODEL_RESPONSE,
+                    task_id=task_id,
+                    payload={
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": call_id,
+                                "type": "function",
+                                "name": "ops.list_events",
+                                "arguments": {"attachment_id": f"att-{index}"},
+                            }
+                        ],
+                    },
+                ),
+                _event(
+                    sequence + 2,
+                    EventType.TOOL_RESULT,
+                    task_id=task_id,
+                    correlation_id=call_id,
+                    payload={"tool_call_id": call_id, "output": "中" * 5000},
+                ),
+                _event(
+                    sequence + 3,
+                    EventType.MODEL_RESPONSE,
+                    task_id=task_id,
+                    payload={"content": f"结论{index}"},
+                ),
+            ]
+        )
+        sequence += 4
+    events.append(_event(sequence, EventType.USER_MESSAGE, payload={"content": "全部结论？"}))
+    engine = ContextEngine(_Store(events), _Retriever())
+
+    messages = await engine.build_context(
+        session_id=SESSION_ID,
+        tenant_id="tenant-a",
+        query="全部结论？",
+        loop_config=LoopConfig(max_context_chars=24000, context_recent_window=100),
+    )
+
+    validate_history(messages)
+    assert messages[0].role == MessageRole.USER
+    assert messages[0].content == "第1轮"
+    attachment_ids = [
+        call.args["attachment_id"] for message in messages for call in message.tool_calls
+    ]
+    assert attachment_ids == [f"att-{index}" for index in range(10)]
+
+
+@pytest.mark.asyncio
+async def test_projected_result_keeps_both_head_and_tail() -> None:
+    """压缩工具结果时保留首尾：结构化字段和结论常压在结果末尾。"""
+    task_id = uuid.uuid4()
+    output = "状态:ok " + "正文" * 3000 + " 结尾标记:COMPLETE-42"
+    events = [
+        _event(1, EventType.USER_MESSAGE, task_id=task_id, payload={"content": "读取"}),
+        _event(
+            2,
+            EventType.MODEL_RESPONSE,
+            task_id=task_id,
+            payload={
+                "content": "",
+                "tool_calls": [
+                    {"id": "call-read", "type": "function", "name": "document.read_attachment",
+                     "arguments": {"attachment_id": "att-1"}}
+                ],
+            },
+        ),
+        _event(
+            3,
+            EventType.TOOL_RESULT,
+            task_id=task_id,
+            correlation_id="call-read",
+            payload={"tool_call_id": "call-read", "output": output},
+        ),
+        _event(4, EventType.MODEL_RESPONSE, task_id=task_id, payload={"content": "读完"}),
+    ]
+    engine = ContextEngine(_Store(events), _Retriever())
+
+    messages = await engine.build_context(
+        session_id=SESSION_ID,
+        tenant_id="tenant-a",
+        query="继续",
+        loop_config=LoopConfig(max_context_chars=20000, context_recent_window=20),
+    )
+
+    content = messages[2].content
+    assert "状态:ok" in content
+    assert "COMPLETE-42" in content
+    assert f"原长 {len(output)} 字符" in content

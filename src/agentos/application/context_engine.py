@@ -52,6 +52,9 @@ _INDEXABLE_TYPES = frozenset(
 _MIN_SHRINK_GROUP_CHARS = 4000
 # 压缩后工具结果保留的开头字符数：足以看出成败、错误码与结果形状。
 _SHRINK_RESULT_HEAD_CHARS = 400
+# 压缩后工具结果保留的结尾字符数：结构化结果的 status、artifact_id 与
+# 文档的摘要行常压在末尾，只留开头会让模型看不到这些关键字段。
+_SHRINK_RESULT_TAIL_CHARS = 120
 # 压缩后工具参数中长字符串保留的字符数：短值（各类 ID、文件名）原样保留，
 # 模型才能继续引用它们。
 _SHRINK_ARG_VALUE_CHARS = 120
@@ -596,19 +599,19 @@ class ContextEngine:
         按组处理而不是按单条消息：只裁 assistant 参数或只裁 tool 结果都会
         让同一步骤前后不一致，也会把调用与结果的信息量压到同一侧。
         """
-        limit = max(_MIN_SHRINK_GROUP_CHARS, loop_config.max_context_chars // 4)
+        budget = loop_config.max_context_chars
+        limit = max(_MIN_SHRINK_GROUP_CHARS, budget // 4)
         groups = message_groups(messages)
-        projected: list[ModelMessage] = []
-        for group in groups:
-            if not group[0].tool_calls:
-                # 普通对话消息不动：用户原话与模型正文本身就是最值得保留的信息。
-                projected.extend(group)
-                continue
-            if sum(message_size(message) for message in group) <= limit:
-                projected.extend(group)
-                continue
-            projected.extend(_shrink_tool_group(group))
-        return projected
+        projected = _project_groups(groups, threshold=limit, protect_from=len(groups))
+        if sum(message_size(message) for message in projected) <= budget:
+            return projected
+
+        # 压过一轮仍超预算：历史里还有一批「接近但不到阈值」的工具组在累积
+        # 占用（例如连续读了十份中等文档）。此时继续按整组丢弃只能保住当前
+        # 轮，而它们的文件名、附件 ID 与结论正是后续追问要用的线索——把当前
+        # 轮之前的所有工具组统一压缩，整段历史就能留在预算内。当前轮不压：
+        # 模型正在使用它的完整结果，截断等于偷走它刚拿到的输入。
+        return _project_groups(groups, threshold=0, protect_from=_last_turn_index(groups))
 
     @staticmethod
     def _budget_trim(messages: list[ModelMessage], loop_config: LoopConfig) -> list[ModelMessage]:
@@ -634,15 +637,26 @@ class ContextEngine:
             if group[0].role == MessageRole.USER
         ]
         current_anchor = user_positions[-1] if user_positions else 0
-        # 上一轮提问也尽量留住：单字追问（「继续」「好的」）本身不带信息，
-        # 全靠它前一格的提问才有意义。
-        previous_anchor = (
-            user_positions[-2] if len(user_positions) >= 2 else current_anchor
-        )
-        if sum(group_size(group) for group in non_system_groups[previous_anchor:]) <= budget:
-            return assemble(non_system_groups[previous_anchor:])
 
-        # 最近两轮就超预算：退回只保当前轮，再在轮内从旧到新丢弃工具组，
+        current_total = sum(group_size(group) for group in non_system_groups[current_anchor:])
+        if current_total <= budget:
+            # 预算有余额：从当前轮向前按「整轮」扩展，能装多少历史就装多少。
+            # 超大工具组投影后通常只剩几百字符，预算往往远未用满；此时若
+            # 仍按「倒数第二个用户消息」硬切，模型会丢掉「刚才处理过哪几份
+            # 文档」，被追问时只能重新调用工具。按用户轮次（而不是按消息组）
+            # 扩展，起点才始终落在用户消息上——否则上下文会退化成以
+            # assistant 开头，用户追问「继续」时模型无从判断所指。
+            start = current_anchor
+            total = current_total
+            for position in reversed([p for p in user_positions if p < current_anchor]):
+                turn_size = sum(group_size(group) for group in non_system_groups[position:start])
+                if total + turn_size > budget:
+                    break
+                total += turn_size
+                start = position
+            return assemble(non_system_groups[start:])
+
+        # 连当前轮都超预算：只保当前轮，再在轮内从旧到新丢弃工具组，
         # 但用户消息和它之后的最后一条回复必须留下。
         kept = non_system_groups[current_anchor:]
         while len(kept) > 1 and sum(group_size(group) for group in kept) > budget:
@@ -660,6 +674,34 @@ class ContextEngine:
         return assemble(kept)
 
 
+def _project_groups(
+    groups: list[list[ModelMessage]], *, threshold: int, protect_from: int
+) -> list[ModelMessage]:
+    """按阈值压缩工具组；索引 >= protect_from 的组（当前轮）原样保留。
+
+    普通对话消息不动：用户原话与模型正文本身就是最值得保留的信息。
+    """
+    projected: list[ModelMessage] = []
+    for index, group in enumerate(groups):
+        if (
+            group[0].tool_calls
+            and index < protect_from
+            and sum(message_size(message) for message in group) > threshold
+        ):
+            projected.extend(_shrink_tool_group(group))
+            continue
+        projected.extend(group)
+    return projected
+
+
+def _last_turn_index(groups: list[list[ModelMessage]]) -> int:
+    """最后一个用户消息所在组的下标；它是「当前轮」的起点。"""
+    for index in range(len(groups) - 1, -1, -1):
+        if groups[index][0].role == MessageRole.USER:
+            return index
+    return 0
+
+
 def _shrink_tool_group(group: list[ModelMessage]) -> list[ModelMessage]:
     """压缩一个超限工具组：参数长值摘要化、结果只留开头、丢弃历史推理。"""
     head = group[0]
@@ -670,7 +712,12 @@ def _shrink_tool_group(group: list[ModelMessage]) -> list[ModelMessage]:
         reasoning_content=None,
     )
     projected_results = [
-        replace(message, content=_head_with_note(message.content, _SHRINK_RESULT_HEAD_CHARS))
+        replace(
+            message,
+            content=_clip_with_note(
+                message.content, _SHRINK_RESULT_HEAD_CHARS, _SHRINK_RESULT_TAIL_CHARS
+            ),
+        )
         for message in group[1:]
     ]
     return [projected_head, *projected_results]
@@ -705,3 +752,13 @@ def _head_with_note(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     return f"{text[:limit]}…（已省略，原长 {len(text)} 字符）"
+
+
+def _clip_with_note(text: str, head: int, tail: int) -> str:
+    """保留首尾并标注省略量：关键字段通常集中在开头和结尾，中间是重复正文。"""
+    if len(text) <= head + tail:
+        return text
+    omitted = len(text) - head - tail
+    return (
+        f"{text[:head]}…（中间省略 {omitted} 字符，原长 {len(text)} 字符）…{text[-tail:]}"
+    )
