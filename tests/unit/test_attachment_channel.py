@@ -22,7 +22,7 @@ import agentos.infrastructure.tools.builtin_tools  # noqa: F401
 from agentos.capability.attachment_catalog import DEFAULT_CATALOG
 from agentos.domain.errors import InvalidArgumentError
 from agentos.domain.inline_attachment import InlineAttachment
-from agentos.domain.loop import ToolCall
+from agentos.domain.loop import MessageRole, ModelMessage, ToolCall
 from agentos.domain.ports_settings import SettingsSnapshot
 from agentos.infrastructure.tools.inline_attachment_resolver import (
     AttachmentReadError,
@@ -34,6 +34,7 @@ from agentos.interface.routes.sessions import (
     _attachment_extension,
     _build_inline_attachments,
 )
+from agentos.runtime.task_loop_runner import TaskLoopRunner, _with_attachment_note
 
 # ── 最小桩：只实现被测函数用到的能力 ──────────────────────────────────────
 
@@ -365,3 +366,63 @@ async def test_builtin_tool_reports_image_is_not_readable_as_text() -> None:
     assert result.error is None
     assert "图片" in result.output
     assert "只能读取文档文本" in result.output
+
+
+# ── 多附件：清单必须完整，且每轮都要注入 ──────────────────────────────────
+
+
+def _doc(attachment_id: str, name: str, extension: str = "md") -> InlineAttachment:
+    return InlineAttachment(
+        attachment_id=attachment_id,
+        display_name=name,
+        extension=extension,
+        content=b"x" * 10,
+    )
+
+
+def test_attachment_note_lists_every_attachment() -> None:
+    """清单必须列出全部附件 ID：模型只能凭这些 ID 调用读取工具。"""
+    attachments = [_doc("id-a", "a.md"), _doc("id-b", "b.md"), _doc("id-c", "c.md")]
+    snapshot = SimpleNamespace(max_bytes=1024, allowed_extensions=None, native_images_enabled=True)
+
+    note = TaskLoopRunner._attachment_note(attachments, snapshot)
+
+    assert note is not None
+    for attachment in attachments:
+        assert attachment.attachment_id in note
+        assert attachment.display_name in note
+
+
+def test_attachment_note_is_inserted_after_last_user_message() -> None:
+    """清单插在最后一条用户消息之后，而不是追加在工具结果后面。"""
+    messages = (
+        ModelMessage(role=MessageRole.SYSTEM, content="指令"),
+        ModelMessage(role=MessageRole.USER, content="读取三份文档"),
+        ModelMessage(
+            role=MessageRole.ASSISTANT,
+            content="",
+            tool_calls=(ToolCall(id="c1", tool_name="document.read_attachment", args={}),),
+        ),
+        ModelMessage(role=MessageRole.TOOL, content="第一份内容", tool_call_id="c1"),
+    )
+
+    merged = _with_attachment_note(messages, "附件清单")
+
+    assert [message.role for message in merged] == [
+        MessageRole.SYSTEM,
+        MessageRole.USER,
+        MessageRole.SYSTEM,
+        MessageRole.ASSISTANT,
+        MessageRole.TOOL,
+    ]
+    assert merged[2].content == "附件清单"
+
+
+def test_attachment_note_appends_when_no_user_message() -> None:
+    """没有用户消息时追加到末尾，保证清单不会丢失。"""
+    messages = (ModelMessage(role=MessageRole.SYSTEM, content="指令"),)
+
+    merged = _with_attachment_note(messages, "附件清单")
+
+    assert merged[-1].role == MessageRole.SYSTEM
+    assert merged[-1].content == "附件清单"

@@ -76,6 +76,21 @@ def _metadata_request_id(metadata: dict[str, Any]) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def _with_attachment_note(
+    messages: tuple[ModelMessage, ...], note: str
+) -> tuple[ModelMessage, ...]:
+    """把附件清单插在最后一条用户消息之后；没有用户消息时追加到末尾。
+
+    清单必须插在用户消息旁而不是整段对话末尾：后续轮次的末尾是工具结果，
+    系统消息夹在工具结果之后既是非自然时序，也会被部分兼容网关拒收。
+    """
+    note_message = ModelMessage(role=MessageRole.SYSTEM, content=note)
+    for index in range(len(messages) - 1, -1, -1):
+        if messages[index].role == MessageRole.USER:
+            return messages[: index + 1] + (note_message,) + messages[index + 1 :]
+    return messages + (note_message,)
+
+
 class _EmptyContextRetriever:
     """没有正式检索适配器时的安全降级实现。"""
 
@@ -356,7 +371,8 @@ class TaskLoopRunner:
             )
         images_stripped = False
 
-        # 附件清单只在首次模型调用时注入，避免每轮重复；文件内容不进入上下文。
+        # 附件清单每轮都要注入：上下文每轮从事件流重建，而清单本身不落库，
+        # 只在首轮注入会让模型在第一次工具调用后丢掉其余附件的 ID。
         attachment_note = self._attachment_note(attachments, settings)
 
         try:
@@ -377,7 +393,7 @@ class TaskLoopRunner:
                     loop_config=loop_config,
                     input_message=input_message,
                     task_id=task_id,
-                    attachment_note=attachment_note if steps_executed == 0 else None,
+                    attachment_note=attachment_note,
                 )
 
                 # 加载本次通用 Agent 配置允许的工具 schema，注入给模型
@@ -771,8 +787,10 @@ class TaskLoopRunner:
         都使用当前 Task 输入作为语义检索 query，但只有 PG 中不存在该用户
         事件时才由 ContextEngine 添加兼容消息。
 
-        attachment_note 非空时，作为额外的系统消息追加在末尾，向模型说明本次
-        Task 携带的附件清单（仅 ID/文件名/类型/大小，不含文件内容）。
+        attachment_note 非空时，插在最后一条用户消息之后，向模型说明本次
+        Task 携带的附件清单（仅 ID/文件名/类型/大小，不含文件内容）。每轮
+        都要注入：上下文每轮从事件流重建，清单不落库，只注入首轮会让模型
+        在第一次工具调用后丢掉其余附件 ID。
         """
         context: AgentContext
         if self._context_engine_factory is not None:
@@ -819,8 +837,7 @@ class TaskLoopRunner:
         if attachment_note:
             context = replace(
                 context,
-                messages=context.messages
-                + (ModelMessage(role=MessageRole.SYSTEM, content=attachment_note),),
+                messages=_with_attachment_note(context.messages, attachment_note),
             )
         return context
 
@@ -963,8 +980,8 @@ class TaskLoopRunner:
                 cancel_event,
             )
 
+    @staticmethod
     def _attachment_note(
-        self,
         attachments: list[InlineAttachment] | None,
         settings: SettingsSnapshot,
     ) -> str | None:
