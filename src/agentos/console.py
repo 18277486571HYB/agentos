@@ -8,7 +8,7 @@ import json
 import sys
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol, cast
 
@@ -24,6 +24,7 @@ from agentos.bootstrap.config import AppConfig, ConfigurationError
 from agentos.domain.errors import AgentOSError
 from agentos.domain.loop import LoopConfig, ModelMessage
 from agentos.domain.ports import EventStore, UnitOfWork
+from agentos.domain.runtime_policy import parse_runtime_policy
 from agentos.domain.task import Task, TaskStatus
 from agentos.infrastructure.postgres.unit_of_work import PostgresUnitOfWork
 
@@ -92,10 +93,10 @@ def _nonnegative_float(value: str) -> float:
     return parsed
 
 
-def _context_chars(value: str) -> int:
+def _context_window_tokens(value: str) -> int:
     parsed = _positive_int(value)
-    if parsed < 1000:
-        raise argparse.ArgumentTypeError("上下文字符预算必须至少为 1000")
+    if parsed < 4096:
+        raise argparse.ArgumentTypeError("模型上下文窗口必须至少为 4096 token")
     return parsed
 
 
@@ -110,9 +111,9 @@ def _add_context_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--top-k", type=_positive_int, help="覆盖历史召回数量")
     parser.add_argument("--recent-turns", type=_positive_int, help="覆盖最近对话轮数")
     parser.add_argument(
-        "--max-context-chars",
-        type=_context_chars,
-        help="覆盖最终上下文字符预算",
+        "--context-window-tokens",
+        type=_context_window_tokens,
+        help="覆盖模型上下文窗口（token）",
     )
     parser.add_argument(
         "--output",
@@ -144,7 +145,9 @@ def _parser() -> argparse.ArgumentParser:
     )
     ask.add_argument("--top-k", type=_positive_int, help="覆盖历史召回数量")
     ask.add_argument("--recent-turns", type=_positive_int, help="覆盖最近对话轮数")
-    ask.add_argument("--max-context-chars", type=_context_chars, help="覆盖上下文字符预算")
+    ask.add_argument(
+        "--context-window-tokens", type=_context_window_tokens, help="覆盖模型上下文窗口（token）"
+    )
     ask.add_argument("--output", choices=("text", "json"), default="text")
 
     context = subparsers.add_parser("context", help="查看正式 ContextEngine 构造的上下文")
@@ -212,26 +215,25 @@ def _loop_config(
     session_config: dict[str, object],
     args: argparse.Namespace,
 ) -> LoopConfig:
+    """按 Worker 的同一套规则解析 runtime_policy，再叠加 CLI 覆盖值。"""
     runtime_value = session_config.get("runtime_policy", {})
-    runtime = runtime_value if isinstance(runtime_value, dict) else {}
+    base = LoopConfig(
+        context_window_tokens=config.context_window_tokens,
+        context_retrieval_top_k=config.context_retrieval_top_k,
+        context_recent_window=config.context_recent_turns,
+    )
     try:
-        max_context_chars = (
-            args.max_context_chars
-            or int(runtime.get("context_max_tokens", config.context_max_tokens)) * 4
-        )
-        top_k = args.top_k or int(
-            runtime.get("context_retrieval_top_k", config.context_retrieval_top_k)
-        )
-        recent_turns = args.recent_turns or int(
-            runtime.get("context_recent_turns", config.context_recent_turns)
-        )
-        return LoopConfig(
-            max_context_chars=max_context_chars,
-            context_retrieval_top_k=top_k,
-            context_recent_window=recent_turns,
-        )
+        loop_config = parse_runtime_policy(runtime_value, base=base)
+        overrides: dict[str, object] = {}
+        if args.context_window_tokens:
+            overrides["context_window_tokens"] = args.context_window_tokens
+        if args.top_k:
+            overrides["context_retrieval_top_k"] = args.top_k
+        if args.recent_turns:
+            overrides["context_recent_window"] = args.recent_turns
+        return replace(loop_config, **overrides) if overrides else loop_config
     except (TypeError, ValueError) as exc:
-        raise ConsoleError("Session runtime_policy 中的上下文配置无效") from exc
+        raise ConsoleError(f"Session runtime_policy 中的上下文配置无效：{exc}") from exc
 
 
 async def _inspect_context(
@@ -363,7 +365,7 @@ async def _run_ask(
                 query=args.question,
                 top_k=args.top_k,
                 recent_turns=args.recent_turns,
-                max_context_chars=args.max_context_chars,
+                context_window_tokens=args.context_window_tokens,
                 output=args.output,
             ),
         )

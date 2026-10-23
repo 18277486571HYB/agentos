@@ -2,80 +2,41 @@
 
 PostgreSQL EventStore 是事实源；最近窗口直接来自事件流，较早历史通过
 ContextRetrieverPort 从 Elasticsearch 召回。该模块不依赖任何基础设施 SDK。
+
+上下文超出模型窗口时只允许一种压缩手段：调用大模型生成可累积的语义摘要。
+本模块不做有损投影、首尾截断或静默整轮裁剪——摘要不可用时直接抛错，让任务
+显式失败，而不是让模型基于残缺的历史生成看起来正常的回答。
 """
 
 from __future__ import annotations
 
-import json
 import logging
 import uuid
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
+from agentos.domain.context_summary import validate_summary
+from agentos.domain.errors import ContextCompressionError
 from agentos.domain.event import AgentEvent, EventType
 from agentos.domain.loop import LoopConfig, MessageRole, ModelMessage, ToolCall, UsageMetrics
-from agentos.domain.model_history import message_groups, message_size
+from agentos.domain.model_history import (
+    estimate_tokens,
+    message_tokens,
+    messages_tokens,
+    validate_history,
+)
 from agentos.runtime.context import AgentContext
 
 if TYPE_CHECKING:
-    from agentos.application.ports.context_compressor import (
-        ContextCompressorPort,
-        UsageAwareContextCompressorPort,
-    )
+    from agentos.application.ports.context_compressor import ContextCompressorPort
     from agentos.application.ports.context_retriever import ContextRetrieverPort
     from agentos.application.ports.usage import UsageRecorder
     from agentos.domain.ports import EventStore
 
 LOGGER = logging.getLogger(__name__)
 
-_CONVERSATIONAL_TYPES = frozenset(
-    {
-        EventType.USER_MESSAGE,
-        EventType.MODEL_RESPONSE,
-        EventType.TOOL_RESULT,
-        EventType.TOOL_ERROR,
-        EventType.CONTEXT_COMPACTED,
-    }
-)
-_INDEXABLE_TYPES = frozenset(
-    {
-        EventType.USER_MESSAGE,
-        EventType.MODEL_RESPONSE,
-        EventType.TOOL_RESULT,
-        EventType.TOOL_ERROR,
-    }
-)
-
-# 单个工具组的投影阈值：组内消息字符之和超过它才压缩。取预算的四分之一
-# （不低于下限）——一个组独占四分之一以上预算时，剩下的历史已放不下多少
-# 有效对话，压缩它比整组丢弃更划算。
-_MIN_SHRINK_GROUP_CHARS = 4000
-# 压缩后工具结果保留的开头字符数：足以看出成败、错误码与结果形状。
-_SHRINK_RESULT_HEAD_CHARS = 400
-# 压缩后工具结果保留的结尾字符数：结构化结果的 status、artifact_id 与
-# 文档的摘要行常压在末尾，只留开头会让模型看不到这些关键字段。
-_SHRINK_RESULT_TAIL_CHARS = 120
-# 压缩后工具参数中长字符串保留的字符数：短值（各类 ID、文件名）原样保留，
-# 模型才能继续引用它们。
-_SHRINK_ARG_VALUE_CHARS = 120
-# 嵌套参数整体转为占位说明的字符阈值，避免把大数组塞回上下文。
-_SHRINK_NESTED_CHARS = 600
-
-
-def _event_content(event: AgentEvent) -> str:
-    """从事件 payload 提取用于上下文和预算计算的文本。"""
-    payload = event.payload
-    if event.event_type in {EventType.USER_MESSAGE, EventType.MODEL_RESPONSE}:
-        return str(payload.get("content", ""))
-    if event.event_type == EventType.TOOL_RESULT:
-        return str(payload.get("output", ""))
-    if event.event_type == EventType.TOOL_ERROR:
-        return str(payload.get("error", ""))
-    if event.event_type == EventType.TASK_CREATED:
-        return str(payload.get("input_message", ""))
-    if event.event_type == EventType.CONTEXT_COMPACTED:
-        return str(payload.get("summary", ""))
-    return ""
+# 可压缩历史少于这么多条消息时摘要没有收益，直接交给预算检查。
+_MIN_COMPRESSIBLE_MESSAGES = 2
 
 
 def _event_to_message(event: AgentEvent, *, legacy_user: bool = False) -> ModelMessage | None:
@@ -122,7 +83,7 @@ def _event_to_message(event: AgentEvent, *, legacy_user: bool = False) -> ModelM
             tool_call_id=str(tool_call_id) if tool_call_id else None,
         )
     if event.event_type == EventType.CONTEXT_COMPACTED:
-        summary = str(payload.get("summary", ""))
+        summary = str(payload.get("summary", "")).strip()
         return ModelMessage(role=MessageRole.SYSTEM, content=summary) if summary else None
     if legacy_user and event.event_type == EventType.TASK_CREATED:
         content = str(payload.get("input_message", ""))
@@ -130,12 +91,18 @@ def _event_to_message(event: AgentEvent, *, legacy_user: bool = False) -> ModelM
     return None
 
 
-def _total_chars(messages: list[ModelMessage]) -> int:
-    return sum(len(message.content) for message in messages)
+def _compaction_covered_sequence(event: AgentEvent | None) -> int | None:
+    """摘要已经覆盖到的最大 sequence；None 表示没有压缩事件。"""
+    if event is None:
+        return None
+    raw = event.payload.get("compressed_to_sequence")
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    return event.sequence
 
 
 def _with_instructions(
-    instructions: str, messages: list[ModelMessage]
+    instructions: str, messages: tuple[ModelMessage, ...] | list[ModelMessage]
 ) -> tuple[ModelMessage, ...]:
     """把 Session 指令作为首条 system 消息放在上下文最前面。
 
@@ -177,8 +144,13 @@ class ContextEngine:
         current_input: str | None = None,
         events: list[AgentEvent] | None = None,
         task_id: uuid.UUID | None = None,
+        reserved_tokens: int = 0,
     ) -> AgentContext:
-        """构造正式运行时上下文；事件缺省时从当前 UoW 的 PG 读取。"""
+        """构造正式运行时上下文；事件缺省时从当前 UoW 的 PG 读取。
+
+        ``reserved_tokens`` 是调用方在本次请求上额外挂载、不体现在事件流里的
+        内容（例如附件清单、原生图片说明）的 token 估算，计入预算。
+        """
         event_history = (
             list(events)
             if events is not None
@@ -192,6 +164,12 @@ class ContextEngine:
             events=event_history,
             current_input=current_input,
         )
+        final_messages = _with_instructions(instructions, messages)
+        self._enforce_budget(
+            final_messages,
+            loop_config,
+            extra_tokens=reserved_tokens,
+        )
         context = AgentContext.create(
             run_id=run_id,
             tenant_id=tenant_id,
@@ -199,7 +177,7 @@ class ContextEngine:
         )
         return replace(
             context,
-            messages=_with_instructions(instructions, messages),
+            messages=final_messages,
             completed_tool_call_ids=frozenset(self._completed_tool_call_ids(event_history)),
             pending_tool_calls=self._pending_tool_calls(event_history, task_id=task_id),
         )
@@ -214,7 +192,12 @@ class ContextEngine:
         events: list[AgentEvent] | None = None,
         current_input: str | None = None,
     ) -> list[ModelMessage]:
-        """返回 `[摘要] + [历史召回] + [最近窗口]` 的消息列表。"""
+        """返回 `[最新摘要] + [历史召回] + [最近窗口]` 的消息列表。
+
+        选中的消息原样进入结果：不投影、不截断、不按预算丢弃任何历史。
+        组装后的体积超过模型输入预算时直接抛 ``ContextCompressionError``，
+        因为此刻唯一安全的处理方式是中止本次请求。
+        """
         all_events = (
             list(events)
             if events is not None
@@ -225,53 +208,47 @@ class ContextEngine:
             return self._fallback_current_input(current_input)
 
         compaction_event, post_compaction = self._split_at_last_compaction(all_events)
-        # 失败任务的中间步骤先剔除，再切窗口：失败任务常留下成批的检索/工具
-        # 结果，它们对后续对话没有推进作用，却足以把预算吃满，进而把用户
-        # 最初的那句提问挤出窗口。
+        # 失败任务的中间步骤先剔除：它们不推进对话，却是大段检索/工具原文。
         post_compaction = self._drop_failed_task_steps(post_compaction)
         legacy_task_ids = self._legacy_task_ids(post_compaction)
         recent_tail, middle_window = self._split_recent_tail(
             post_compaction,
             loop_config.context_recent_window,
             legacy_task_ids,
+            max_tokens=loop_config.context_recent_tokens,
         )
 
-        retrieved: list[AgentEvent] = []
-        if middle_window and query:
-            max_sequence = max((event.sequence or 0) for event in middle_window)
-            try:
-                retrieved = await self._retriever.retrieve(
-                    query=query,
-                    session_id=session_id,
-                    tenant_id=tenant_id,
-                    max_sequence=max_sequence,
-                    top_k=loop_config.context_retrieval_top_k,
-                )
-            except Exception as exc:
-                LOGGER.warning("历史上下文检索失败，降级为中间窗口尾部：%s", exc)
-                retrieved = middle_window[-loop_config.context_retrieval_top_k :]
+        merged = await self._select_window_events(
+            middle_window=middle_window,
+            recent_tail=recent_tail,
+            min_sequence=_compaction_covered_sequence(compaction_event),
+            base_tokens=(
+                self._history_tokens(compaction_event, [], legacy_task_ids)
+                + estimate_tokens(current_input or "")
+            ),
+            legacy_task_ids=legacy_task_ids,
+            session_id=session_id,
+            tenant_id=tenant_id,
+            query=query,
+            loop_config=loop_config,
+        )
 
-        merged = self._merge_events(retrieved, recent_tail)
         messages: list[ModelMessage] = []
         if compaction_event is not None:
             summary = _event_to_message(compaction_event)
             if summary is not None:
                 messages.append(summary)
         for event in merged:
-            message = _event_to_message(
-                event,
-                legacy_user=event.event_type == EventType.TASK_CREATED
-                and event.task_id in legacy_task_ids,
-            )
+            message = self._event_message(event, legacy_task_ids)
             if message is not None:
                 messages.append(message)
 
         if current_input and not self._contains_current_user(messages, current_input):
             messages.append(ModelMessage(role=MessageRole.USER, content=current_input))
-        # 先投影再裁窗：超大的已完成工具组压缩成摘要后，整组通常就能留在
-        # 预算内，不必再按用户轮次成组丢弃——丢的是「这轮发生过什么」。
-        projected = self._shrink_oversized_groups(messages, loop_config)
-        return self._budget_trim(projected, loop_config)
+
+        self._validate_messages(messages)
+        self._enforce_budget(messages, loop_config)
+        return messages
 
     async def maybe_compress(
         self,
@@ -280,63 +257,77 @@ class ContextEngine:
         tenant_id: str,
         query: str,
         loop_config: LoopConfig,
+        current_input: str | None = None,
+        events: list[AgentEvent] | None = None,
     ) -> bool:
-        """超出预算时压缩中间历史，并将摘要作为新事件写回 PG。"""
-        if self._compressor is None:
+        """原始历史超过软阈值时生成累积摘要，并把摘要写回事件事实源。
+
+        触发判断用的是**原始历史**的体积（摘要 + 全部待发送事件 + 当前输入），
+        不是检索或裁剪之后的视图：只有这样才能保证「接近窗口」时真的压缩。
+
+        返回 True 表示写入了新的 CONTEXT_COMPACTED 事件，调用方必须在退出
+        事务前提交，否则摘要会随回滚一起消失。
+        """
+        all_events = (
+            list(events)
+            if events is not None
+            else await self._store.load_session_events(session_id, tenant_id)
+        )
+        all_events.sort(key=lambda event: event.sequence or 0)
+        if not all_events:
             return False
-        messages = await self.build_context(
-            session_id=session_id,
+
+        compaction_event, post_compaction = self._split_at_last_compaction(all_events)
+        post_compaction = self._drop_failed_task_steps(post_compaction)
+        legacy_task_ids = self._legacy_task_ids(post_compaction)
+        recent_tail, middle_window = self._split_recent_tail(
+            post_compaction,
+            loop_config.context_recent_window,
+            legacy_task_ids,
+            max_tokens=loop_config.context_recent_tokens,
+        )
+        if not middle_window:
+            return False
+
+        original_tokens = self._history_tokens(
+            compaction_event, post_compaction, legacy_task_ids
+        ) + estimate_tokens(current_input or "")
+        if original_tokens <= loop_config.context_compression_trigger_tokens:
+            return False
+
+        compress_messages = self._messages_for(middle_window, legacy_task_ids)
+        if len(compress_messages) < _MIN_COMPRESSIBLE_MESSAGES:
+            return False
+
+        if self._compressor is None:
+            raise ContextCompressionError(
+                f"上下文约 {original_tokens} token，超过触发阈值 "
+                f"{loop_config.context_compression_trigger_tokens}，但没有配置摘要模型",
+                stage="unavailable",
+            )
+
+        summary, attempts = await self._summarize(
+            compress_messages,
+            previous_summary=self._compaction_summary(compaction_event),
             tenant_id=tenant_id,
-            query=query,
+            session_id=session_id,
             loop_config=loop_config,
         )
-        threshold_chars = int(loop_config.max_context_chars * loop_config.compression_threshold)
-        if not messages or _total_chars(messages) <= threshold_chars:
-            return False
 
-        all_events = await self._store.load_session_events(session_id, tenant_id)
-        _, post_compaction = self._split_at_last_compaction(all_events)
-        legacy_task_ids = self._legacy_task_ids(post_compaction)
-        _, to_compress = self._split_recent_tail(
-            post_compaction, loop_config.context_recent_window, legacy_task_ids
+        # 摘要后前缀由「上一条摘要 + 这段历史」变成「新摘要」，先确认它确实
+        # 把上下文压进了窗口，再落库：否则下一轮还会重复压缩同一段历史。
+        projected_tokens = (
+            estimate_tokens(summary)
+            + self._history_tokens(None, recent_tail, legacy_task_ids)
+            + estimate_tokens(current_input or "")
         )
-        compress_messages = [
-            message
-            for event in to_compress
-            if (
-                message := _event_to_message(
-                    event,
-                    legacy_user=event.event_type == EventType.TASK_CREATED
-                    and event.task_id in legacy_task_ids,
-                )
+        if projected_tokens > loop_config.context_input_budget_tokens:
+            raise ContextCompressionError(
+                f"摘要后上下文约 {projected_tokens} token，仍超过输入预算 "
+                f"{loop_config.context_input_budget_tokens}",
+                stage="budget",
+                attempts=attempts,
             )
-            is not None
-        ]
-        if not compress_messages:
-            return False
-
-        try:
-            if isinstance(self._compressor, UsageAwareContextCompressorPort):
-                summary, usage = await self._compressor.compress_with_usage(
-                    compress_messages,
-                    tenant_id=tenant_id,
-                )
-                await self._record_usage(
-                    usage,
-                    tenant_id=tenant_id,
-                    session_id=session_id,
-                    correlation_id=f"context-compression:{session_id}:{to_compress[0].sequence}:{to_compress[-1].sequence}",
-                )
-            else:
-                summary = await self._compressor.compress(
-                    compress_messages,
-                    tenant_id=tenant_id,
-                )
-        except Exception as exc:
-            LOGGER.warning("上下文压缩失败，继续使用未压缩上下文：%s", exc)
-            return False
-        if not summary.strip():
-            return False
 
         compaction_event = AgentEvent.create(
             tenant_id=tenant_id,
@@ -344,13 +335,206 @@ class ContextEngine:
             event_type=EventType.CONTEXT_COMPACTED,
             payload={
                 "summary": summary,
-                "compressed_from_sequence": to_compress[0].sequence,
-                "compressed_to_sequence": to_compress[-1].sequence,
+                "compressed_from_sequence": middle_window[0].sequence,
+                "compressed_to_sequence": middle_window[-1].sequence,
+                "previous_compaction_sequence": (
+                    compaction_event.sequence if compaction_event is not None else None
+                ),
+                "summary_model": self._compressor_model,
+                "summary_chars": len(summary),
+                "summary_attempts": attempts,
             },
         )
         await self._store.append(compaction_event)
-        LOGGER.info("上下文历史已压缩", extra={"session_id": str(session_id)})
+        LOGGER.info(
+            "上下文历史已压缩",
+            extra={
+                "session_id": str(session_id),
+                "original_tokens": original_tokens,
+                "projected_tokens": projected_tokens,
+                "summary_attempts": attempts,
+            },
+        )
         return True
+
+    async def _select_window_events(
+        self,
+        *,
+        middle_window: list[AgentEvent],
+        recent_tail: list[AgentEvent],
+        min_sequence: int | None,
+        base_tokens: int,
+        legacy_task_ids: set[uuid.UUID],
+        session_id: uuid.UUID,
+        tenant_id: str,
+        query: str,
+        loop_config: LoopConfig,
+    ) -> list[AgentEvent]:
+        """按语义检索挑选中间窗口事件；检索失败时退回完整中间窗口。
+
+        装得下就整段发送：检索只是「装不下时」的取舍手段，不应该在预算
+        充裕时把没召回的原文藏起来——那同样是静默丢语义。退回完整窗口
+        不会丢任何历史，代价只是上下文更大——一旦超过阈值，后续的摘要
+        流程会接手。绝不退回「窗口尾部若干条」那种静默丢弃。
+        """
+        if not middle_window:
+            return self._merge_events(middle_window, recent_tail)
+
+        full_tokens = (
+            self._history_tokens(None, middle_window + recent_tail, legacy_task_ids)
+            + base_tokens
+        )
+        if full_tokens <= loop_config.context_input_budget_tokens:
+            return self._merge_events(middle_window, recent_tail)
+        if not query:
+            return self._merge_events(middle_window, recent_tail)
+
+        max_sequence = max((event.sequence or 0) for event in middle_window)
+        try:
+            retrieved = await self._retriever.retrieve(
+                query=query,
+                session_id=session_id,
+                tenant_id=tenant_id,
+                max_sequence=max_sequence,
+                top_k=loop_config.context_retrieval_top_k,
+                min_sequence=min_sequence,
+            )
+        except Exception as exc:
+            LOGGER.warning("历史上下文检索失败，退回完整中间窗口：%s", exc)
+            return self._merge_events(middle_window, recent_tail)
+
+        # 摘要已经覆盖了 min_sequence 之前的历史；自定义检索器可能不遵守边界，
+        # 这里再过滤一次，避免同一段原文既在摘要里又在原文里重复占位。
+        bounded = [
+            event
+            for event in retrieved
+            if (event.sequence or 0) <= max_sequence
+            and (min_sequence is None or (event.sequence or 0) > min_sequence)
+        ]
+        return self._merge_events(bounded, recent_tail)
+
+    async def _summarize(
+        self,
+        messages: list[ModelMessage],
+        *,
+        previous_summary: str | None,
+        tenant_id: str,
+        session_id: uuid.UUID,
+        loop_config: LoopConfig,
+    ) -> tuple[str, int]:
+        """生成累积摘要；输入超过压缩模型窗口时按完整工具组分块滚动摘要。"""
+        assert self._compressor is not None  # 调用方已保证
+        compressor = self._compressor
+        running = previous_summary
+        total_attempts = 0
+        chunks = _pack_chunks(
+            messages,
+            limit_tokens=loop_config.context_summary_input_tokens,
+            base_tokens=estimate_tokens(running or ""),
+        )
+        for index, chunk in enumerate(chunks, start=1):
+            request: list[ModelMessage] = []
+            if running:
+                request.append(
+                    ModelMessage(
+                        role=MessageRole.SYSTEM,
+                        content=f"此前历史的累积摘要（请与新内容合并成一份完整摘要）：\n{running}",
+                    )
+                )
+            request.extend(chunk)
+            outcome = await compressor.compress(
+                request,
+                tenant_id=tenant_id,
+                max_chars=loop_config.context_summary_max_chars,
+                max_tokens=loop_config.context_summary_max_tokens,
+                max_attempts=loop_config.context_compression_max_attempts,
+            )
+            running = outcome.summary
+            total_attempts += outcome.attempts
+            await self._record_usage(
+                outcome.usage,
+                tenant_id=tenant_id,
+                session_id=session_id,
+                correlation_id=f"context-compression:{session_id}:chunk-{index}",
+            )
+
+        summary = validate_summary(
+            running or "", max_chars=loop_config.context_summary_max_chars
+        )
+        return summary, total_attempts
+
+    @staticmethod
+    def _enforce_budget(
+        messages: list[ModelMessage],
+        loop_config: LoopConfig,
+        *,
+        extra_tokens: int = 0,
+    ) -> None:
+        """超过模型输入预算时失败；这里没有任何裁剪分支。"""
+        tokens = messages_tokens(messages) + extra_tokens
+        if tokens <= loop_config.context_input_budget_tokens:
+            return
+        raise ContextCompressionError(
+            f"上下文约 {tokens} token，超过输入预算 "
+            f"{loop_config.context_input_budget_tokens}（窗口 "
+            f"{loop_config.context_window_tokens}，输出预留 "
+            f"{loop_config.context_output_reserve_tokens}，安全余量 "
+            f"{loop_config.context_safety_margin_tokens}）",
+            stage="budget",
+        )
+
+    @staticmethod
+    def _validate_messages(messages: list[ModelMessage]) -> None:
+        """拒绝孤立工具结果与丢失配对的工具组。
+
+        历史末尾未落账的工具调用是恢复流程的正常中间态，允许通过；其余
+        不完整配对说明事实源里已经缺了数据，必须显式失败而不是静默丢弃。
+        """
+        validate_history(messages, allow_pending_tail=True)
+
+    def _history_tokens(
+        self,
+        compaction_event: AgentEvent | None,
+        events: list[AgentEvent],
+        legacy_task_ids: set[uuid.UUID],
+    ) -> int:
+        """估算一段历史折算成消息后的 token 体积。"""
+        total = 0
+        if compaction_event is not None:
+            summary = _event_to_message(compaction_event)
+            if summary is not None:
+                total += message_tokens(summary)
+        for event in events:
+            message = self._event_message(event, legacy_task_ids)
+            if message is not None:
+                total += message_tokens(message)
+        return total
+
+    def _messages_for(
+        self, events: list[AgentEvent], legacy_task_ids: set[uuid.UUID]
+    ) -> list[ModelMessage]:
+        messages: list[ModelMessage] = []
+        for event in events:
+            message = self._event_message(event, legacy_task_ids)
+            if message is not None:
+                messages.append(message)
+        return messages
+
+    def _event_message(
+        self, event: AgentEvent, legacy_task_ids: set[uuid.UUID]
+    ) -> ModelMessage | None:
+        return _event_to_message(
+            event,
+            legacy_user=event.event_type == EventType.TASK_CREATED
+            and event.task_id in legacy_task_ids,
+        )
+
+    @staticmethod
+    def _compaction_summary(compaction_event: AgentEvent | None) -> str | None:
+        if compaction_event is None:
+            return None
+        summary = str(compaction_event.payload.get("summary", "")).strip()
+        return summary or None
 
     async def _record_usage(
         self,
@@ -456,9 +640,9 @@ class ContextEngine:
         """剔除已失败任务的中间工具过程，保留它各步的结论正文。
 
         失败任务的工具结果既不能推进对话（任务已经中止），又往往是大段检索
-        原文；把它们留在上下文里会挤占预算，导致更早的用户提问被裁掉，模型
-        随后只能看到一串 assistant/tool 和一句「继续」。各步 assistant 正文
-        是模型自己的判断，篇幅很小，去掉 tool_calls 后作为普通回复保留。
+        原文；它们留在上下文里只会挤占窗口，并在摘要时淹没真正有用的历史。
+        各步 assistant 正文是模型自己的判断，篇幅很小，去掉 tool_calls 后
+        作为普通回复保留。
         """
         failed_task_ids = {
             event.task_id
@@ -508,6 +692,12 @@ class ContextEngine:
     def _split_at_last_compaction(
         events: list[AgentEvent],
     ) -> tuple[AgentEvent | None, list[AgentEvent]]:
+        """返回最后一条压缩事件，以及**尚未被摘要覆盖**的事件。
+
+        摘要只覆盖 payload 里记录的 ``compressed_to_sequence``：该序号之后、
+        压缩事件之前的事件是压缩时特意保留的最近窗口，它们既没有进摘要，
+        也还在事件流里，必须原样进入上下文——否则就是静默丢历史。
+        """
         last_index = max(
             (
                 index
@@ -518,30 +708,57 @@ class ContextEngine:
         )
         if last_index < 0:
             return None, events
-        return events[last_index], events[last_index + 1 :]
+        last = events[last_index]
+        covered_to = _compaction_covered_sequence(last)
+        live = [
+            event
+            for index, event in enumerate(events)
+            if index != last_index
+            and event.event_type != EventType.CONTEXT_COMPACTED
+            and (covered_to is None or (event.sequence or 0) > covered_to)
+        ]
+        return last, live
 
     @staticmethod
     def _split_recent_tail(
         events: list[AgentEvent],
         window: int,
         legacy_task_ids: set[uuid.UUID],
+        *,
+        max_tokens: int | None = None,
     ) -> tuple[list[AgentEvent], list[AgentEvent]]:
+        """按用户轮次与 token 上限切出最近窗口，返回 (recent_tail, middle)。
+
+        两条上限同时生效：轮次限制保证对话结构完整，token 限制保证一次超长
+        轮次不会因为「只算轮数」而永远进不了可压缩区。切点始终落在用户
+        消息上，工具组不会被拆开。
+        """
         if not events:
             return [], []
-        turns = 0
-        cut = len(events)
-        for index in range(len(events) - 1, -1, -1):
-            event = events[index]
-            is_user_turn = event.event_type == EventType.USER_MESSAGE or (
+
+        def is_user_turn(event: AgentEvent) -> bool:
+            return event.event_type == EventType.USER_MESSAGE or (
                 event.event_type == EventType.TASK_CREATED and event.task_id in legacy_task_ids
             )
-            if is_user_turn:
-                turns += 1
-                if turns >= window:
-                    cut = index
+
+        turn_positions = [index for index, event in enumerate(events) if is_user_turn(event)]
+        if not turn_positions:
+            return events, []
+
+        cut = turn_positions[-window] if len(turn_positions) >= window else 0
+
+        if max_tokens is not None:
+            costs = [_event_tokens(event, legacy_task_ids) for event in events]
+            prefix = [0]
+            for cost in costs:
+                prefix.append(prefix[-1] + cost)
+            token_cut = turn_positions[-1]
+            for position in reversed(turn_positions[:-1]):
+                if prefix[len(events)] - prefix[position] > max_tokens:
                     break
-        if turns < window:
-            cut = 0
+                token_cut = position
+            cut = max(cut, token_cut)
+
         return events[cut:], events[:cut]
 
     @staticmethod
@@ -596,181 +813,49 @@ class ContextEngine:
             ordered.extend(result_events)
         return ordered
 
-    @staticmethod
-    def _shrink_oversized_groups(
-        messages: list[ModelMessage], loop_config: LoopConfig
-    ) -> list[ModelMessage]:
-        """把超大的已完成工具组投影成等价的紧凑摘要。
 
-        事实源是事件库，这里只改变发给模型的派生视图：一次整篇文档写入或
-        一次全文附件读取就能占掉数万字符，随后每一轮都要重复发送，直到它被
-        预算裁剪整组丢掉——丢掉的还包括「当时做过什么」。摘要在保留工具名、
-        tool_call_id 与参数键的前提下压缩体积，协议配对不变，模型仍能看懂
-        这一步调用了什么、返回了什么、原内容有多长。
-
-        按组处理而不是按单条消息：只裁 assistant 参数或只裁 tool 结果都会
-        让同一步骤前后不一致，也会把调用与结果的信息量压到同一侧。
-        """
-        budget = loop_config.max_context_chars
-        limit = max(_MIN_SHRINK_GROUP_CHARS, budget // 4)
-        groups = message_groups(messages)
-        projected = _project_groups(groups, threshold=limit, protect_from=len(groups))
-        if sum(message_size(message) for message in projected) <= budget:
-            return projected
-
-        # 压过一轮仍超预算：历史里还有一批「接近但不到阈值」的工具组在累积
-        # 占用（例如连续读了十份中等文档）。此时继续按整组丢弃只能保住当前
-        # 轮，而它们的文件名、附件 ID 与结论正是后续追问要用的线索——把当前
-        # 轮之前的所有工具组统一压缩，整段历史就能留在预算内。当前轮不压：
-        # 模型正在使用它的完整结果，截断等于偷走它刚拿到的输入。
-        return _project_groups(groups, threshold=0, protect_from=_last_turn_index(groups))
-
-    @staticmethod
-    def _budget_trim(messages: list[ModelMessage], loop_config: LoopConfig) -> list[ModelMessage]:
-        budget = loop_config.max_context_chars
-        groups = message_groups(messages)
-        system_groups = [group for group in groups if group[0].role == MessageRole.SYSTEM]
-        non_system_groups = [group for group in groups if group[0].role != MessageRole.SYSTEM]
-        if not non_system_groups:
-            return [message for group in system_groups for message in group]
-
-        def group_size(group: list[ModelMessage]) -> int:
-            return sum(message_size(message) for message in group)
-
-        def assemble(kept: list[list[ModelMessage]]) -> list[ModelMessage]:
-            return [message for group in system_groups + kept for message in group]
-
-        # 用户消息是唯一可靠的裁剪锚点：从它处切开，剩下的上下文仍能自洽地
-        # 回答「我在回应什么」。无差别从头部丢弃消息组会让上下文退化成以
-        # assistant/tool 开头，用户随后追问「继续」时模型无从判断所指。
-        user_positions = [
-            index
-            for index, group in enumerate(non_system_groups)
-            if group[0].role == MessageRole.USER
-        ]
-        current_anchor = user_positions[-1] if user_positions else 0
-
-        current_total = sum(group_size(group) for group in non_system_groups[current_anchor:])
-        if current_total <= budget:
-            # 预算有余额：从当前轮向前按「整轮」扩展，能装多少历史就装多少。
-            # 超大工具组投影后通常只剩几百字符，预算往往远未用满；此时若
-            # 仍按「倒数第二个用户消息」硬切，模型会丢掉「刚才处理过哪几份
-            # 文档」，被追问时只能重新调用工具。按用户轮次（而不是按消息组）
-            # 扩展，起点才始终落在用户消息上——否则上下文会退化成以
-            # assistant 开头，用户追问「继续」时模型无从判断所指。
-            start = current_anchor
-            total = current_total
-            for position in reversed([p for p in user_positions if p < current_anchor]):
-                turn_size = sum(group_size(group) for group in non_system_groups[position:start])
-                if total + turn_size > budget:
-                    break
-                total += turn_size
-                start = position
-            return assemble(non_system_groups[start:])
-
-        # 连当前轮都超预算：只保当前轮，再在轮内从旧到新丢弃工具组，
-        # 但用户消息和它之后的最后一条回复必须留下。
-        kept = non_system_groups[current_anchor:]
-        while len(kept) > 1 and sum(group_size(group) for group in kept) > budget:
-            removable = next(
-                (
-                    index
-                    for index in range(1, len(kept))
-                    if kept[index][0].role != MessageRole.USER
-                ),
-                None,
-            )
-            if removable is None:
-                break
-            kept = kept[:removable] + kept[removable + 1:]
-        return assemble(kept)
-
-
-def _project_groups(
-    groups: list[list[ModelMessage]], *, threshold: int, protect_from: int
-) -> list[ModelMessage]:
-    """按阈值压缩工具组；索引 >= protect_from 的组（当前轮）原样保留。
-
-    普通对话消息不动：用户原话与模型正文本身就是最值得保留的信息。
-    """
-    projected: list[ModelMessage] = []
-    for index, group in enumerate(groups):
-        if (
-            group[0].tool_calls
-            and index < protect_from
-            and sum(message_size(message) for message in group) > threshold
-        ):
-            projected.extend(_shrink_tool_group(group))
-            continue
-        projected.extend(group)
-    return projected
-
-
-def _last_turn_index(groups: list[list[ModelMessage]]) -> int:
-    """最后一个用户消息所在组的下标；它是「当前轮」的起点。"""
-    for index in range(len(groups) - 1, -1, -1):
-        if groups[index][0].role == MessageRole.USER:
-            return index
-    return 0
-
-
-def _shrink_tool_group(group: list[ModelMessage]) -> list[ModelMessage]:
-    """压缩一个超限工具组：参数长值摘要化、结果保留首尾、丢弃历史推理。"""
-    head = group[0]
-    projected_head = replace(
-        head,
-        tool_calls=tuple(_shrink_tool_call(call) for call in head.tool_calls),
-        # reasoning 是当前轮推理的产物，历史组里重复发送只有体积没有信息。
-        reasoning_content=None,
+def _event_tokens(event: AgentEvent, legacy_task_ids: set[uuid.UUID]) -> int:
+    message = _event_to_message(
+        event,
+        legacy_user=event.event_type == EventType.TASK_CREATED
+        and event.task_id in legacy_task_ids,
     )
-    projected_results = [
-        replace(
-            message,
-            content=_clip_with_note(
-                message.content, _SHRINK_RESULT_HEAD_CHARS, _SHRINK_RESULT_TAIL_CHARS
-            ),
-        )
-        for message in group[1:]
-    ]
-    return [projected_head, *projected_results]
+    return message_tokens(message) if message is not None else 0
 
 
-def _shrink_tool_call(call: ToolCall) -> ToolCall:
-    """参数逐键压缩；丢掉原始 JSON 文本，让发送时按压缩后的 args 重新序列化。"""
-    return replace(
-        call,
-        args={key: _shrink_arg_value(value) for key, value in call.args.items()},
-        arguments_json=None,
-    )
+def _message_units(messages: list[ModelMessage]) -> list[list[ModelMessage]]:
+    """把消息切成不可再分的单元：assistant 工具调用与它的结果永远同组。"""
+    units: list[list[ModelMessage]] = []
+    index = 0
+    while index < len(messages):
+        message = messages[index]
+        index += 1
+        unit = [message]
+        if message.role == MessageRole.ASSISTANT and message.tool_calls:
+            while index < len(messages) and messages[index].role == MessageRole.TOOL:
+                unit.append(messages[index])
+                index += 1
+        units.append(unit)
+    return units
 
 
-def _shrink_arg_value(value: Any) -> Any:
-    """长字符串只留开头并标注原长；嵌套结构过大时整体换成占位说明。
-
-    短值必须原样保留：attachment_id、session_id、display_name 这类标识
-    参数是模型后续追问的唯一线索，摘要掉它们等于让模型失忆。
-    """
-    if isinstance(value, str):
-        return _head_with_note(value, _SHRINK_ARG_VALUE_CHARS)
-    if isinstance(value, (dict, list)):
-        size = len(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
-        if size > _SHRINK_NESTED_CHARS:
-            return f"<{type(value).__name__} 参数，{size} 字符，已省略>"
-    return value
-
-
-def _head_with_note(text: str, limit: int) -> str:
-    """保留开头并标注原长，避免模型以为内容到此为止。"""
-    if len(text) <= limit:
-        return text
-    return f"{text[:limit]}…（已省略，原长 {len(text)} 字符）"
-
-
-def _clip_with_note(text: str, head: int, tail: int) -> str:
-    """保留首尾并标注省略量：关键字段通常集中在开头和结尾，中间是重复正文。"""
-    if len(text) <= head + tail:
-        return text
-    omitted = len(text) - head - tail
-    return (
-        f"{text[:head]}…（中间省略 {omitted} 字符，原长 {len(text)} 字符）…{text[-tail:]}"
-    )
+def _pack_chunks(
+    messages: list[ModelMessage],
+    *,
+    limit_tokens: int,
+    base_tokens: int,
+) -> list[list[ModelMessage]]:
+    """按 token 上限把消息打成若干块，尽量让每块连同累积摘要一起塞得下。"""
+    chunks: list[list[ModelMessage]] = []
+    current: list[ModelMessage] = []
+    size = base_tokens
+    for unit in _message_units(messages):
+        unit_tokens = sum(message_tokens(message) for message in unit)
+        if current and size + unit_tokens > limit_tokens:
+            chunks.append(current)
+            current, size = [], base_tokens
+        current.extend(unit)
+        size += unit_tokens
+    if current:
+        chunks.append(current)
+    return chunks

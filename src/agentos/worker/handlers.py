@@ -17,8 +17,10 @@ import uuid
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
+from agentos.domain.errors import ContextCompressionError
 from agentos.domain.event import AgentEvent, EventType
 from agentos.domain.inline_attachment import InlineAttachment
+from agentos.domain.runtime_policy import RuntimePolicyError
 from agentos.domain.session import SessionStatus
 from agentos.domain.task import TaskStatus
 from agentos.runtime.task_loop_runner import LoopResult, TaskLoopRunner
@@ -34,6 +36,19 @@ LOGGER = logging.getLogger(__name__)
 _RENEW_INTERVAL_SECONDS = 25
 _LEASE_TTL_SECONDS = 60
 _CANCEL_POLL_INTERVAL_SECONDS = 1.0
+
+
+def _user_facing_error(exc: BaseException) -> str:
+    """把异常换成可写进 TASK_FAILED 的安全文案。
+
+    只有已知类型的错误才透出具体原因；未分类异常继续用泛化文案，避免把
+    堆栈、SQL 或上游响应细节写进用户可见的失败信息。
+    """
+    if isinstance(exc, ContextCompressionError):
+        return exc.user_message
+    if isinstance(exc, RuntimePolicyError):
+        return f"Session 运行配置无效：{exc}"
+    return "执行异常，详见日志"
 
 
 class TaskHandler:
@@ -269,7 +284,7 @@ class TaskHandler:
                 extra={"task_id": message.task_id},
             )
             raise
-        except Exception:
+        except Exception as exc:
             LOGGER.exception(
                 "Task 执行异常，标记为 FAILED",
                 extra={"task_id": message.task_id},
@@ -278,7 +293,7 @@ class TaskHandler:
             await self._mark_failed(
                 task_id=task_id,
                 tenant_id=tenant_id,
-                error="执行异常，详见日志",
+                error=_user_facing_error(exc),
                 lease=lease,
             )
         finally:

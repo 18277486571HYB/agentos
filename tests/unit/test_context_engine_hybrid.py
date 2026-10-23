@@ -5,9 +5,21 @@ import uuid
 import pytest
 
 from agentos.application.context_engine import ContextEngine
+from agentos.application.ports.context_compressor import CompressionOutcome
+from agentos.domain.errors import ContextCompressionError
 from agentos.domain.event import AgentEvent, EventType
 from agentos.domain.loop import LoopConfig, MessageRole
 from agentos.domain.model_history import validate_history
+
+SESSION_ID = uuid.uuid4()
+
+VALID_SUMMARY = (
+    "## 目标\n完成用户请求\n"
+    "## 关键事实\n用户问了两件事\n"
+    "## 工具与结果\n调用过 ops.list_events，返回 3 条日志\n"
+    "## 错误与未解决\n无未解决问题\n"
+    "## 下一步\n给出结论\n"
+)
 
 
 def _event(
@@ -28,12 +40,10 @@ def _event(
     ).with_sequence(sequence)
 
 
-SESSION_ID = uuid.uuid4()
-
-
 class _Store:
     def __init__(self, events: list[AgentEvent]) -> None:
         self.events = events
+        self.appended: list[AgentEvent] = []
 
     async def load_session_events(
         self,
@@ -44,7 +54,12 @@ class _Store:
     ) -> list[AgentEvent]:
         assert session_id == SESSION_ID
         assert tenant_id == "tenant-a"
-        return self.events
+        return list(self.events)
+
+    async def append(self, event: AgentEvent) -> AgentEvent:
+        self.appended.append(event)
+        self.events.append(event)
+        return event
 
 
 class _Retriever:
@@ -62,23 +77,63 @@ class _Retriever:
         return self.events
 
 
+class _Compressor:
+    def __init__(self, summary: str = VALID_SUMMARY, error: Exception | None = None) -> None:
+        self.summary = summary
+        self.error = error
+        self.calls: list[list[object]] = []
+
+    async def compress(
+        self,
+        messages: list[object],
+        *,
+        tenant_id: str,
+        max_chars: int,
+        max_tokens: int,
+        max_attempts: int = 3,
+    ) -> CompressionOutcome:
+        del tenant_id, max_chars, max_tokens, max_attempts
+        self.calls.append(list(messages))
+        if self.error is not None:
+            raise self.error
+        return CompressionOutcome(summary=self.summary, attempts=1)
+
+
+def _tight_window(**overrides: object) -> LoopConfig:
+    """窗口小到 4 条短消息就会越过软阈值，方便驱动压缩路径。"""
+    values: dict[str, object] = {
+        "max_tokens_per_step": 1024,
+        "context_window_tokens": 6000,
+        "context_output_reserve_tokens": 3000,
+        "context_safety_margin_tokens": 500,
+        "context_recent_window": 1,
+        "context_summary_max_chars": 4000,
+    }
+    values.update(overrides)
+    return LoopConfig(**values)  # type: ignore[arg-type]
+
+
 @pytest.mark.asyncio
 async def test_build_context_merges_retrieval_and_recent_events_by_sequence() -> None:
     task_one = uuid.uuid4()
     task_two = uuid.uuid4()
+    # 中段塞满长文本：只有装不下时才允许用检索挑选。
+    filler = "冗长的背景资料" * 600
     events = [
         _event(1, EventType.USER_MESSAGE, task_id=task_one, payload={"content": "first"}),
         _event(2, EventType.MODEL_RESPONSE, task_id=task_one, payload={"content": "answer"}),
-        _event(3, EventType.USER_MESSAGE, task_id=task_two, payload={"content": "second"}),
-        _event(4, EventType.MODEL_RESPONSE, task_id=task_two, payload={"content": "latest"}),
+        _event(3, EventType.USER_MESSAGE, task_id=task_two, payload={"content": filler}),
+        _event(4, EventType.MODEL_RESPONSE, task_id=task_two, payload={"content": filler}),
+        _event(5, EventType.USER_MESSAGE, payload={"content": "second"}),
+        _event(6, EventType.MODEL_RESPONSE, payload={"content": "latest"}),
     ]
-    retriever = _Retriever(events=[events[0], events[1], events[2]])
+    retriever = _Retriever(events=[events[0], events[1]])
     engine = ContextEngine(_Store(events), retriever)
 
     context = await engine.build(
         instructions="system instructions",
         model_config={},
-        loop_config=LoopConfig(context_recent_window=1),
+        loop_config=_tight_window(context_recent_window=1),
         run_id=uuid.uuid4(),
         tenant_id="tenant-a",
         session_id=SESSION_ID,
@@ -105,8 +160,9 @@ async def test_build_context_merges_retrieval_and_recent_events_by_sequence() ->
             "query": "semantic rewrite",
             "session_id": SESSION_ID,
             "tenant_id": "tenant-a",
-            "max_sequence": 2,
+            "max_sequence": 4,
             "top_k": 10,
+            "min_sequence": None,
         }
     ]
 
@@ -180,6 +236,10 @@ async def test_build_context_replays_assistant_tool_calls_before_results() -> No
     assert assistant.reasoning_content == "planning"
     assert [message.tool_call_id for message in messages[2:]] == ["call-b", "call-a"]
     assert [message.content for message in messages[2:]] == ["result-b", "result-a"]
+
+
+@pytest.mark.asyncio
+async def test_legacy_task_created_event_is_replayed_as_user_message() -> None:
     task_id = uuid.uuid4()
     events = [
         _event(
@@ -212,7 +272,8 @@ async def test_build_context_replays_assistant_tool_calls_before_results() -> No
 
 
 @pytest.mark.asyncio
-async def test_retrieval_failure_keeps_recent_and_middle_fallback() -> None:
+async def test_retrieval_failure_keeps_the_whole_middle_window() -> None:
+    """检索失败退回完整中间窗口：不丢历史，宁可更大也不静默截断。"""
     events = [
         _event(i, EventType.USER_MESSAGE, payload={"content": f"message-{i}"}) for i in range(1, 4)
     ]
@@ -226,17 +287,51 @@ async def test_retrieval_failure_keeps_recent_and_middle_fallback() -> None:
         loop_config=LoopConfig(context_recent_window=1, context_retrieval_top_k=1),
     )
 
-    assert [message.content for message in messages] == ["message-2", "message-3"]
+    assert [message.content for message in messages] == [
+        "message-1",
+        "message-2",
+        "message-3",
+    ]
 
 
 @pytest.mark.asyncio
-async def test_failed_task_tool_output_is_dropped_so_user_question_survives_budget() -> None:
-    """失败任务的大段工具输出不能挤掉用户最初的提问。
+async def test_retrieved_events_before_last_compaction_are_filtered_out() -> None:
+    """摘要已覆盖的历史不能再以原文召回，否则同一段内容占两份窗口。"""
+    filler = "冗长的背景资料" * 600
+    events = [
+        _event(1, EventType.USER_MESSAGE, payload={"content": "很旧的提问"}),
+        _event(2, EventType.MODEL_RESPONSE, payload={"content": "很旧的回答"}),
+        _event(3, EventType.USER_MESSAGE, payload={"content": "中间提问"}),
+        _event(4, EventType.USER_MESSAGE, payload={"content": filler}),
+        _event(
+            5,
+            EventType.CONTEXT_COMPACTED,
+            payload={"summary": VALID_SUMMARY, "compressed_to_sequence": 2},
+        ),
+        _event(6, EventType.USER_MESSAGE, payload={"content": "最新提问"}),
+    ]
+    # 自定义检索器不遵守下界时，ContextEngine 也必须再过滤一次。
+    retriever = _Retriever(events=[events[0], events[2]])
+    engine = ContextEngine(_Store(events), retriever)
 
-    回归场景：用户问一句 → 任务跑了十几步检索后失败 → 用户只说「继续」。
-    若失败任务的工具结果全部留在上下文里，预算裁剪会把最开始那条用户消息
-    挤出窗口，模型只能看到一串 assistant 和「继续」，于是回复「没有上下文」。
-    """
+    messages = await engine.build_context(
+        session_id=SESSION_ID,
+        tenant_id="tenant-a",
+        query="提问",
+        loop_config=_tight_window(context_recent_window=1),
+    )
+
+    # 下界是摘要覆盖到的序号（2），不是压缩事件的序号（5）。
+    assert retriever.calls[0]["min_sequence"] == 2
+    contents = [message.content for message in messages]
+    assert contents[0] == VALID_SUMMARY.strip()
+    assert "很旧的提问" not in contents
+    assert contents[-1] == "最新提问"
+
+
+@pytest.mark.asyncio
+async def test_failed_task_tool_output_is_dropped_so_user_question_survives() -> None:
+    """失败任务的大段工具输出不留在上下文里，但它每步的结论必须保留。"""
     failed_task = uuid.uuid4()
     followup_task = uuid.uuid4()
     huge_output = "检索结果" * 3000
@@ -282,345 +377,22 @@ async def test_failed_task_tool_output_is_dropped_so_user_question_survives_budg
         session_id=SESSION_ID,
         tenant_id="tenant-a",
         query="继续",
-        loop_config=LoopConfig(max_context_chars=20_000, context_recent_window=20),
+        loop_config=LoopConfig(context_recent_window=20),
         current_input="继续",
     )
 
     contents = [message.content for message in messages]
-    # 最初的提问必须还在，且上下文以用户消息开头。
     assert contents[0] == "最近有日志报错吗"
     assert contents[-1] == "继续"
     assert messages[0].role == MessageRole.USER
-    # 失败任务的工具结果被丢弃，模型自己的结论保留。
     assert not any(message.role == MessageRole.TOOL for message in messages)
     assert "第 7 步的判断" in contents
-    # 每条 assistant 都不再引用已丢弃的工具调用，避免出现孤立配对。
     assert all(not message.tool_calls for message in messages)
 
 
 @pytest.mark.asyncio
-async def test_budget_trim_keeps_previous_user_turn_when_it_fits() -> None:
-    """预算只够一段时，从上一个用户轮次起保留，而不是从中间截断。"""
-    events = [
-        _event(1, EventType.USER_MESSAGE, payload={"content": "上一个问题"}),
-        _event(2, EventType.MODEL_RESPONSE, payload={"content": "上一条回答"}),
-        _event(3, EventType.USER_MESSAGE, payload={"content": "继续"}),
-        _event(4, EventType.MODEL_RESPONSE, payload={"content": "这一条回答"}),
-    ]
-    engine = ContextEngine(_Store(events), _Retriever())
-
-    messages = await engine.build_context(
-        session_id=SESSION_ID,
-        tenant_id="tenant-a",
-        query="继续",
-        loop_config=LoopConfig(max_context_chars=1000, context_recent_window=20),
-        current_input="继续",
-    )
-
-    assert [message.content for message in messages] == [
-        "上一个问题",
-        "上一条回答",
-        "继续",
-        "这一条回答",
-    ]
-
-
-@pytest.mark.asyncio
-async def test_budget_trim_never_drops_current_user_message() -> None:
-    """单轮就超预算时，丢弃轮内工具组也要保住用户消息本身。"""
-    call_id = "call-1"
-    events = [
-        _event(1, EventType.USER_MESSAGE, payload={"content": "当前问题"}),
-        _event(
-            2,
-            EventType.MODEL_RESPONSE,
-            payload={
-                "content": "查一下",
-                "tool_calls": [{"id": call_id, "name": "ops.list_events", "arguments": "{}"}],
-            },
-        ),
-        _event(
-            3,
-            EventType.TOOL_RESULT,
-            correlation_id=call_id,
-            payload={"output": "结果" * 5000},
-        ),
-        _event(4, EventType.MODEL_RESPONSE, payload={"content": "最终答复"}),
-    ]
-    engine = ContextEngine(_Store(events), _Retriever())
-
-    messages = await engine.build_context(
-        session_id=SESSION_ID,
-        tenant_id="tenant-a",
-        query="当前问题",
-        loop_config=LoopConfig(max_context_chars=1000, context_recent_window=20),
-        current_input="当前问题",
-    )
-
-    assert messages[0].role == MessageRole.USER
-    assert messages[0].content == "当前问题"
-    assert messages[-1].content == "最终答复"
-
-
-@pytest.mark.asyncio
-async def test_oversized_tool_group_is_projected_and_kept_in_context() -> None:
-    """超大工具组压缩为摘要：配对保留、短参数保留、长内容标注原长。
-
-    回归场景：模型把整篇文档塞进 document.write_text 的 content 参数，
-    又把一次全文查询结果原样留在历史里。不压缩时这一组就超过预算，随后
-    被整组裁掉，模型再也看不到「刚才做过什么」。
-    """
-    task_id = uuid.uuid4()
-    events = [
-        _event(1, EventType.USER_MESSAGE, task_id=task_id, payload={"content": "写方案"}),
-        _event(
-            2,
-            EventType.MODEL_RESPONSE,
-            task_id=task_id,
-            payload={
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "call-write",
-                        "type": "function",
-                        "name": "document.write_text",
-                        "arguments": {"display_name": "方案.md", "content": "正文" * 5000},
-                    }
-                ],
-                "reasoning_content": "先写文件",
-            },
-        ),
-        _event(
-            3,
-            EventType.TOOL_RESULT,
-            task_id=task_id,
-            correlation_id="call-write",
-            payload={
-                "tool_call_id": "call-write",
-                "tool_name": "document.write_text",
-                "output": "结果" * 5000,
-            },
-        ),
-        _event(4, EventType.MODEL_RESPONSE, task_id=task_id, payload={"content": "已生成"}),
-    ]
-    engine = ContextEngine(_Store(events), _Retriever())
-
-    messages = await engine.build_context(
-        session_id=SESSION_ID,
-        tenant_id="tenant-a",
-        query="写方案",
-        loop_config=LoopConfig(max_context_chars=20000, context_recent_window=20),
-    )
-
-    assert [message.role for message in messages] == [
-        MessageRole.USER,
-        MessageRole.ASSISTANT,
-        MessageRole.TOOL,
-        MessageRole.ASSISTANT,
-    ]
-    call = messages[1].tool_calls[0]
-    assert call.id == "call-write"
-    assert call.args["display_name"] == "方案.md"
-    assert "原长 10000 字符" in call.args["content"]
-    assert messages[1].reasoning_content is None
-    assert messages[2].tool_call_id == "call-write"
-    assert "原长 10000 字符" in messages[2].content
-
-
-@pytest.mark.asyncio
-async def test_small_tool_group_is_not_projected() -> None:
-    task_id = uuid.uuid4()
-    events = [
-        _event(1, EventType.USER_MESSAGE, task_id=task_id, payload={"content": "几点了"}),
-        _event(
-            2,
-            EventType.MODEL_RESPONSE,
-            task_id=task_id,
-            payload={
-                "content": "",
-                "tool_calls": [{"id": "call-time", "name": "time.now", "arguments": {}}],
-                "reasoning_content": "直接调用",
-            },
-        ),
-        _event(
-            3,
-            EventType.TOOL_RESULT,
-            task_id=task_id,
-            correlation_id="call-time",
-            payload={"tool_call_id": "call-time", "output": "2026-10-22T10:00:00Z"},
-        ),
-    ]
-    engine = ContextEngine(_Store(events), _Retriever())
-
-    messages = await engine.build_context(
-        session_id=SESSION_ID,
-        tenant_id="tenant-a",
-        query="几点了",
-        loop_config=LoopConfig(max_context_chars=20000, context_recent_window=20),
-    )
-
-    assert messages[1].reasoning_content == "直接调用"
-    assert messages[2].content == "2026-10-22T10:00:00Z"
-
-
-@pytest.mark.asyncio
-async def test_many_oversized_groups_keep_all_calls_and_conclusions() -> None:
-    """多组超大工具结果投影后预算仍有余：整段历史保留，不因锚点硬切只剩最后一轮。
-
-    回归场景：连续读取多份大文档，每组都超过投影阈值。旧逻辑把投影后的
-    历史仍按「倒数第二个用户消息」硬切，预算余量被浪费，模型被追问前面
-    几份文档的结论时只能重新调工具。
-    """
-    events: list[AgentEvent] = []
-    sequence = 1
-    for index in range(8):
-        task_id = uuid.uuid4()
-        call_id = f"call-{index}"
-        events.extend(
-            [
-                _event(
-                    sequence,
-                    EventType.USER_MESSAGE,
-                    task_id=task_id,
-                    payload={"content": f"第{index + 1}轮"},
-                ),
-                _event(
-                    sequence + 1,
-                    EventType.MODEL_RESPONSE,
-                    task_id=task_id,
-                    payload={
-                        "content": "",
-                        "tool_calls": [
-                            {
-                                "id": call_id,
-                                "type": "function",
-                                "name": "document.read_attachment",
-                                "arguments": {
-                                    "attachment_id": f"att-{index}",
-                                    "display_name": f"文档{index + 1}.docx",
-                                },
-                            }
-                        ],
-                    },
-                ),
-                _event(
-                    sequence + 2,
-                    EventType.TOOL_RESULT,
-                    task_id=task_id,
-                    correlation_id=call_id,
-                    payload={
-                        "tool_call_id": call_id,
-                        "tool_name": "document.read_attachment",
-                        "output": "正文" * 8000,
-                    },
-                ),
-                _event(
-                    sequence + 3,
-                    EventType.MODEL_RESPONSE,
-                    task_id=task_id,
-                    payload={"content": f"结论{index}"},
-                ),
-            ]
-        )
-        sequence += 4
-    events.append(
-        _event(sequence, EventType.USER_MESSAGE, payload={"content": "每份文档的结论？"})
-    )
-    engine = ContextEngine(_Store(events), _Retriever())
-
-    messages = await engine.build_context(
-        session_id=SESSION_ID,
-        tenant_id="tenant-a",
-        query="每份文档的结论？",
-        loop_config=LoopConfig(max_context_chars=24000, context_recent_window=100),
-    )
-
-    validate_history(messages)
-    assert messages[0].role == MessageRole.USER
-    assert messages[0].content == "第1轮"
-    assert messages[-1].content == "每份文档的结论？"
-    attachment_ids = [
-        call.args["attachment_id"] for message in messages for call in message.tool_calls
-    ]
-    assert attachment_ids == [f"att-{index}" for index in range(8)]
-    conclusions = [
-        message.content
-        for message in messages
-        if message.role == MessageRole.ASSISTANT and message.content.startswith("结论")
-    ]
-    assert conclusions == [f"结论{index}" for index in range(8)]
-
-
-@pytest.mark.asyncio
-async def test_medium_groups_accumulating_over_budget_are_projected_not_dropped() -> None:
-    """单组不到投影阈值但累积超预算：压缩历史工具组，而不是整段丢弃。"""
-    events: list[AgentEvent] = []
-    sequence = 1
-    for index in range(10):
-        task_id = uuid.uuid4()
-        call_id = f"call-{index}"
-        events.extend(
-            [
-                _event(
-                    sequence,
-                    EventType.USER_MESSAGE,
-                    task_id=task_id,
-                    payload={"content": f"第{index + 1}轮"},
-                ),
-                _event(
-                    sequence + 1,
-                    EventType.MODEL_RESPONSE,
-                    task_id=task_id,
-                    payload={
-                        "content": "",
-                        "tool_calls": [
-                            {
-                                "id": call_id,
-                                "type": "function",
-                                "name": "ops.list_events",
-                                "arguments": {"attachment_id": f"att-{index}"},
-                            }
-                        ],
-                    },
-                ),
-                _event(
-                    sequence + 2,
-                    EventType.TOOL_RESULT,
-                    task_id=task_id,
-                    correlation_id=call_id,
-                    payload={"tool_call_id": call_id, "output": "中" * 5000},
-                ),
-                _event(
-                    sequence + 3,
-                    EventType.MODEL_RESPONSE,
-                    task_id=task_id,
-                    payload={"content": f"结论{index}"},
-                ),
-            ]
-        )
-        sequence += 4
-    events.append(_event(sequence, EventType.USER_MESSAGE, payload={"content": "全部结论？"}))
-    engine = ContextEngine(_Store(events), _Retriever())
-
-    messages = await engine.build_context(
-        session_id=SESSION_ID,
-        tenant_id="tenant-a",
-        query="全部结论？",
-        loop_config=LoopConfig(max_context_chars=24000, context_recent_window=100),
-    )
-
-    validate_history(messages)
-    assert messages[0].role == MessageRole.USER
-    assert messages[0].content == "第1轮"
-    attachment_ids = [
-        call.args["attachment_id"] for message in messages for call in message.tool_calls
-    ]
-    assert attachment_ids == [f"att-{index}" for index in range(10)]
-
-
-@pytest.mark.asyncio
-async def test_projected_result_keeps_both_head_and_tail() -> None:
-    """压缩工具结果时保留首尾：结构化字段和结论常压在结果末尾。"""
+async def test_long_tool_result_is_sent_verbatim_below_the_trigger() -> None:
+    """未接近窗口时一个字都不改：长工具结果原样进入上下文。"""
     task_id = uuid.uuid4()
     output = "状态:ok " + "正文" * 3000 + " 结尾标记:COMPLETE-42"
     events = [
@@ -632,8 +404,12 @@ async def test_projected_result_keeps_both_head_and_tail() -> None:
             payload={
                 "content": "",
                 "tool_calls": [
-                    {"id": "call-read", "type": "function", "name": "document.read_attachment",
-                     "arguments": {"attachment_id": "att-1"}}
+                    {
+                        "id": "call-read",
+                        "type": "function",
+                        "name": "document.read_attachment",
+                        "arguments": {"attachment_id": "att-1"},
+                    }
                 ],
             },
         ),
@@ -651,14 +427,333 @@ async def test_projected_result_keeps_both_head_and_tail() -> None:
     messages = await engine.build_context(
         session_id=SESSION_ID,
         tenant_id="tenant-a",
-        query="继续",
-        loop_config=LoopConfig(max_context_chars=20000, context_recent_window=20),
+        query="读取",
+        loop_config=LoopConfig(context_recent_window=20),
     )
 
-    content = messages[2].content
-    assert "状态:ok" in content
-    assert "COMPLETE-42" in content
-    assert f"原长 {len(output)} 字符" in content
+    assert messages[2].content == output
+    assert messages[1].tool_calls[0].args["attachment_id"] == "att-1"
+
+
+@pytest.mark.asyncio
+async def test_over_budget_context_raises_instead_of_trimming() -> None:
+    """超出输入预算时明确失败，不裁剪任何历史。"""
+    events = [
+        _event(
+            1,
+            EventType.USER_MESSAGE,
+            payload={"content": "很长的问题" * 20_000},
+        ),
+    ]
+    engine = ContextEngine(_Store(events), _Retriever())
+    loop_config = LoopConfig(
+        context_window_tokens=8192,
+        context_output_reserve_tokens=4096,
+        context_safety_margin_tokens=1024,
+        context_recent_window=10,
+    )
+
+    with pytest.raises(ContextCompressionError) as excinfo:
+        await engine.build_context(
+            session_id=SESSION_ID,
+            tenant_id="tenant-a",
+            query="很长的问题",
+            loop_config=loop_config,
+        )
+
+    assert excinfo.value.stage == "budget"
+
+
+@pytest.mark.asyncio
+async def test_invalid_tool_pairing_raises_instead_of_dropping() -> None:
+    """事实源里缺了配对就必须显式失败，不能悄悄把半组消息扔掉。"""
+    events = [
+        _event(1, EventType.TOOL_RESULT, correlation_id="call-x", payload={"output": "孤立结果"}),
+    ]
+    engine = ContextEngine(_Store(events), _Retriever())
+
+    with pytest.raises(ValueError, match="orphan"):
+        await engine.build_context(
+            session_id=SESSION_ID,
+            tenant_id="tenant-a",
+            query="",
+            loop_config=LoopConfig(),
+        )
+
+
+@pytest.mark.asyncio
+async def test_maybe_compress_writes_accumulable_summary_event() -> None:
+    """越过软阈值时写入 CONTEXT_COMPACTED，payload 记录来源区间供审计。"""
+    events: list[AgentEvent] = []
+    sequence = 1
+    for index in range(4):
+        task_id = uuid.uuid4()
+        events.append(
+            _event(
+                sequence,
+                EventType.USER_MESSAGE,
+                task_id=task_id,
+                payload={"content": f"第{index + 1}轮：" + "详细描述" * 200},
+            )
+        )
+        events.append(
+            _event(
+                sequence + 1,
+                EventType.MODEL_RESPONSE,
+                task_id=task_id,
+                payload={"content": f"结论{index}"},
+            )
+        )
+        sequence += 2
+
+    store = _Store(events)
+    compressor = _Compressor()
+    engine = ContextEngine(store, _Retriever(), compressor)
+    loop_config = _tight_window()
+
+    compressed = await engine.maybe_compress(
+        session_id=SESSION_ID,
+        tenant_id="tenant-a",
+        query="结论",
+        loop_config=loop_config,
+        current_input="继续",
+        events=events,
+    )
+
+    assert compressed is True
+    assert len(store.appended) == 1
+    compaction = store.appended[0]
+    assert compaction.event_type == EventType.CONTEXT_COMPACTED
+    assert compaction.payload["summary"] == VALID_SUMMARY.strip()
+    assert compaction.payload["compressed_from_sequence"] == 1
+    assert compaction.payload["compressed_to_sequence"] == 6
+    assert compaction.payload["previous_compaction_sequence"] is None
+    assert compressor.calls
+
+
+@pytest.mark.asyncio
+async def test_second_compression_includes_previous_summary() -> None:
+    """累积摘要：新摘要的输入必须包含上一条 compaction 的摘要。"""
+    events = [
+        _event(1, EventType.USER_MESSAGE, payload={"content": "旧问题" * 900}),
+        _event(2, EventType.CONTEXT_COMPACTED, payload={"summary": VALID_SUMMARY}),
+        _event(3, EventType.USER_MESSAGE, payload={"content": "新问题" * 900}),
+        _event(4, EventType.MODEL_RESPONSE, payload={"content": "新回答"}),
+        _event(5, EventType.USER_MESSAGE, payload={"content": "继续"}),
+    ]
+    store = _Store(events)
+    compressor = _Compressor()
+    engine = ContextEngine(store, _Retriever(), compressor)
+
+    compressed = await engine.maybe_compress(
+        session_id=SESSION_ID,
+        tenant_id="tenant-a",
+        query="继续",
+        loop_config=_tight_window(),
+        current_input="继续",
+        events=events,
+    )
+
+    assert compressed is True
+    first_call = compressor.calls[0]
+    assert first_call[0].role == MessageRole.SYSTEM
+    assert VALID_SUMMARY.strip() in first_call[0].content
+    compaction = store.appended[0]
+    assert compaction.payload["previous_compaction_sequence"] == 2
+    assert compaction.payload["compressed_from_sequence"] == 3
+
+
+@pytest.mark.asyncio
+async def test_maybe_compress_skips_below_trigger() -> None:
+    events = [
+        _event(1, EventType.USER_MESSAGE, payload={"content": "你好"}),
+        _event(2, EventType.MODEL_RESPONSE, payload={"content": "在"}),
+        _event(3, EventType.USER_MESSAGE, payload={"content": "继续"}),
+    ]
+    store = _Store(events)
+    compressor = _Compressor()
+    engine = ContextEngine(store, _Retriever(), compressor)
+
+    compressed = await engine.maybe_compress(
+        session_id=SESSION_ID,
+        tenant_id="tenant-a",
+        query="继续",
+        loop_config=LoopConfig(context_recent_window=1),
+        events=events,
+    )
+
+    assert compressed is False
+    assert compressor.calls == []
+    assert store.appended == []
+
+
+@pytest.mark.asyncio
+async def test_missing_compressor_raises_unavailable() -> None:
+    events = []
+    sequence = 1
+    for index in range(4):
+        events.append(
+            _event(
+                sequence,
+                EventType.USER_MESSAGE,
+                payload={"content": f"第{index + 1}轮：" + "详细描述" * 200},
+            )
+        )
+        events.append(
+            _event(sequence + 1, EventType.MODEL_RESPONSE, payload={"content": f"结论{index}"})
+        )
+        sequence += 2
+
+    engine = ContextEngine(_Store(events), _Retriever())
+
+    with pytest.raises(ContextCompressionError) as excinfo:
+        await engine.maybe_compress(
+            session_id=SESSION_ID,
+            tenant_id="tenant-a",
+            query="结论",
+            loop_config=_tight_window(),
+            events=events,
+        )
+
+    assert excinfo.value.stage == "unavailable"
+
+
+@pytest.mark.asyncio
+async def test_compressor_failure_propagates_and_writes_nothing() -> None:
+    events = []
+    sequence = 1
+    for index in range(4):
+        events.append(
+            _event(
+                sequence,
+                EventType.USER_MESSAGE,
+                payload={"content": f"第{index + 1}轮：" + "详细描述" * 200},
+            )
+        )
+        events.append(
+            _event(sequence + 1, EventType.MODEL_RESPONSE, payload={"content": f"结论{index}"})
+        )
+        sequence += 2
+
+    store = _Store(events)
+    compressor = _Compressor(
+        error=ContextCompressionError("摘要失败", stage="summarize", attempts=3)
+    )
+    engine = ContextEngine(store, _Retriever(), compressor)
+
+    with pytest.raises(ContextCompressionError):
+        await engine.maybe_compress(
+            session_id=SESSION_ID,
+            tenant_id="tenant-a",
+            query="结论",
+            loop_config=_tight_window(),
+            events=events,
+        )
+
+    assert store.appended == []
+
+
+@pytest.mark.asyncio
+async def test_summary_that_does_not_fit_the_budget_raises() -> None:
+    """摘要之后仍超预算时失败：不接受「压了但没用」的结果。"""
+    events: list[AgentEvent] = []
+    sequence = 1
+    for index in range(3):
+        events.append(
+            _event(
+                sequence,
+                EventType.USER_MESSAGE,
+                payload={"content": f"第{index + 1}轮：" + "详细描述" * 200},
+            )
+        )
+        events.append(
+            _event(sequence + 1, EventType.MODEL_RESPONSE, payload={"content": f"结论{index}"})
+        )
+        sequence += 2
+    events.append(
+        _event(sequence, EventType.USER_MESSAGE, payload={"content": "最近一轮" * 5000})
+    )
+
+    store = _Store(events)
+    engine = ContextEngine(store, _Retriever(), _Compressor())
+
+    with pytest.raises(ContextCompressionError) as excinfo:
+        await engine.maybe_compress(
+            session_id=SESSION_ID,
+            tenant_id="tenant-a",
+            query="最近一轮",
+            loop_config=_tight_window(),
+            events=events,
+        )
+
+    assert excinfo.value.stage == "budget"
+    assert store.appended == []
+
+
+@pytest.mark.asyncio
+async def test_events_after_compacted_prefix_survive_next_turn() -> None:
+    """摘要只覆盖 compressed_to 之前；压缩时保留的最近窗口必须继续进上下文。
+
+    回归：此前把「压缩事件之前的全部事件」都当成已覆盖，这些既没进摘要、
+    又不在最终上下文里的历史被静默丢掉，模型只能回答「未知」。
+    """
+    events = [
+        _event(1, EventType.USER_MESSAGE, payload={"content": "很旧的提问"}),
+        _event(2, EventType.MODEL_RESPONSE, payload={"content": "很旧的回答"}),
+        _event(
+            3,
+            EventType.USER_MESSAGE,
+            payload={"content": "关键事实：合同编号 HT-2026-0917"},
+        ),
+        _event(4, EventType.MODEL_RESPONSE, payload={"content": "已记录"}),
+        _event(
+            5,
+            EventType.CONTEXT_COMPACTED,
+            payload={
+                "summary": VALID_SUMMARY,
+                "compressed_from_sequence": 1,
+                "compressed_to_sequence": 2,
+            },
+        ),
+        _event(6, EventType.USER_MESSAGE, payload={"content": "合同编号是多少"}),
+    ]
+    retriever = _Retriever(events=[events[2], events[3]])
+    engine = ContextEngine(_Store(events), retriever)
+
+    messages = await engine.build_context(
+        session_id=SESSION_ID,
+        tenant_id="tenant-a",
+        query="合同编号",
+        loop_config=LoopConfig(context_recent_window=1),
+    )
+
+    # 预算装得下就整段发送：不需要靠检索，也就不会因为漏召回而丢事实。
+    assert retriever.calls == []
+    contents = [message.content for message in messages]
+    assert contents[0] == VALID_SUMMARY.strip()
+    assert "很旧的提问" not in contents
+    assert any("HT-2026-0917" in content for content in contents)
+
+
+@pytest.mark.asyncio
+async def test_build_context_after_compaction_starts_with_summary() -> None:
+    events = [
+        _event(1, EventType.CONTEXT_COMPACTED, payload={"summary": VALID_SUMMARY}),
+        _event(2, EventType.USER_MESSAGE, payload={"content": "继续"}),
+        _event(3, EventType.MODEL_RESPONSE, payload={"content": "在"}),
+    ]
+    engine = ContextEngine(_Store(events), _Retriever())
+
+    messages = await engine.build_context(
+        session_id=SESSION_ID,
+        tenant_id="tenant-a",
+        query="继续",
+        loop_config=LoopConfig(context_recent_window=5),
+    )
+
+    assert messages[0].role == MessageRole.SYSTEM
+    assert messages[0].content == VALID_SUMMARY.strip()
+    validate_history(messages)
 
 
 @pytest.mark.asyncio

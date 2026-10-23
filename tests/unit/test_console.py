@@ -119,8 +119,8 @@ def test_loop_config_uses_session_policy_and_explicit_overrides() -> None:
             "2",
             "--recent-turns",
             "4",
-            "--max-context-chars",
-            "2000",
+            "--context-window-tokens",
+            "1000000",
         ]
     )
 
@@ -132,7 +132,7 @@ def test_loop_config_uses_session_policy_and_explicit_overrides() -> None:
 
     assert loop_config.context_retrieval_top_k == 2
     assert loop_config.context_recent_window == 4
-    assert loop_config.max_context_chars == 2000
+    assert loop_config.context_window_tokens == 1_000_000
 
 
 @pytest.mark.asyncio

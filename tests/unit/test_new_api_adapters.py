@@ -400,6 +400,15 @@ async def test_new_api_reranker_parses_new_api_relevance_score() -> None:
     assert usage.output_tokens == 3
 
 
+_VALID_SUMMARY = (
+    "## 目标\n压缩历史\n"
+    "## 关键事实\n用户做了一项决定\n"
+    "## 工具与结果\n无工具调用\n"
+    "## 错误与未解决\n无\n"
+    "## 下一步\n继续\n"
+)
+
+
 @pytest.mark.asyncio
 async def test_new_api_context_compressor_uses_chat_completion() -> None:
     captured: dict[str, Any] = {}
@@ -409,7 +418,9 @@ async def test_new_api_context_compressor_uses_chat_completion() -> None:
         return httpx.Response(
             200,
             json={
-                "choices": [{"message": {"content": "The session was summarized."}}],
+                "choices": [
+                    {"message": {"content": _VALID_SUMMARY}, "finish_reason": "stop"}
+                ],
                 "usage": {"prompt_tokens": 15, "completion_tokens": 6, "total_tokens": 21},
             },
             request=request,
@@ -417,26 +428,122 @@ async def test_new_api_context_compressor_uses_chat_completion() -> None:
 
     http_client, client = _client(httpx.MockTransport(handler))
     try:
-        summary, usage = await NewApiContextCompressor(
-            client, model="compress-v1"
-        ).compress_with_usage(
+        outcome = await NewApiContextCompressor(client, model="compress-v1").compress(
             [ModelMessage(role=MessageRole.USER, content="A decision was made.")],
             tenant_id="tenant-1",
+            max_chars=2000,
+            max_tokens=512,
         )
     finally:
         await http_client.aclose()
 
-    assert summary == "The session was summarized."
+    assert outcome.summary == _VALID_SUMMARY.strip()
+    assert outcome.attempts == 1
+    usage = outcome.usage
     assert usage is not None
     assert usage.operation is UsageOperation.CONTEXT_COMPRESSION
     assert usage.input_tokens == 15
     assert usage.output_tokens == 6
     assert captured["model"] == "compress-v1"
     assert captured["temperature"] == 0
+    assert captured["max_tokens"] == 512
     assert captured["messages"][1] == {
         "role": "user",
         "content": "A decision was made.",
     }
+
+
+@pytest.mark.asyncio
+async def test_context_compressor_retries_retryable_errors_then_succeeds() -> None:
+    calls: list[int] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        if len(calls) == 1:
+            return httpx.Response(429, json={"error": {"message": "slow down"}}, request=request)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": _VALID_SUMMARY}, "finish_reason": "stop"}],
+            },
+            request=request,
+        )
+
+    http_client, client = _client(httpx.MockTransport(handler))
+    try:
+        outcome = await NewApiContextCompressor(
+            client, model="compress-v1", retry_base_delay_seconds=0.0
+        ).compress(
+            [ModelMessage(role=MessageRole.USER, content="history")],
+            tenant_id="tenant-1",
+            max_chars=2000,
+            max_tokens=512,
+        )
+    finally:
+        await http_client.aclose()
+
+    assert len(calls) == 2
+    assert outcome.attempts == 2
+
+
+@pytest.mark.asyncio
+async def test_context_compressor_rejects_truncated_summary() -> None:
+    calls: list[int] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": _VALID_SUMMARY}, "finish_reason": "length"}],
+            },
+            request=request,
+        )
+
+    http_client, client = _client(httpx.MockTransport(handler))
+    try:
+        with pytest.raises(ContextCompressorError) as raised:
+            await NewApiContextCompressor(
+                client,
+                model="compress-v1",
+                max_attempts=2,
+                retry_base_delay_seconds=0.0,
+            ).compress(
+                [ModelMessage(role=MessageRole.USER, content="history")],
+                tenant_id="tenant-1",
+                max_chars=2000,
+                max_tokens=512,
+            )
+    finally:
+        await http_client.aclose()
+
+    assert len(calls) == 2
+    assert raised.value.stage == "summarize"
+    assert raised.value.attempts == 2
+
+
+@pytest.mark.asyncio
+async def test_context_compressor_rejects_summary_missing_sections() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "一句话总结"}, "finish_reason": "stop"}]},
+            request=request,
+        )
+
+    http_client, client = _client(httpx.MockTransport(handler))
+    try:
+        with pytest.raises(ContextCompressorError, match="缺少分节"):
+            await NewApiContextCompressor(
+                client, model="compress-v1", max_attempts=1
+            ).compress(
+                [ModelMessage(role=MessageRole.USER, content="history")],
+                tenant_id="tenant-1",
+                max_chars=2000,
+                max_tokens=512,
+            )
+    finally:
+        await http_client.aclose()
 
 
 @pytest.mark.asyncio
@@ -480,9 +587,14 @@ async def test_new_api_capability_errors_are_sanitized() -> None:
             await NewApiRerankerAdapter(client, model="rerank-v1").rerank(
                 "query", ["candidate"], top_k=1
             )
-        with pytest.raises(ContextCompressorError, match="compression failed"):
-            await NewApiContextCompressor(client, model="compress-v1").compress(
-                [], tenant_id="tenant-1"
+        with pytest.raises(ContextCompressorError, match="摘要请求失败"):
+            await NewApiContextCompressor(
+                client, model="compress-v1", max_attempts=1
+            ).compress(
+                [],
+                tenant_id="tenant-1",
+                max_chars=2000,
+                max_tokens=512,
             )
     finally:
         await http_client.aclose()

@@ -11,6 +11,7 @@ import uuid
 from typing import TYPE_CHECKING, Any
 
 from agentos.domain.errors import ConflictError, NotFoundError
+from agentos.domain.runtime_policy import RuntimePolicyError, parse_runtime_policy
 from agentos.domain.session import Session, SessionConfigLockedError, SessionStatus
 
 if TYPE_CHECKING:
@@ -53,6 +54,12 @@ class SessionApplicationService:
         bad_tool = any(not isinstance(name, str) or not name for name in tools)
         if not isinstance(tools, list) or bad_tool:
             raise ConflictError("config.tool_names 必须是非空字符串列表")
+        # 写入时就按 Worker 的解析规则校验一遍：非法窗口、比例或未知字段
+        # 在这里返回明确的 409，而不是等任务跑起来才变成「执行异常」。
+        try:
+            parse_runtime_policy(config.get("runtime_policy"))
+        except RuntimePolicyError as exc:
+            raise ConflictError(str(exc)) from exc
 
     async def get_session(
         self,

@@ -26,7 +26,11 @@ from agentos.application.ports.tool_executor import (
 )
 from agentos.application.usage_ledger import save_usage_metrics
 from agentos.capability.attachment_catalog import DEFAULT_CATALOG
-from agentos.domain.errors import DeadlineExceededError, ExternalDependencyError
+from agentos.domain.errors import (
+    ContextCompressionError,
+    DeadlineExceededError,
+    ExternalDependencyError,
+)
 from agentos.domain.event import AgentEvent, EventType
 from agentos.domain.inline_attachment import InlineAttachment
 from agentos.domain.loop import (
@@ -42,6 +46,7 @@ from agentos.domain.loop import (
 from agentos.domain.model_history import ToolLoopDiagnostics
 from agentos.domain.operation import Operation
 from agentos.domain.run import AgentRun, AgentStep, RunStatus
+from agentos.domain.runtime_policy import parse_runtime_policy
 from agentos.runtime.context import AgentContext
 
 if TYPE_CHECKING:
@@ -54,9 +59,6 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
-
-# 单步最大 token 预算（防止单步失控）
-_MAX_TOKENS_PER_STEP = 4096
 
 
 def _catalog_image_mime(extension: str) -> str | None:
@@ -147,9 +149,7 @@ class TaskLoopRunner:
         tool_executor: ToolExecutorPort,
         worker_id: str,
         *,
-        context_recent_turns: int = 10,
-        context_retrieval_top_k: int = 10,
-        context_max_tokens: int = 6000,
+        context_defaults: LoopConfig | None = None,
         token_stream_publisher: TokenStreamPublisher | None = None,
         settings_resolver: SettingsResolver | None = None,
         default_settings: SettingsSnapshot | None = None,
@@ -158,9 +158,7 @@ class TaskLoopRunner:
         self._model_gateway = model_gateway
         self._tool_executor = tool_executor
         self._worker_id = worker_id
-        self._context_recent_turns = context_recent_turns
-        self._context_retrieval_top_k = context_retrieval_top_k
-        self._context_max_tokens = context_max_tokens
+        self._context_defaults = context_defaults or LoopConfig()
         self._token_stream_publisher = token_stream_publisher
         self._settings_resolver = settings_resolver
         self._default_settings = default_settings
@@ -603,6 +601,21 @@ class TaskLoopRunner:
 
         except _LoopCancelled:
             finish_reason = "cancelled"
+        except ContextCompressionError as exc:
+            execution_error = exc
+            finish_reason = "error"
+            # 压缩失败没有可用的降级上下文：必须中止本轮，不能带着残缺历史
+            # 继续调用主模型，否则用户拿到的是一份自信但失真的回答。
+            error_message = exc.user_message
+            LOGGER.error(
+                "上下文压缩失败，中止本轮执行",
+                extra={
+                    "task_id": str(task_id),
+                    "stage": exc.stage,
+                    "attempts": exc.attempts,
+                },
+            )
+            raise
         except Exception as exc:
             execution_error = exc
             finish_reason = "error"
@@ -678,21 +691,9 @@ class TaskLoopRunner:
         ):
             raise ValueError("Session config.model_config 必须包含 provider 和 model")
         runtime = config.get("runtime_policy") or {}
-        if not isinstance(runtime, dict):
-            raise ValueError("Session config.runtime_policy 必须是对象")
-        loop_config = LoopConfig(
-            max_steps=int(runtime.get("max_steps", 20)),
-            max_tokens_per_step=int(runtime.get("max_tokens_per_step", _MAX_TOKENS_PER_STEP)),
-            tool_timeout_seconds=float(runtime.get("tool_timeout_seconds", 30.0)),
-            max_context_chars=int(runtime.get("context_max_tokens", self._context_max_tokens) * 4),
-            context_retrieval_top_k=int(
-                runtime.get("context_retrieval_top_k", self._context_retrieval_top_k)
-            ),
-            context_recent_window=int(
-                runtime.get("context_recent_turns", self._context_recent_turns)
-            ),
-            repeat_tool_call_threshold=int(runtime.get("repeat_tool_call_threshold", 3)),
-        )
+        # 与 Console、Session 写入校验共用同一个解析器：同一份配置在任何入口
+        # 都得到同一个 LoopConfig，非法值在这里显式抛错而不是被静默忽略。
+        loop_config = parse_runtime_policy(runtime, base=self._context_defaults)
         return config, loop_config
 
     async def _lock_session_for_write(
@@ -797,12 +798,20 @@ class TaskLoopRunner:
             uow = self._uow_factory()
             async with uow as u:
                 engine = self._context_engine_factory(u.events)
-                await engine.maybe_compress(
+                events = await u.events.load_session_events(session_id, tenant_id)
+                compressed = await engine.maybe_compress(
                     session_id=session_id,
                     tenant_id=tenant_id,
                     query=input_message or "",
                     loop_config=loop_config,
+                    current_input=input_message,
+                    events=events,
                 )
+                if compressed:
+                    # 摘要事件必须落到事实源，否则 UoW 退出时的回滚会把它抹掉，
+                    # 下一轮又从同一段完整历史重算一次摘要。
+                    await u.commit()
+                    events = await u.events.load_session_events(session_id, tenant_id)
                 context = await engine.build(
                     instructions=instructions,
                     model_config={},
@@ -812,6 +821,7 @@ class TaskLoopRunner:
                     session_id=session_id,
                     query=input_message or "",
                     current_input=input_message,
+                    events=events,
                     task_id=task_id,
                 )
         else:

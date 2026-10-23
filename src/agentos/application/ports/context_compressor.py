@@ -1,4 +1,4 @@
-"""ContextCompressorPort：对话历史压缩的抽象接口。
+"""ContextCompressorPort：对话历史摘要的抽象接口。
 
 规则：只依赖 stdlib 和 Domain 类型；禁止引入任何 LLM SDK 或框架依赖。
 Infrastructure 层负责提供具体实现（LLM 摘要调用）。
@@ -6,21 +6,36 @@ Infrastructure 层负责提供具体实现（LLM 摘要调用）。
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
+from agentos.domain.errors import ContextCompressionError
 from agentos.domain.loop import ModelMessage, UsageMetrics
 
+# 旧名保留：调用方与测试仍可能按这个名字捕获压缩错误。
+ContextCompressorError = ContextCompressionError
 
-class ContextCompressorError(Exception):
-    """压缩调用失败时抛出的应用层错误。"""
+
+@dataclass(frozen=True, slots=True)
+class CompressionOutcome:
+    """一次摘要生成的结果；attempts 记录实际消耗的尝试次数。"""
+
+    summary: str
+    attempts: int
+    usage: UsageMetrics | None = None
 
 
 @runtime_checkable
 class ContextCompressorPort(Protocol):
-    """将一段对话历史压缩为文字摘要的 Port 接口。
+    """把一段对话历史压缩为语义摘要的 Port 接口。
 
-    实现方通过 LLM 单次调用生成摘要；摘要将以 CONTEXT_COMPACTED 事件持久化，
+    实现方通过 LLM 调用生成摘要；摘要以 CONTEXT_COMPACTED 事件持久化，
     并在后续 ContextEngine 重建时作为 SYSTEM 级补充注入。
+
+    契约：返回值必须已通过 ``validate_summary`` 校验。空、超长、缺分节、
+    带角色前缀，或上游返回无法解析的内容，都必须抛出
+    ``ContextCompressionError``，不得返回一个「差不多能用」的字符串——
+    摘要的调用方没有第二个压缩手段，拿到不合格摘要只能失败。
     """
 
     async def compress(
@@ -28,26 +43,16 @@ class ContextCompressorPort(Protocol):
         messages: list[ModelMessage],
         *,
         tenant_id: str,
-    ) -> str:
-        """将 messages 压缩为一段文字摘要。
+        max_chars: int,
+        max_tokens: int,
+        max_attempts: int = 3,
+    ) -> CompressionOutcome:
+        """将 messages 压缩为一段符合格式契约的摘要。
 
-        摘要应保留所有关键决策、工具调用结果和当前执行状态，
-        以便模型在仅凭摘要时仍能正确续写对话。
-        - 服务不可用时抛出 ContextCompressorError。
-        - 返回的字符串不含任何角色前缀，直接注入 SYSTEM 消息 content。
+        - ``max_chars``：摘要正文的硬上限（字符），超出即失败，不截断。
+        - ``max_tokens``：请求上游时的输出 token 上限。
+        - ``max_attempts``：本次调用的总尝试上限，由调用方的 Session 策略决定。
+        - 可重试的上游错误由实现方在有限次数内自行重试并退避。
+        - 最终失败时抛出 ``ContextCompressionError``。
         """
-        ...
-
-
-@runtime_checkable
-class UsageAwareContextCompressorPort(Protocol):
-    """可选的 usage-aware 扩展，不改变 ContextCompressorPort 返回类型。"""
-
-    async def compress_with_usage(
-        self,
-        messages: list[ModelMessage],
-        *,
-        tenant_id: str,
-    ) -> tuple[str, UsageMetrics | None]:
-        """压缩消息并返回同一次请求的标准化 usage。"""
         ...

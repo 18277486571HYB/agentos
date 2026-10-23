@@ -22,7 +22,10 @@ _DEFAULT_EMBEDDING_MODEL = "text-embedding-v1"
 _DEFAULT_EMBEDDING_DIMS = 1536
 _DEFAULT_CONTEXT_RETRIEVAL_TOP_K = 10
 _DEFAULT_CONTEXT_RECENT_TURNS = 10
-_DEFAULT_CONTEXT_MAX_TOKENS = 6000
+# 模型总窗口的进程级默认。Session 通过 runtime_policy.context_window_tokens
+# 显式声明时优先；这里只作为未声明时的起点，不再固定成 6000 这种小值。
+_DEFAULT_CONTEXT_WINDOW_TOKENS = 128_000
+_DEFAULT_COMPRESSOR_MODEL = "codex/deepseek-flash"
 _DEFAULT_NEW_API_BASE_URL = "http://127.0.0.1:3000/v1"
 _DEFAULT_NEW_API_TIMEOUT_SECONDS = 120.0
 # New API 计费单位：QuotaPerUnit=500000 表示 500000 quota == 1 USD。
@@ -115,8 +118,8 @@ class AppConfig:
     reranker_timeout_seconds: float = 5.0
     context_retrieval_top_k: int = _DEFAULT_CONTEXT_RETRIEVAL_TOP_K
     context_recent_turns: int = _DEFAULT_CONTEXT_RECENT_TURNS
-    context_max_tokens: int = _DEFAULT_CONTEXT_MAX_TOKENS
-    compressor_model: str = "claude-sonnet-5"
+    context_window_tokens: int = _DEFAULT_CONTEXT_WINDOW_TOKENS
+    compressor_model: str = _DEFAULT_COMPRESSOR_MODEL
     # 附件随任务消息内联传递：以下三项是可变设置（attachment.*）的「文件层默认值」，
     # 数据库中没有对应行时作为有效默认；Catalog 仍是不可越过的上界。
     # 上限用于校验 multipart 单文件大小，不做存储。
@@ -257,14 +260,14 @@ class AppConfig:
                 minimum=1,
                 maximum=100,
             ),
-            context_max_tokens=_read_int(
+            context_window_tokens=_read_int(
                 source,
-                "AGENTOS_CONTEXT_MAX_TOKENS",
-                _DEFAULT_CONTEXT_MAX_TOKENS,
-                minimum=1000,
-                maximum=128000,
+                "AGENTOS_CONTEXT_WINDOW_TOKENS",
+                _DEFAULT_CONTEXT_WINDOW_TOKENS,
+                minimum=4096,
+                maximum=2_000_000,
             ),
-            compressor_model=source.get("AGENTOS_COMPRESSOR_MODEL", "claude-sonnet-5"),
+            compressor_model=source.get("AGENTOS_COMPRESSOR_MODEL", _DEFAULT_COMPRESSOR_MODEL),
             attachment_max_bytes=_read_int(
                 source,
                 "AGENTOS_ATTACHMENT_MAX_BYTES",

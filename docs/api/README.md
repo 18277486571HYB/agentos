@@ -413,6 +413,20 @@ active → archived
 
 **响应（200）**：`SessionResponse`。
 
+`runtime_policy` 是受限字段集合，未知键、类型错误（含用字符串/布尔冒充数值）、比例越界或交叉约束不满足都会在写入时返回 409，不会等到 Worker 执行才失败。上下文相关字段：
+
+| 字段 | 说明 | 缺省 |
+|---|---|---|
+| `context_window_tokens` | 模型总上下文窗口，超过 100 万 token 的模型必须在此显式声明 | `128000` |
+| `context_output_reserve_tokens` | 为模型输出预留，不得小于 `max_tokens_per_step` | `8192` |
+| `context_safety_margin_tokens` | Provider / tool schema / 估算误差余量 | `4096` |
+| `context_compression_trigger_ratio` | 软阈值，历史 token 超过窗口该比例触发摘要 | `0.8` |
+| `context_compression_target_ratio` | 摘要目标比例，必须小于触发比例 | `0.5` |
+| `context_recent_window` | 不参与摘要的最近轮数（别名 `context_recent_turns`，二者不可同时出现） | `20` |
+| `context_recent_tokens` | 最近窗口的可选 token 上限 | 不限 |
+
+旧字段 `context_max_tokens` 仍可表示输入预算，会折算为 `context_window_tokens = context_max_tokens + 输出预留 + 安全余量`；它与 `context_window_tokens` 互斥。
+
 ---
 
 ### POST /v1/sessions/{session_id}/tasks — 提交 Task
@@ -1014,7 +1028,7 @@ my-plugin.zip
 | 0.19.0 | 2026-10-20 | 管理面只读子集做成内置插件 `com.chatmov.builtin.admin`，新增 `admin.list_plugins` / `admin.list_tools` 两个只读工具，让会话里的模型能回答「装了哪些插件、某插件含哪些工具、某工具是否可用」。租户取自调用上下文（参数不可指定），查询复用 `PluginService` / `ToolRegistryService`，与 HTTP 端点同口径；不含上传/安装/卸载/上下线。内置工具总数 21 → 23 |
 | 0.20.0 | 2026-10-20 | zip 插件包上传：新增 `POST /v1/plugins/package/preview`（只解析、不入库）与 `POST /v1/plugins/package`（解析 → 入库 → 默认直接安装）。包内只需 `plugin.json`（或 `manifest.json`）声明清单，工具可内联或放 `tools/*.json`；包只承载声明，不落盘、不执行其中代码。上限 5 MB / 256 条目 / 单条目 1 MB，拒绝符号链接与路径穿越。`PluginResponse` 新增 `builtin` 字段，内置判定由「平台租户」收敛为「平台租户且清单名以 `com.chatmov.builtin.` 开头」——修复管理员通过 zip 上传的第三方插件被误标内置、无法卸载的问题 |
 | 0.21.0 | 2026-10-21 | **分库修复**：平台作用域上传 / 安装 / 卸载插件后，控制库的插件与工具会幂等复制进每个租户库（行 id 不变，内置插件除外），新建租户库时同步；API 启动时补一次历史数据。此前工具可见性 SQL（`tenant_id IN (租户, '__platform__')`）只在单库内成立，租户库没有这些行，会话的工具清单里根本没有刚装插件的工具，模型也就无从调用。单库部署行为不变 |
-
 | 0.22.0 | 2026-10-22 | 新增 `GET /v1/sessions/{session_id}/events/history`：一次性返回会话已落库事件（JSON 数组，支持 `after_sequence` 增量），与 SSE 共用同一份事件与字段结构，供控制台从事实源重建历史对话。上下文重建同时修复两处缺陷：失败任务的工具过程不再进入后续上下文（避免上万字工具输出挤掉用户提问），预算裁剪改为从用户轮次切分而非从头部丢弃消息组 |
 | 0.23.0 | 2026-10-22 | **上下文体积治理**。① `ops.list_events` / `ops.list_tasks` / `ops.list_failed_tasks` 默认只返回 ID、状态、时间与错误摘要，不再回传 payload 正文与输入/输出预览（分别用 `include_payload` / `include_preview=true` 显式开启）；`GET /v1/admin/events` 每项新增 `payload_size`（payload 全文字符数），不取正文也能判断哪条需要 `ops.get_event` 细看。② `document.read_attachment` 新增 `mode`（`outline` 默认 / `section` / `range` / `full`）与 `heading` / `offset` / `max_chars`：默认只返回文档概况、章节目录与 800 字开头，长文档按章节或区间二次读取。③ 新增分块写入工具 `document.write_start` / `document.write_append` / `document.write_finalize`，长文档分段写入后由 `finalize` 统一生成，事件里不再出现整篇正文。④ 上下文投影：已完成的工具组超过预算四分之一时，长参数与长结果在**派生上下文**中压缩为带原长的摘要（`tool_call_id` 与协议配对不变），事件库原始记录不受影响 |
 | 0.24.0 | 2026-10-23 | **上下文正确性修复**（无接口签名变更）。① Session `instructions` 现在真正发给模型：它作为首条 `system` 消息进入每轮上下文（此前它被后续消息列表整体覆盖，模型从未收到）。② 附件清单改为**每轮注入**并插在最后一条用户消息之后：此前只在首轮注入，模型第一次工具调用后即丢失其余附件 ID，一次提交多个文件时只有第一个能被读取。③ 上下文投影的工具结果改为**保留首尾**（开头 400 + 结尾 120 字符，中间标注省略量与原长），此前只留开头会丢掉结构化结果的状态、`artifact_id` 与文档结论；多组中等体积工具结果累积超预算时改为统一压缩而非整组丢弃，整段历史得以保留 |
+| 0.25.0 | 2026-10-23 | **上下文压缩语义化改造**（无 HTTP 接口签名变更，`runtime_policy` 字段集合扩展）。① 删除全部首尾投影、中段省略与静默整轮裁剪：未达软阈值时被选中的消息一律原文发送，超预算直接返回明确的上下文压缩失败，不再有损兜底。② 达到软阈值时改用便宜模型生成**累积摘要**（输入为上一条 `CONTEXT_COMPACTED` 的摘要 + 其后的完整中间历史），摘要必须满足五节 Markdown 格式并受 `max_tokens` / `max_chars` 硬限制，空、超长、格式不合格、`finish_reason=length` 与可重试 Provider 错误重试有限次后显式失败。③ 窗口改为 token 模型：新增 `context_window_tokens` / `context_output_reserve_tokens` / `context_safety_margin_tokens` / `context_compression_trigger_ratio` / `context_compression_target_ratio` / `context_recent_tokens` / `context_summary_*` / `context_compression_max_attempts`，旧 `context_max_tokens` 折算兼容；Worker、Console、Session 共用 `parse_runtime_policy()` 校验，非法配置在写入时即 409。④ 检索新增 `min_sequence` 下界，向量与 BM25 不再召回已被最新摘要覆盖的事件。⑤ 压缩事件提交后才能在下一轮读到；压缩失败时 Task 以明确的 `error_message` 终止，不再以「执行异常」泛化，也不会调用主模型继续回答 |

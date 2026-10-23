@@ -32,11 +32,15 @@ class ContextRetrieverPort(Protocol):
         tenant_id: str,
         max_sequence: int,
         top_k: int,
+        min_sequence: int | None = None,
     ) -> list[AgentEvent]:
         """检索与 query 最相关的历史事件。
 
-        只检索 sequence <= max_sequence 的事件（即已压缩检查点之前的部分）；
-        max_sequence=0 时跳过检索，直接返回空列表。
+        只检索 ``min_sequence < sequence <= max_sequence`` 的事件。上界是
+        中间窗口的末尾，下界是最近一次 CONTEXT_COMPACTED 的序号：摘要已经
+        覆盖的历史不能再以原文形式召回，否则同一段内容会在上下文里占两份。
+        ``min_sequence=None`` 表示没有摘要边界；``max_sequence=0`` 时跳过
+        检索，直接返回空列表。
         返回结果按原始 sequence 升序排列，便于 ContextEngine 按时间顺序拼接。
         - 检索服务不可用时抛出 ContextRetrieverError。
         """

@@ -227,17 +227,49 @@ class LoopConfig:
     max_steps：单次 Run 允许的最大步骤数，防止无限循环。
     max_tokens_per_step：单步推理最大 token 数，由 ModelProvider 实现时使用。
     tool_timeout_seconds：单个工具调用的超时上限（秒）。
+
+    上下文预算按模型窗口的 token 显式声明，不按模型名猜测，也不用字符数
+    近似 token：``context_window_tokens`` 是模型真实窗口，输出预留与安全
+    余量从中扣除后得到输入预算。超过软阈值只允许一种压缩手段——大模型
+    语义摘要；没有可退的有损降级。
     """
 
     max_steps: int = 20
     max_tokens_per_step: int = 4096
     tool_timeout_seconds: float = 30.0
     # Context window management
-    max_context_chars: int = 80_000
-    compression_threshold: float = 0.8
+    context_window_tokens: int = 128_000
+    context_output_reserve_tokens: int = 8_192
+    context_safety_margin_tokens: int = 4_096
+    context_compression_trigger_ratio: float = 0.8
+    context_compression_target_ratio: float = 0.5
+    context_recent_tokens: int | None = None
+    context_summary_max_chars: int = 8_000
+    context_summary_max_tokens: int = 2_048
+    context_summary_input_tokens: int = 100_000
+    context_compression_max_attempts: int = 3
     context_retrieval_top_k: int = 10
     context_recent_window: int = 20
     repeat_tool_call_threshold: int = 3
+
+    @property
+    def context_input_budget_tokens(self) -> int:
+        """单次请求允许携带的最大输入 token 数。"""
+        return (
+            self.context_window_tokens
+            - self.context_output_reserve_tokens
+            - self.context_safety_margin_tokens
+        )
+
+    @property
+    def context_compression_trigger_tokens(self) -> int:
+        """达到这个输入体积就必须先摘要，再发请求。"""
+        return int(self.context_input_budget_tokens * self.context_compression_trigger_ratio)
+
+    @property
+    def context_compression_target_tokens(self) -> int:
+        """摘要希望压到的目标体积；用于判断摘要是否真的有收益。"""
+        return int(self.context_input_budget_tokens * self.context_compression_target_ratio)
 
     def __post_init__(self) -> None:
         """校验配置合法性。"""
@@ -247,11 +279,62 @@ class LoopConfig:
             raise ValueError(f"max_tokens_per_step 必须 >= 1，当前值：{self.max_tokens_per_step}")
         if self.tool_timeout_seconds <= 0:
             raise ValueError(f"tool_timeout_seconds 必须 > 0，当前值：{self.tool_timeout_seconds}")
-        if self.max_context_chars < 1000:
-            raise ValueError(f"max_context_chars 必须 >= 1000，当前值：{self.max_context_chars}")
-        if not 0.0 < self.compression_threshold <= 1.0:
+        if self.context_window_tokens < 4096:
             raise ValueError(
-                f"compression_threshold 必须在 (0, 1] 范围内，当前值：{self.compression_threshold}"
+                f"context_window_tokens 必须 >= 4096，当前值：{self.context_window_tokens}"
+            )
+        if self.context_output_reserve_tokens < 1:
+            raise ValueError(
+                "context_output_reserve_tokens 必须 >= 1，"
+                f"当前值：{self.context_output_reserve_tokens}"
+            )
+        if self.context_output_reserve_tokens < self.max_tokens_per_step:
+            raise ValueError(
+                "context_output_reserve_tokens 不能小于 max_tokens_per_step："
+                f"{self.context_output_reserve_tokens} < {self.max_tokens_per_step}"
+            )
+        if self.context_safety_margin_tokens < 0:
+            raise ValueError(
+                "context_safety_margin_tokens 必须 >= 0，"
+                f"当前值：{self.context_safety_margin_tokens}"
+            )
+        if self.context_input_budget_tokens < 1000:
+            raise ValueError(
+                "窗口扣除输出预留与安全余量后的输入预算必须 >= 1000，"
+                f"当前值：{self.context_input_budget_tokens}"
+            )
+        if not 0.0 < self.context_compression_trigger_ratio <= 1.0:
+            raise ValueError(
+                "context_compression_trigger_ratio 必须在 (0, 1] 范围内，"
+                f"当前值：{self.context_compression_trigger_ratio}"
+            )
+        if not 0.0 < self.context_compression_target_ratio < self.context_compression_trigger_ratio:
+            raise ValueError(
+                "context_compression_target_ratio 必须在 (0, trigger_ratio) 范围内，"
+                f"当前值：{self.context_compression_target_ratio}"
+            )
+        if self.context_recent_tokens is not None and self.context_recent_tokens < 1000:
+            raise ValueError(
+                "context_recent_tokens 必须 >= 1000 或为 None，"
+                f"当前值：{self.context_recent_tokens}"
+            )
+        if self.context_summary_max_chars < 200:
+            raise ValueError(
+                f"context_summary_max_chars 必须 >= 200，当前值：{self.context_summary_max_chars}"
+            )
+        if self.context_summary_max_tokens < 128:
+            raise ValueError(
+                f"context_summary_max_tokens 必须 >= 128，当前值：{self.context_summary_max_tokens}"
+            )
+        if self.context_summary_input_tokens < 1000:
+            raise ValueError(
+                "context_summary_input_tokens 必须 >= 1000，"
+                f"当前值：{self.context_summary_input_tokens}"
+            )
+        if not 1 <= self.context_compression_max_attempts <= 10:
+            raise ValueError(
+                "context_compression_max_attempts 必须在 1..10 范围内，"
+                f"当前值：{self.context_compression_max_attempts}"
             )
         if self.context_retrieval_top_k < 1:
             raise ValueError(

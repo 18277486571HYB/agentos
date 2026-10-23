@@ -248,9 +248,7 @@ async def run_worker(config: AppConfig) -> None:
             tool_executor=tool_executor,
             worker_id=worker_id,
             context_engine_factory=context_engine_factory,
-            context_recent_turns=config.context_recent_turns,
-            context_retrieval_top_k=config.context_retrieval_top_k,
-            context_max_tokens=config.context_max_tokens,
+            context_defaults=_context_defaults(config),
             token_stream_publisher=stream_bus,
             settings_resolver=settings_resolver,
             default_settings=settings_defaults.snapshot(DEFAULT_CATALOG),
@@ -446,9 +444,7 @@ def _build_task_loop_runner(
     tool_executor: Any,
     worker_id: str,
     context_engine_factory: Callable[[Any], ContextEngine],
-    context_recent_turns: int,
-    context_retrieval_top_k: int,
-    context_max_tokens: int,
+    context_defaults: Any,
     token_stream_publisher: TokenStreamPublisher | None = None,
     settings_resolver: Any = None,
     default_settings: Any = None,
@@ -461,15 +457,24 @@ def _build_task_loop_runner(
         model_gateway=model_gateway,
         tool_executor=tool_executor,
         worker_id=worker_id,
-        context_recent_turns=context_recent_turns,
-        context_retrieval_top_k=context_retrieval_top_k,
-        context_max_tokens=context_max_tokens,
+        context_defaults=context_defaults,
         token_stream_publisher=token_stream_publisher,
         settings_resolver=settings_resolver,
         default_settings=default_settings,
     )
     runner.set_context_engine_factory(context_engine_factory)
     return runner
+
+
+def _context_defaults(config: AppConfig) -> Any:
+    """把进程级配置折成 LoopConfig 默认值，供 runtime_policy 解析使用。"""
+    from agentos.domain.loop import LoopConfig
+
+    return LoopConfig(
+        context_window_tokens=config.context_window_tokens,
+        context_retrieval_top_k=config.context_retrieval_top_k,
+        context_recent_window=config.context_recent_turns,
+    )
 
 
 def _build_cost_reconciler(

@@ -84,31 +84,41 @@ uv run mypy src
 
 无论附件是文档还是图片，任务携带的**全量附件清单**（附件 ID、文件名、类型、大小）都会在每一轮推理时注入上下文，见下节。
 
-### 上下文组装与裁剪
+### 上下文组装与压缩
 
-每一轮推理发给模型的上下文都从 PostgreSQL `agent_events` 事实流派生重建，**事实源永不被裁剪或改写**：投影与裁剪只作用于「这一次发给模型的那份视图」，模型需要原文时随时可以调用 `ops.get_event`、`ops.list_events` 或重新执行工具取回。
+每一轮推理发给模型的上下文都从 PostgreSQL `agent_events` 事实流派生重建，**事实源永不被裁剪或改写**：接近窗口时，被覆盖的历史以一条 `CONTEXT_COMPACTED` 摘要事件承载，原始事件仍完整保留，模型需要原文时随时可以调用 `ops.get_event`、`ops.list_events` 或重新执行工具取回。
 
 **两样必须显式拼进上下文的东西**——上下文从事件流派生，而它们都不在事件流里：
 
 - **Session 指令**：`instructions` 作为**首条 `system` 消息**放在消息列表最前面。它只存在于 Session 配置中，不拼进去，模型收到的就只有对话历史，角色设定与行为约束全部失效。
 - **附件清单**：任务携带附件时，每轮的清单作为一条 `system` 消息插在**最后一条用户消息之后**（而不是追加在工具结果后面——那样既非自然时序，也会被部分兼容网关拒收）。清单不落库，字节只活在「消息 → Worker 内存 → 工具调用」链路里，而上下文每轮重建，所以必须每轮注入：只在首轮注入会让模型在第一次工具调用之后丢掉其余附件的 ID。
 
-体积治理有三道防线，按顺序全部执行：
+体积治理遵循一条原则：**没有接近窗口时一个字不改，接近窗口时用语义摘要覆盖历史，摘要不可用就显式失败**。不存在任何首尾投影、中段省略或静默整轮裁剪——那类做法会不可逆地丢掉文档中段、精确数字和工具结论。
 
-| 顺序 | 环节 | 作用 |
+窗口与预算是 token 模型，由 Session 显式声明：
+
+| 字段 | 含义 | 缺省 |
 |---|---|---|
-| 1 | `message_groups()` | 按协议完整性成组：只产出完整的 assistant + tool 配对组，避免裁出孤立工具结果被上游拒收 |
-| 2 | `_shrink_oversized_groups` | 投影超限工具组：单组超过 `max(4000, 预算/4)` 字符时压成等价摘要，工具名、`tool_call_id` 与参数键全部保留，协议配对不变 |
-| 3 | `_budget_trim` | 按预算整轮裁剪：以用户消息为锚点，从当前轮向前按「用户轮次」扩展，装不下就停在用户消息处，保证上下文始终以 USER 开头 |
+| `context_window_tokens` | 模型总上下文窗口 | `128000`（`AGENTOS_CONTEXT_WINDOW_TOKENS`） |
+| `context_output_reserve_tokens` | 为模型输出预留，不得小于 `max_tokens_per_step` | `8192` |
+| `context_safety_margin_tokens` | Provider、tool schema 与估算误差余量 | `4096` |
+| `context_compression_trigger_ratio` | 软阈值，历史 token 超过窗口的该比例即压缩 | `0.8` |
+| `context_compression_target_ratio` | 摘要目标比例，必须小于触发比例 | `0.5` |
+| `context_recent_window` / `context_recent_tokens` | 不参与摘要的最近窗口（轮数 / 可选 token 上限） | `20` / 不限 |
 
-预算为 `max_context_chars = context_max_tokens × 4` 字符（`AGENTOS_CONTEXT_MAX_TOKENS` 缺省 `6000`，即 24000 字符）。投影规则：
+由此得到输入预算 = 窗口 − 输出预留 − 安全余量。没有显式声明窗口时使用环境级配置；不要靠模型名去猜窗口大小，1M 级模型必须由 Session 写明 `context_window_tokens`。这些字段统一由 `parse_runtime_policy()` 解析，Worker、Console 与 Session 创建/更新共用同一套校验，非法类型、未知键、比例越界、窗口装不下输出预留都会在写入时被拒绝。
 
-- 工具结果保留**开头 400 字符 + 结尾 120 字符**，中间标注「…（中间省略 N 字符，原长 M 字符）…」。状态码、`artifact_id` 与文档结论常压在尾部，只留开头会让模型看不到这些关键字段。
-- 工具参数中的长字符串值截到 120 字符并标注原长；嵌套结构超过 600 字符整体占位。
-- 历史组（当前轮之前）的 `reasoning_content` 置空：推理过程重复发送只有体积，没有信息。
-- **当前轮不投影**：模型正在使用它的完整结果，截断等于偷走它刚拿到的输入。
+组装的顺序是：
 
-一轮投影后仍超预算时（例如连续读取十份中等文档，每份都不到单组阈值），会把当前轮之前的**全部**工具组统一压缩，而不是整组丢弃——文件名、附件 ID 与结论正是后续追问要用的线索。失败任务的中间步骤在切窗口前先剔除：它们常是成批的检索/工具结果，对后续对话没有推进作用，却足以把预算吃满、把用户最初的提问挤出窗口。
+1. 从 PostgreSQL 事件事实源读取完整事件，原始事件永不覆盖、删除或截断。
+2. 剔除失败任务的中间步骤，保留最近窗口（`context_recent_window` / `context_recent_tokens`）。
+3. 中间历史先整体量体积：整段（中间历史 + 最近窗口 + 摘要 + 当前问题）装得进输入预算时**全量原文发送**，检索不参与取舍；装不下才按 BM25 + 向量检索 + RRF 打分挑选，检索下界是最后一条 `CONTEXT_COMPACTED` 的 sequence，避免把已被摘要覆盖的旧原文再召回一遍。检索只是预算不足时的取舍手段，不是常态路径——预算充裕却只发 top-k，等于把没召回的原文静默藏起来。
+4. 组装 `Session instructions`（首条 system）→ 最新摘要 → 中间历史 → 最近窗口 → 当前问题。所有被选中的消息**原文发送**。
+5. 估算总 token 超过输入预算时直接抛 `ContextCompressionError(stage="budget")`，不发送超窗请求，也不做有损兜底。
+
+历史超过软阈值时，`maybe_compress()` 用便宜模型（`AGENTOS_COMPRESSOR_MODEL`，缺省 `codex/deepseek-flash`）生成摘要：输入 = 上一条 compaction 的摘要 + 其后的完整中间历史，因此多次压缩是累积的，早期事实不会逐轮流失。摘要契约要求固定五个 Markdown 二级分节（目标 / 关键事实 / 工具与结果 / 错误与未解决 / 下一步），并携带 `max_tokens` 与 `max_chars` 硬限制；空内容、超长、格式不合格、被输出长度截断（`finish_reason=length`）、Provider 可重试错误都会重试有限次（`context_compression_max_attempts`，缺省 3），耗尽后抛错。压缩成功后追加 `CONTEXT_COMPACTED` 事件并在离开 UoW 前提交，原始事件仍完整保存在事实源中。摘要后若估算体积仍超输入预算，同样显式失败，不会退回到裁剪。
+
+失败任务的中间步骤在切窗口前剔除：它们常是成批的检索/工具结果，对后续对话没有推进作用，却足以把预算吃满。
 
 ### 配置分层：bootstrap / Catalog / Settings
 
@@ -368,7 +378,7 @@ uv run agentos-console context --tenant-id <tenant-id> --session-id <session-uui
 uv run agentos-console ask --tenant-id <tenant-id> --session-id <session-uuid> "新的问题" --show-context
 ```
 
-默认输出为便于终端阅读的消息列表；需要脚本处理时可追加 `--output json`。`ask` 默认只提交正式 Task；追加 `--wait-seconds 30` 可在有限时间内查询终态。`--top-k`、`--recent-turns` 和 `--max-context-chars` 仅用于本次调试覆盖上下文参数，不会修改 Session 配置。Console 输出可能包含明确请求查看的上下文内容，不应在生产环境使用或将输出写入共享日志。
+默认输出为便于终端阅读的消息列表；需要脚本处理时可追加 `--output json`。`ask` 默认只提交正式 Task；追加 `--wait-seconds 30` 可在有限时间内查询终态。`--top-k`、`--recent-turns` 和 `--context-window-tokens` 仅用于本次调试覆盖上下文参数，不会修改 Session 配置。Console 输出可能包含明确请求查看的上下文内容，不应在生产环境使用或将输出写入共享日志。
 
 ## 数据库初始化与升级
 

@@ -11,7 +11,6 @@ from __future__ import annotations
 
 from enum import StrEnum
 
-
 # ──────────────────────────────────────────────
 # 错误分类枚举
 # ──────────────────────────────────────────────
@@ -61,6 +60,9 @@ class ErrorCode(StrEnum):
 
     # 外部依赖失败
     EXTERNAL_DEPENDENCY_FAILED = "external_dependency_failed"
+
+    # 上下文压缩失败
+    CONTEXT_COMPRESSION_FAILED = "context_compression_failed"
 
     # 内部错误
     INTERNAL_ERROR = "internal_error"
@@ -271,6 +273,46 @@ class ExternalDependencyError(AgentOSError):
         self.service_name = service_name
         self.operation_id = operation_id
         self.status_code = status_code
+
+
+# ──────────────────────────────────────────────
+# 上下文压缩失败
+# ──────────────────────────────────────────────
+
+
+class ContextCompressionError(AgentOSError):
+    """上下文压缩失败：摘要不可用，且没有无损的降级路径。
+
+    stage 标识失败发生在哪一步：``unavailable`` 没有可用的压缩模型、
+    ``summarize`` 摘要生成或校验失败、``budget`` 摘要后仍超出模型窗口。
+    既然无法在不丢语义的前提下把上下文塞进窗口，调用方必须让任务失败，
+    不得继续用被截断的历史向模型提问。
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        stage: str,
+        attempts: int = 0,
+        retryable: bool = False,
+    ) -> None:
+        super().__init__(
+            message,
+            code=ErrorCode.CONTEXT_COMPRESSION_FAILED,
+            retryable=retryable,
+        )
+        self.stage = stage
+        self.attempts = attempts
+
+    @property
+    def user_message(self) -> str:
+        """面向终端用户的失败说明，不包含上游响应或内部细节。"""
+        if self.stage == "unavailable":
+            return "上下文已超出模型窗口，但当前没有可用的摘要模型"
+        if self.stage == "budget":
+            return "上下文超出模型窗口，摘要后仍未降到窗口以内"
+        return "上下文压缩失败，摘要生成未通过校验"
 
 
 # ──────────────────────────────────────────────
