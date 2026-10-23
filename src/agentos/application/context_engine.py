@@ -134,6 +134,19 @@ def _total_chars(messages: list[ModelMessage]) -> int:
     return sum(len(message.content) for message in messages)
 
 
+def _with_instructions(
+    instructions: str, messages: list[ModelMessage]
+) -> tuple[ModelMessage, ...]:
+    """把 Session 指令作为首条 system 消息放在上下文最前面。
+
+    上下文是从事件流派生出来的，而指令只存在于 Session 配置里；不在这里
+    拼进去，模型收到的就只有对话历史，角色设定与行为约束全部失效。
+    """
+    if not instructions.strip():
+        return tuple(messages)
+    return (ModelMessage(role=MessageRole.SYSTEM, content=instructions), *messages)
+
+
 class ContextEngine:
     """为每次模型调用从 PG 和 ES 构造有界的 AgentContext。"""
 
@@ -183,11 +196,10 @@ class ContextEngine:
             run_id=run_id,
             tenant_id=tenant_id,
             config=loop_config,
-            system_prompt=instructions,
         )
         return replace(
             context,
-            messages=tuple(messages),
+            messages=_with_instructions(instructions, messages),
             completed_tool_call_ids=frozenset(self._completed_tool_call_ids(event_history)),
             pending_tool_calls=self._pending_tool_calls(event_history, task_id=task_id),
         )

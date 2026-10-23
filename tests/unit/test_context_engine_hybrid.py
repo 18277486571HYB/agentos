@@ -87,12 +87,14 @@ async def test_build_context_merges_retrieval_and_recent_events_by_sequence() ->
     )
 
     assert [message.role for message in context.messages] == [
+        MessageRole.SYSTEM,
         MessageRole.USER,
         MessageRole.ASSISTANT,
         MessageRole.USER,
         MessageRole.ASSISTANT,
     ]
     assert [message.content for message in context.messages] == [
+        "system instructions",
         "first",
         "answer",
         "second",
@@ -657,3 +659,46 @@ async def test_projected_result_keeps_both_head_and_tail() -> None:
     assert "状态:ok" in content
     assert "COMPLETE-42" in content
     assert f"原长 {len(output)} 字符" in content
+
+
+@pytest.mark.asyncio
+async def test_instructions_are_sent_as_first_system_message() -> None:
+    """Session 指令必须进入发给模型的消息：它不在事件流里，只能由 build 拼入。"""
+    events = [
+        _event(1, EventType.USER_MESSAGE, payload={"content": "你好"}),
+        _event(2, EventType.MODEL_RESPONSE, payload={"content": "在"}),
+    ]
+    engine = ContextEngine(_Store(events), _Retriever())
+
+    context = await engine.build(
+        instructions="你是文档助手，只依据工具结果作答。",
+        model_config={},
+        loop_config=LoopConfig(),
+        run_id=uuid.uuid4(),
+        tenant_id="tenant-a",
+        session_id=SESSION_ID,
+        query="你好",
+    )
+
+    assert context.messages[0].role == MessageRole.SYSTEM
+    assert context.messages[0].content == "你是文档助手，只依据工具结果作答。"
+    assert [message.content for message in context.messages[1:]] == ["你好", "在"]
+
+
+@pytest.mark.asyncio
+async def test_empty_instructions_add_no_system_message() -> None:
+    """未配置指令时不插入空 system 消息，避免污染上下文。"""
+    events = [_event(1, EventType.USER_MESSAGE, payload={"content": "你好"})]
+    engine = ContextEngine(_Store(events), _Retriever())
+
+    context = await engine.build(
+        instructions="   ",
+        model_config={},
+        loop_config=LoopConfig(),
+        run_id=uuid.uuid4(),
+        tenant_id="tenant-a",
+        session_id=SESSION_ID,
+        query="你好",
+    )
+
+    assert all(message.role != MessageRole.SYSTEM for message in context.messages)
