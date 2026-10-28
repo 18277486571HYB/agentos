@@ -494,10 +494,12 @@ def create_app(
     app.include_router(tools_router.router)
     app.include_router(settings_router.router)
     from agentos.interface.routes import admin as admin_router
+    from agentos.interface.routes import os_permissions as os_permissions_router
     from agentos.interface.routes import tenants as tenants_router
 
     app.include_router(tenants_router.router)
     app.include_router(admin_router.router)
+    app.include_router(os_permissions_router.router)
 
     app.add_exception_handler(AuthenticationError, handle_authentication_error)  # type: ignore[arg-type]
     app.add_exception_handler(AuthorizationError, handle_authorization_error)  # type: ignore[arg-type]
