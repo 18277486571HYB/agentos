@@ -34,6 +34,9 @@ from agentos.infrastructure.postgres.settings_repository import PostgresSettings
 from agentos.infrastructure.postgres.task_repository import PostgresTaskRepository
 from agentos.infrastructure.postgres.tenant_context import current_tenant_id
 from agentos.infrastructure.postgres.tenant_repository import PostgresTenantRepository
+from agentos.infrastructure.postgres.tool_authorization_repository import (
+    PostgresToolAuthorizationRepository,
+)
 from agentos.infrastructure.postgres.tool_repository import PostgresToolRepository
 from agentos.infrastructure.postgres.usage_repository import PostgresUsageRepository
 
@@ -68,6 +71,7 @@ class PostgresUnitOfWork:
         self.operations: PostgresOperationRepository
         self.outbox: PostgresOutboxRepository
         self.tools: PostgresToolRepository
+        self.tool_auth: PostgresToolAuthorizationRepository
         self.plugins: PostgresPluginRepository
         self.settings: PostgresSettingsRepository
         self.admin_queries: PostgresAdminQueryRepository
@@ -95,6 +99,7 @@ class PostgresUnitOfWork:
         self.operations = PostgresOperationRepository(self._conn)
         self.outbox = PostgresOutboxRepository(self._conn)
         self.tools = PostgresToolRepository(self._conn)
+        self.tool_auth = PostgresToolAuthorizationRepository(self._conn)
         self.plugins = PostgresPluginRepository(self._conn)
         self.settings = PostgresSettingsRepository(self._conn)
         self.admin_queries = PostgresAdminQueryRepository(self._conn)

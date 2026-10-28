@@ -3,7 +3,7 @@
 -- 下线覆盖则视为不可调用（覆盖只影响本租户）
 -- 参数：$1=name, $2=tenant_id
 SELECT t.id, t.tenant_id, t.name, t.display_name, t.description, t.version,
-       t.status, t.risk_level, t.origin, t.input_schema, t.output_schema, t.schema_version,
+       t.status, t.risk_level, t.origin, t.visibility, t.input_schema, t.output_schema, t.schema_version,
        t.runtime_endpoint, t.metadata, t.created_at, t.updated_at
 FROM tool_registry t
 WHERE t.name = $1

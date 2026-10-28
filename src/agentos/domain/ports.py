@@ -31,7 +31,8 @@ from agentos.domain.run import AgentRun, AgentStep
 from agentos.domain.session import Session
 from agentos.domain.task import RecoveryClaim, Task, TaskStatus
 from agentos.domain.tenant import Tenant
-from agentos.domain.tool import Tool, ToolOrigin, ToolStatus
+from agentos.domain.tool import Tool, ToolOrigin, ToolStatus, ToolVisibility
+from agentos.domain.tool_authorization import ToolGrant, ToolGrantAction
 from agentos.domain.usage import CostReconciliationItem, UsageRecord, UsageSummary
 
 # ──────────────────────────────────────────────
@@ -457,6 +458,67 @@ class ToolRepository(Protocol):
 
 
 @runtime_checkable
+class ToolAuthorizationRepository(Protocol):
+    """OS 基座工具授权端口：谁可以使用哪些内部工具。
+
+    授权键是工具名而非工具 id：工具版本升级或内置工具重同步换 id 后授权仍然有效。
+    """
+
+    async def list_grants(
+        self,
+        tenant_id: str,
+        *,
+        user_id: str | None = None,
+        tool_name: str | None = None,
+    ) -> list[ToolGrant]:
+        """列出授权行，可按用户、按工具名收窄。"""
+        ...
+
+    async def upsert_grant(
+        self,
+        tenant_id: str,
+        user_id: str,
+        tool_name: str,
+        *,
+        granted_by: str = "",
+        reason: str = "",
+    ) -> None:
+        """授予某用户使用某个内部工具的权限（幂等）。"""
+        ...
+
+    async def delete_grant(self, tenant_id: str, user_id: str, tool_name: str) -> bool:
+        """撤销授权；返回 True 表示确实存在并被删除。"""
+        ...
+
+    async def authorized_names(
+        self, tenant_id: str, user_id: str, names: list[str]
+    ) -> set[str]:
+        """按默认拒绝的判定公式，返回 names 中该用户确实可用的工具名。"""
+        ...
+
+    async def set_visibility(
+        self, tenant_id: str, name: str, visibility: ToolVisibility
+    ) -> int:
+        """改写某工具名在租户下的可见范围；返回受影响行数。"""
+        ...
+
+    async def record_audit(
+        self,
+        tenant_id: str,
+        tool_name: str,
+        action: ToolGrantAction,
+        *,
+        user_id: str = "",
+        old_value: dict[str, object] | None = None,
+        new_value: dict[str, object] | None = None,
+        actor: str = "",
+        reason: str = "",
+    ) -> None:
+        """追加一条授权变更审计（append-only）。"""
+        ...
+
+
+@runtime_checkable
 class OperationRepository(Protocol):
     """Operation 幂等账本持久化端口。
 
@@ -500,6 +562,7 @@ class UnitOfWork(Protocol):
     usage: UsageRepository
     operations: OperationRepository
     tools: ToolRepository
+    tool_auth: ToolAuthorizationRepository
     plugins: PluginRepository
     settings: SettingsRepository
     outbox: OutboxPort

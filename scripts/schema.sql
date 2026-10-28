@@ -300,6 +300,7 @@ CREATE TABLE IF NOT EXISTS tool_registry (
     status           VARCHAR(32)  NOT NULL DEFAULT 'draft',
     origin           VARCHAR(32)  NOT NULL DEFAULT 'external',
     risk_level       VARCHAR(32)  NOT NULL DEFAULT 'low',
+    visibility       VARCHAR(16)  NOT NULL DEFAULT 'public',
     input_schema     JSONB        NOT NULL DEFAULT '{}',
     output_schema    JSONB        NOT NULL DEFAULT '{}',
     schema_version   VARCHAR(64)  NOT NULL DEFAULT '1.0.0',
@@ -308,7 +309,8 @@ CREATE TABLE IF NOT EXISTS tool_registry (
     created_at       TIMESTAMPTZ  NOT NULL,
     updated_at       TIMESTAMPTZ  NOT NULL,
     UNIQUE (tenant_id, name, version),
-    CONSTRAINT tool_registry_origin_check CHECK (origin IN ('builtin', 'external'))
+    CONSTRAINT tool_registry_origin_check CHECK (origin IN ('builtin', 'external')),
+    CONSTRAINT tool_registry_visibility_check CHECK (visibility IN ('public', 'internal'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_tool_registry_tenant_status
@@ -316,6 +318,9 @@ CREATE INDEX IF NOT EXISTS idx_tool_registry_tenant_status
 
 CREATE INDEX IF NOT EXISTS idx_tool_registry_tenant_origin_status
     ON tool_registry (tenant_id, origin, status);
+
+CREATE INDEX IF NOT EXISTS idx_tool_registry_tenant_visibility
+    ON tool_registry (tenant_id, visibility);
 
 -- ── tool_tenant_overrides（租户级下线覆盖）───────────────────────────────────
 -- 内置工具的行属 __platform__、被所有租户共享，直接改它的 status 会波及全场，
@@ -330,6 +335,43 @@ CREATE TABLE IF NOT EXISTS tool_tenant_overrides (
 
 CREATE INDEX IF NOT EXISTS idx_tool_tenant_overrides_tool
     ON tool_tenant_overrides (tool_id);
+
+-- ── os_tool_grants（OS 基座：用户 × 工具授权）─────────────────────────────────
+-- 仅对 visibility='internal' 的工具生效：internal 工具默认对所有人不可见，
+-- 管理员按 (租户, 用户, 工具名) 逐条授权。授权键用工具名而非 id —— 版本升级
+-- 或内置工具重同步换 id 时授权不会莫名其妙失效。见 0013 迁移。
+CREATE TABLE IF NOT EXISTS os_tool_grants (
+    tenant_id  VARCHAR(128) NOT NULL,
+    user_id    VARCHAR(256) NOT NULL,
+    tool_name  VARCHAR(256) NOT NULL,
+    granted_by VARCHAR(256) NOT NULL DEFAULT '',
+    reason     TEXT         NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, user_id, tool_name),
+    CONSTRAINT os_tool_grants_tenant_check CHECK (tenant_id <> '__platform__')
+);
+
+CREATE INDEX IF NOT EXISTS idx_os_tool_grants_tenant_tool
+    ON os_tool_grants (tenant_id, tool_name);
+
+-- ── os_tool_grant_audit（授权与可见性变更审计，append-only）───────────────────
+CREATE TABLE IF NOT EXISTS os_tool_grant_audit (
+    id         BIGSERIAL    PRIMARY KEY,
+    tenant_id  VARCHAR(128) NOT NULL,
+    tool_name  VARCHAR(256) NOT NULL,
+    user_id    VARCHAR(256) NOT NULL DEFAULT '',
+    action     VARCHAR(16)  NOT NULL,
+    old_value  JSONB        NULL,
+    new_value  JSONB        NULL,
+    actor      VARCHAR(256) NOT NULL DEFAULT '',
+    reason     TEXT         NOT NULL DEFAULT '',
+    changed_at TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    CONSTRAINT os_tool_grant_audit_action_check
+        CHECK (action IN ('grant', 'revoke', 'visibility'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_os_tool_grant_audit_tenant_tool
+    ON os_tool_grant_audit (tenant_id, tool_name, changed_at DESC);
 
 -- ── plugins ───────────────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS plugins (
@@ -421,7 +463,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 -- 全表 RLS（行级安全）策略：fail-closed 多租户隔离。
 -- 由 0007 迁移引入；schema.sql 末尾同样包含，保证新库冷启动即带 RLS。
 
--- 15 张含 tenant_id 的业务表启用 RLS。
+-- 18 张含 tenant_id 的业务表启用 RLS。
 ALTER TABLE agent_runs          ENABLE ROW LEVEL SECURITY;
 ALTER TABLE agent_steps         ENABLE ROW LEVEL SECURITY;
 ALTER TABLE sessions            ENABLE ROW LEVEL SECURITY;
@@ -434,6 +476,8 @@ ALTER TABLE operations          ENABLE ROW LEVEL SECURITY;
 ALTER TABLE outbox              ENABLE ROW LEVEL SECURITY;
 ALTER TABLE tool_registry       ENABLE ROW LEVEL SECURITY;
 ALTER TABLE tool_tenant_overrides ENABLE ROW LEVEL SECURITY;
+ALTER TABLE os_tool_grants      ENABLE ROW LEVEL SECURITY;
+ALTER TABLE os_tool_grant_audit ENABLE ROW LEVEL SECURITY;
 ALTER TABLE plugins             ENABLE ROW LEVEL SECURITY;
 ALTER TABLE skills              ENABLE ROW LEVEL SECURITY;
 ALTER TABLE agent_settings      ENABLE ROW LEVEL SECURITY;
@@ -448,7 +492,8 @@ BEGIN
     FOREACH t IN ARRAY ARRAY[
         'agent_runs','agent_steps','sessions','tasks','agent_events',
         'approvals','artifacts','usage_records','operations','outbox',
-        'agent_settings_audit','tool_tenant_overrides'
+        'agent_settings_audit','tool_tenant_overrides',
+        'os_tool_grants','os_tool_grant_audit'
     ]
     LOOP
         EXECUTE format('DROP POLICY IF EXISTS tenant_isolation ON %I', t);

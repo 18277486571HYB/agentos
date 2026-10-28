@@ -13,7 +13,7 @@
 WITH visible AS (
     SELECT t.id, t.tenant_id, t.name, t.display_name, t.description, t.version,
            CASE WHEN o.tool_id IS NULL THEN t.status ELSE 'disabled' END AS status,
-           t.risk_level, t.origin, t.input_schema, t.output_schema, t.schema_version,
+           t.risk_level, t.origin, t.visibility, t.input_schema, t.output_schema, t.schema_version,
            t.runtime_endpoint, t.metadata, t.created_at, t.updated_at
     FROM tool_registry t
     LEFT JOIN tool_tenant_overrides o
@@ -21,7 +21,7 @@ WITH visible AS (
     WHERE t.tenant_id IN ($1, '__platform__')
 )
 SELECT id, tenant_id, name, display_name, description, version, status,
-       risk_level, origin, input_schema, output_schema, schema_version,
+       risk_level, origin, visibility, input_schema, output_schema, schema_version,
        runtime_endpoint, metadata, created_at, updated_at
 FROM visible
 WHERE ($2::text IS NULL OR origin = $2)

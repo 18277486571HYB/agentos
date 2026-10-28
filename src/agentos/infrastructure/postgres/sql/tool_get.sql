@@ -2,7 +2,7 @@
 -- 参数：$1=id, $2=tenant_id
 SELECT t.id, t.tenant_id, t.name, t.display_name, t.description, t.version,
        CASE WHEN o.tool_id IS NULL THEN t.status ELSE 'disabled' END AS status,
-       t.risk_level, t.origin, t.input_schema, t.output_schema, t.schema_version,
+       t.risk_level, t.origin, t.visibility, t.input_schema, t.output_schema, t.schema_version,
        t.runtime_endpoint, t.metadata, t.created_at, t.updated_at
 FROM tool_registry t
 LEFT JOIN tool_tenant_overrides o

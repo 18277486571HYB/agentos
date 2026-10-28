@@ -2,7 +2,7 @@
 -- 用于推理前加载通用 Agent 配置允许的工具 schema；命中本租户下线覆盖的工具排除
 -- 参数：$1=name[], $2=tenant_id
 SELECT DISTINCT ON (t.name) t.id, t.tenant_id, t.name, t.display_name, t.description,
-       t.version, t.status, t.risk_level, t.origin, t.input_schema, t.output_schema,
+       t.version, t.status, t.risk_level, t.origin, t.visibility, t.input_schema, t.output_schema,
        t.schema_version, t.runtime_endpoint, t.metadata, t.created_at, t.updated_at
 FROM tool_registry t
 WHERE t.name = ANY($1)
