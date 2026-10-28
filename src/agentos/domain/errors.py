@@ -117,6 +117,25 @@ class MissingRequiredFieldError(AgentOSError):
 # ──────────────────────────────────────────────
 
 
+class ForbiddenError(AgentOSError):
+    """调用方没有执行该操作的主体级授权（区别于业务策略拒绝）。
+
+    携带被拒绝的资源名，供上层在错误详情中明确列出「哪些东西没有授权」，
+    而不是静默裁剪后继续执行。
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        denials: tuple[str, ...] = (),
+        source: str | None = None,
+    ) -> None:
+        super().__init__(message, code=ErrorCode.FORBIDDEN)
+        self.denials = denials
+        self.source = source
+
+
 class PolicyViolationError(AgentOSError):
     """请求违反业务策略（如超出配额、能力未开启等）。"""
 
