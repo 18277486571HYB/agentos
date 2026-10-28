@@ -10,6 +10,7 @@ from __future__ import annotations
 import uuid
 from typing import TYPE_CHECKING, Any
 
+from agentos.application.tool_authorization_service import assert_tools_allowed
 from agentos.domain.errors import ConflictError, NotFoundError
 from agentos.domain.runtime_policy import RuntimePolicyError, parse_runtime_policy
 from agentos.domain.session import Session, SessionConfigLockedError, SessionStatus
@@ -35,6 +36,13 @@ class SessionApplicationService:
         """创建 IDLE 状态的新通用 Agent Session。"""
         self._validate_config(config)
         async with self._uow as uow:
+            # 与写入同事务：判定与落库之间不会出现授权被撤销的竞态。
+            await assert_tools_allowed(
+                uow,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                tool_names=list(config.get("tool_names") or []),
+            )
             session = Session.create(
                 tenant_id=tenant_id,
                 config=config,
@@ -80,6 +88,7 @@ class SessionApplicationService:
         tenant_id: str,
         session_id: uuid.UUID,
         config: dict[str, Any],
+        user_id: str,
     ) -> Session:
         """更新 Session 的运行配置（指令/模型/工具/运行策略）。
 
@@ -88,6 +97,13 @@ class SessionApplicationService:
         """
         self._validate_config(config)
         async with self._uow as uow:
+            # 授权以操作者为准而不是会话创建者：变更配置的人必须自己有权使用这些工具。
+            await assert_tools_allowed(
+                uow,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                tool_names=list(config.get("tool_names") or []),
+            )
             session = await uow.sessions.get(session_id, tenant_id)
             if session is None:
                 raise NotFoundError("Session", str(session_id))

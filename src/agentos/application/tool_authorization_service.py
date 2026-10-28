@@ -32,7 +32,7 @@ UowFactory = Callable[[], "UnitOfWork"]
 
 
 async def assert_tools_allowed(
-    uow: "UnitOfWork",
+    uow: UnitOfWork,
     *,
     tenant_id: str,
     user_id: str,

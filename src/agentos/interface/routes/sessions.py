@@ -283,6 +283,7 @@ async def update_session_config(
                 "tool_names": body.tool_names,
                 "runtime_policy": body.runtime_policy,
             },
+            user_id=principal.user_id,
         )
     except NotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
