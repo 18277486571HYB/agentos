@@ -329,7 +329,7 @@ class TaskLoopRunner:
         settings = await self._resolve_settings(tenant_id)
 
         # 1. 加载 Session 中保存的通用 Agent 配置
-        agent_config, loop_config = await self._load_agent_config(
+        agent_config, session_user_id, loop_config = await self._load_agent_config(
             session_id=session_id, tenant_id=tenant_id
         )
 
@@ -394,9 +394,12 @@ class TaskLoopRunner:
                     attachment_note=attachment_note,
                 )
 
-                # 加载本次通用 Agent 配置允许的工具 schema，注入给模型
+                # 加载本次通用 Agent 配置允许的工具 schema，注入给模型。
+                # 每轮都按当前授权状态重新过滤（闸门 2）：会话创建后被撤销的
+                # 工具在下一轮就不再注入，无需重建会话。
                 tools = await self._load_tool_definitions(
                     tenant_id=tenant_id,
+                    user_id=session_user_id,
                     tool_names=list(agent_config.get("tool_names", [])),
                 )
 
@@ -675,14 +678,19 @@ class TaskLoopRunner:
         *,
         session_id: uuid.UUID,
         tenant_id: str,
-    ) -> tuple[dict[str, Any], LoopConfig]:
-        """加载 Session 保存的通用 Agent 配置和运行限制。"""
+    ) -> tuple[dict[str, Any], str, LoopConfig]:
+        """加载 Session 保存的通用 Agent 配置、创建者和运行限制。
+
+        同时返回 session.user_id：运行时闸门要按创建者的主体授权过滤工具，
+        而 Session 对象在 UoW 关闭后不可再用，必须在这里带出。
+        """
         uow = self._uow_factory()
         async with uow as u:
             session = await u.sessions.get(session_id, tenant_id)
             if session is None:
                 raise ValueError(f"Session {session_id} 不存在")
             config = dict(session.config)
+            user_id = session.user_id
         model_config = config.get("model_config")
         if (
             not isinstance(model_config, dict)
@@ -694,7 +702,7 @@ class TaskLoopRunner:
         # 与 Console、Session 写入校验共用同一个解析器：同一份配置在任何入口
         # 都得到同一个 LoopConfig，非法值在这里显式抛错而不是被静默忽略。
         loop_config = parse_runtime_policy(runtime, base=self._context_defaults)
-        return config, loop_config
+        return config, user_id, loop_config
 
     async def _lock_session_for_write(
         self,
@@ -1422,11 +1430,14 @@ class TaskLoopRunner:
         self,
         *,
         tenant_id: str,
+        user_id: str,
         tool_names: list[str],
     ) -> list[Any]:
-        """从工具注册表加载通用 Agent 配置允许的工具 schema，返回 ToolDefinition 列表。
+        """从工具注册表加载该用户当前可用的工具 schema，返回 ToolDefinition 列表。
 
-        工具不存在或非 ACTIVE 状态时跳过（不抛错），避免单个工具问题中断整个推理。
+        两道过滤都只是跳过、不抛错，避免单个工具问题中断整个推理：
+        工具不存在或非 ACTIVE 时跳过；已不在该用户授权范围内时也跳过
+        （闸门 2：按当时授权状态实时过滤，撤销后下一轮即失效）。
         """
         from agentos.runtime.model_gateway import ToolDefinition
 
@@ -1436,22 +1447,31 @@ class TaskLoopRunner:
         uow = self._uow_factory()
         async with uow as u:
             tools = await u.tools.list_by_names(tool_names, tenant_id)
+            allowed = await u.tool_auth.authorized_names(tenant_id, user_id, tool_names)
 
+        callable_tools = [t for t in tools if t.is_callable]
         definitions = [
             ToolDefinition(
                 name=t.name,
                 description=t.description,
                 input_schema=t.schema.input_schema,
             )
-            for t in tools
-            if t.is_callable
+            for t in callable_tools
+            if t.name in allowed
         ]
 
         if len(definitions) < len(tool_names):
-            missing = set(tool_names) - {d.name for d in definitions}
+            injected = {d.name for d in definitions}
+            missing = set(tool_names) - injected
+            unauthorized = {t.name for t in callable_tools if t.name not in allowed}
             LOGGER.warning(
-                "部分工具不存在或不可调用，跳过注入",
-                extra={"missing_tools": list(missing), "tenant_id": tenant_id},
+                "部分工具本轮未注入",
+                extra={
+                    "unavailable_tools": sorted(missing - unauthorized),
+                    "unauthorized_tools": sorted(unauthorized),
+                    "tenant_id": tenant_id,
+                    "user_id": user_id,
+                },
             )
 
         return definitions
