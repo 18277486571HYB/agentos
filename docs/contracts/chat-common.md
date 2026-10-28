@@ -54,3 +54,4 @@ AgentOS 与 chat-auth 的权限查询走 HTTP REST，不属于高频 gRPC 场景
 - **`is_machine` 只能由签发方写入**，客户端传入一律忽略——否则调用方可自行声明机器身份绕过用户态限制。
 - 新增声明时两侧同步：chat-auth 写入 + 集成测试断言，AgentOS 读取 + 单元测试覆盖缺省回落到兼容判定。
 - `agentos.observability.read` 是租户自助 MCP 模式的凭据：持有它的机器令牌可读**自己租户**的运行监控数据，不跨租户、不需要 `X-AgentOS-Tenant` 头（带了 403）。该 scope 的授予由 chat-auth 侧的应用 scope 配置决定。
+- **工具授权不属于本契约**。AgentOS 有自己的权限管理（`os_tool_grants` / `os_tool_grant_audit`，判定见 `grant_authorized_names.sql`），决定「这个人发起的会话能调用哪个插件」。它不来自令牌 claim、不由 chat-auth 的权限码表达，也不会随 `authorities` 变化——chat-auth 管「谁能进业务系统」，AgentOS 管「进了之后能用哪些内部能力」。新增插件工具时不需要在 chat-auth 注册权限码。

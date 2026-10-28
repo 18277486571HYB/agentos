@@ -995,6 +995,81 @@ my-plugin.zip
 | 404 | 工具不存在或不可见 |
 | 409 | 该工具当前未被本租户下线（重复上线），或平台已全局下线该内置工具 |
 
+---
+
+## OS 基座权限：用户 × 内部工具（0.26.0 新增）
+
+AgentOS 自己的权限管理，与 chat-auth 的业务授权无关：chat-auth 决定「这个人能不能进业务系统」，这里决定「这个人发起的会话能不能调用某个插件」。工具不再只是「上线/下线」，还可以按主体逐个授权。整组端点**仅平台管理员可访问，且必须携带 `X-AgentOS-Tenant`**（授权行按租户隔离）：非管理员 403，缺头 400。
+
+判定口径只有一处实现（`grant_authorized_names.sql`），默认拒绝：
+
+```
+可用(tool, user) = status='active'
+                 ∧ 未被本租户下线（tool_tenant_overrides）
+                 ∧ ( visibility='public' ∨ 存在 (tenant_id, user_id, tool_name) 授权行 )
+```
+
+授权键是**工具名**而不是工具 id：内置工具重同步、插件升级换 id 后授权依然有效。
+
+判定发生在两处，语义不同：
+
+| 闸门 | 位置 | 超额工具的处理 |
+|---|---|---|
+| 闸门 1 | `POST /v1/sessions`、`PATCH /v1/sessions/{id}/config` | **整体拒绝**：403，`message` 列出全部未授权工具名，写明先到控制台开通 |
+| 闸门 2 | Worker 每轮推理前加载工具定义 | **只过滤**：未授权的工具从本轮工具列表移除，任务继续；撤销后下一轮即失效 |
+
+闸门 2 之所以不报错：撤销一个工具不应该让进行中的任务失败，但也不能让它还能被调用。
+
+### GET /v1/os/tool-grants — 列出授权行
+
+| 参数 | 类型 | 说明 |
+|---|---|---|
+| `user_id` | string | 只看该用户（可选） |
+| `tool_name` | string | 只看该工具（可选） |
+
+```json
+{
+  "items": [
+    {
+      "tenant_id": "chatmov-primary",
+      "user_id": "c70186af…",
+      "tool_name": "ops.get_usage_summary",
+      "granted_by": "admin-user-id",
+      "reason": "运维排障需要",
+      "created_at": "2026-10-28T10:00:00Z"
+    }
+  ],
+  "total": 1
+}
+```
+
+### POST /v1/os/tool-grants — 授予
+
+请求体 `{"user_id": "...", "tool_name": "ops.get_usage_summary", "reason": "..."}`。幂等：重复授予只刷新 `granted_by` / `reason`。返回授权行，字段同上。
+
+| HTTP | 触发条件 |
+|---|---|
+| 200 | 授予成功 |
+| 400 | 缺少 `X-AgentOS-Tenant` |
+| 403 | 非平台管理员 |
+| 422 | `user_id` / `tool_name` 为空 |
+
+### DELETE /v1/os/tool-grants — 撤销
+
+查询参数 `user_id` 与 `tool_name` 均为必填。返回 `{"revoked": true|false}`：`false` 表示本来就没有这条授权（不写审计）。撤销是期望状态操作，并发重复撤销不报错。撤销后不影响会话本身，运行时下一轮加载即不再注入该工具。
+
+### PUT /v1/os/tools/{tool_name}/visibility — 调整可见范围
+
+请求体 `{"visibility": "public"|"internal", "reason": "..."}`，返回 `{"tool_name": "...", "visibility": "..."}`。
+
+- `public`：对全体租户用户开放（内置工具缺省值）。
+- `internal`：默认不可用，需要逐条授权。
+
+内置工具在注册表里只有 `__platform__` 一行，因此改动对全部租户生效；租户自己插件里的工具只影响该租户。工具不存在或对本租户不可见返回 404；`visibility` 非法值返回 400。
+
+### 审计
+
+每次授予 / 撤销 / 改可见范围都写 `os_tool_grant_audit`，操作人取令牌里的 `user_id`。可见性变更不绑定具体用户（`user_id` 为 null），只记工具名与新旧值。
 
 ---
 
@@ -1032,3 +1107,4 @@ my-plugin.zip
 | 0.23.0 | 2026-10-22 | **上下文体积治理**。① `ops.list_events` / `ops.list_tasks` / `ops.list_failed_tasks` 默认只返回 ID、状态、时间与错误摘要，不再回传 payload 正文与输入/输出预览（分别用 `include_payload` / `include_preview=true` 显式开启）；`GET /v1/admin/events` 每项新增 `payload_size`（payload 全文字符数），不取正文也能判断哪条需要 `ops.get_event` 细看。② `document.read_attachment` 新增 `mode`（`outline` 默认 / `section` / `range` / `full`）与 `heading` / `offset` / `max_chars`：默认只返回文档概况、章节目录与 800 字开头，长文档按章节或区间二次读取。③ 新增分块写入工具 `document.write_start` / `document.write_append` / `document.write_finalize`，长文档分段写入后由 `finalize` 统一生成，事件里不再出现整篇正文。④ 上下文投影：已完成的工具组超过预算四分之一时，长参数与长结果在**派生上下文**中压缩为带原长的摘要（`tool_call_id` 与协议配对不变），事件库原始记录不受影响 |
 | 0.24.0 | 2026-10-23 | **上下文正确性修复**（无接口签名变更）。① Session `instructions` 现在真正发给模型：它作为首条 `system` 消息进入每轮上下文（此前它被后续消息列表整体覆盖，模型从未收到）。② 附件清单改为**每轮注入**并插在最后一条用户消息之后：此前只在首轮注入，模型第一次工具调用后即丢失其余附件 ID，一次提交多个文件时只有第一个能被读取。③ 上下文投影的工具结果改为**保留首尾**（开头 400 + 结尾 120 字符，中间标注省略量与原长），此前只留开头会丢掉结构化结果的状态、`artifact_id` 与文档结论；多组中等体积工具结果累积超预算时改为统一压缩而非整组丢弃，整段历史得以保留 |
 | 0.25.0 | 2026-10-23 | **上下文压缩语义化改造**（无 HTTP 接口签名变更，`runtime_policy` 字段集合扩展）。① 删除全部首尾投影、中段省略与静默整轮裁剪：未达软阈值时被选中的消息一律原文发送，超预算直接返回明确的上下文压缩失败，不再有损兜底。② 达到软阈值时改用便宜模型生成**累积摘要**（输入为上一条 `CONTEXT_COMPACTED` 的摘要 + 其后的完整中间历史），摘要必须满足五节 Markdown 格式并受 `max_tokens` / `max_chars` 硬限制，空、超长、格式不合格、`finish_reason=length` 与可重试 Provider 错误重试有限次后显式失败。③ 窗口改为 token 模型：新增 `context_window_tokens` / `context_output_reserve_tokens` / `context_safety_margin_tokens` / `context_compression_trigger_ratio` / `context_compression_target_ratio` / `context_recent_tokens` / `context_summary_*` / `context_compression_max_attempts`，旧 `context_max_tokens` 折算兼容；Worker、Console、Session 共用 `parse_runtime_policy()` 校验，非法配置在写入时即 409。④ 检索新增 `min_sequence` 下界，向量与 BM25 不再召回已被最新摘要覆盖的事件。⑤ 压缩事件提交后才能在下一轮读到；压缩失败时 Task 以明确的 `error_message` 终止，不再以「执行异常」泛化，也不会调用主模型继续回答 |
+| 0.26.0 | 2026-10-28 | **OS 基座权限**（AgentOS 自己的工具授权，与 chat-auth 业务授权无关）。工具新增 `visibility`（`public` / `internal`，迁移 0013）；`internal` 工具默认拒绝，需 `os_tool_grants` 中存在 `(tenant_id, user_id, tool_name)` 授权行。判定唯一实现为 `grant_authorized_names.sql`，两道闸门共用：会话创建/更新配置超额**整体 403** 并列出未授权工具名；Worker 每轮加载工具定义时**只过滤不报错**，撤销后下一轮即失效。新增管理端点 `GET/POST/DELETE /v1/os/tool-grants` 与 `PUT /v1/os/tools/{tool_name}/visibility`（仅平台管理员 + `X-AgentOS-Tenant`，变更写 `os_tool_grant_audit`）。分库部署须 `migrate.py upgrade --all-tenants` 逐租户库应用迁移 |

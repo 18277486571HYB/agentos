@@ -283,6 +283,47 @@ JWKS 默认缓存 5 分钟。签发方（chat-auth）换了签名密钥而资源
 
 `GET /v1/tools` 列出本租户可见的工具，支持 `origin` / `status` 过滤、`q` 关键字搜索（匹配名称、展示名与描述，通配符按字面转义）与 `limit`/`offset` 分页；`total` 是应用全部过滤条件后的总条数。`POST /v1/tools/{id}/disable` 下线，`POST /v1/tools/{id}/enable` 重新上线。**下线是可逆的运维动作，不是删除**：历史事件、会话配置、已发布的 AgentVersion 都保持原样，重新上线即恢复。下线只影响「之后能否被调用」——已开始的 Run 用的是本轮推理开始时加载的工具 schema，下一轮才反映新状态。
 
+### OS 基座权限：谁能用哪个内部工具
+
+这是 AgentOS 自己的权限管理，**与 chat-auth 的业务授权无关**：chat-auth 决定「这个人能不能进业务系统」，这里决定「这个人发起的会话能不能调用某个插件」。内部排障、日志类工具对普通用户开放显然不行，但又不能把它从注册表里删掉——它还需要为运维和特定用户服务。所以权限落在「用户 × 工具」这一对上。
+
+判定只有一处实现（`grant_authorized_names.sql`），所有入口共用同一口径，默认拒绝：
+
+```
+可用(tool, user) = ① status='active'
+                 ∧ ② 未被本租户下线（tool_tenant_overrides）
+                 ∧ ( ③ visibility='public' ∨ ④ 存在 (tenant_id, user_id, tool_name) 授权行 )
+```
+
+两个关键设计：
+
+- **授权键是工具名而不是工具 id。** 内置工具重同步或插件升级会换 id，按名授权不会因此失效。
+- **两道闸门，语义不同。**
+  - 闸门 1（会话创建 / 更新配置）：配置里的 `tool_names` 必须是可用集合的子集，**超出即整体拒绝**并列出未授权的工具名，不静默裁剪——用户需要知道是哪个工具没开通。
+  - 闸门 2（运行时每轮加载）：按当时授权状态**重新过滤**，被撤销的工具从下一轮起不再注入模型。这里只过滤不报错：撤销一个工具不应该让进行中的任务失败。
+
+可见范围（`visibility`）改的是工具行本身：
+
+| 值 | 含义 |
+|---|---|
+| `public` | 对全体租户用户开放（内置工具的缺省值） |
+| `internal` | 默认不可用，需要 `os_tool_grants` 中存在该用户的授权行 |
+
+内置工具在注册表里只有 `__platform__` 一行，改动对全部租户生效；租户自己插件里的工具只影响该租户。`tool_upsert.sql` 的冲突分支刻意不更新 `visibility`，否则每次启动引导都会把管理员设过的 `internal` 冲回 `public`。
+
+管理端点在 `/v1/os` 下，仅平台管理员可访问，且必须携带 `X-AgentOS-Tenant`（授权行按租户隔离，没有目标租户的写入没有意义）：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `GET` | `/v1/os/tool-grants` | 列出授权行，可按 `user_id` / `tool_name` 收窄 |
+| `POST` | `/v1/os/tool-grants` | 授予；重复授予只刷新操作人与原因（幂等） |
+| `DELETE` | `/v1/os/tool-grants?user_id=&tool_name=` | 撤销；本来就没有时返回 `revoked: false` 而不是报错 |
+| `PUT` | `/v1/os/tools/{tool_name}/visibility` | 调整 `public` / `internal` |
+
+每次变更写 `os_tool_grant_audit`，操作人取令牌里的 `user_id`。
+
+**迁移注意**：权限表在租户库里，分库部署时必须用 `python scripts/migrate.py upgrade --all-tenants` 逐个租户库应用 `0013`；只升级主库会让租户请求报 `column "visibility" does not exist`。
+
 ### 插件与工具的父子关系
 
 插件是安装包，工具是单个能力：一个插件声明 N 个工具，装机后这些工具进入 `tool_registry`。归属关系存于 `plugins.tools`（工具名数组），`GET /v1/tools?plugin=<manifest_name>` 据此只返回该插件声明的工具。
