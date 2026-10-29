@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from agentos.application.settings_service import SettingsApplicationService
     from agentos.application.tenant_manager import TenantManager
     from agentos.bootstrap.platform_plugin_sync import PlatformPluginSync
+    from agentos.bootstrap.tool_visibility_sync import PlatformToolVisibilitySync
     from agentos.domain.ports import EventStore
     from agentos.domain.ports_settings import SettingsResolver, SettingsSnapshot
     from agentos.infrastructure.postgres.unit_of_work import PostgresUnitOfWork
@@ -72,6 +73,8 @@ class ApplicationContainer:
     tenant_manager: TenantManager | None = None
     # 平台插件向租户库的传播器（分库模式）：插件写操作后由路由触发。
     plugin_sync: PlatformPluginSync | None = None
+    # 内置工具可见范围的跨库传播器（分库模式）：调整可见范围后由服务触发。
+    tool_visibility_sync: PlatformToolVisibilitySync | None = None
 
 
 def build_container(config: AppConfig) -> ApplicationContainer:

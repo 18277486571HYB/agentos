@@ -88,7 +88,10 @@ def _get_service(request: Request) -> ToolAuthorizationService:
     uow_factory = request.app.state.container.uow_factory
     if uow_factory is None:
         raise HTTPException(status_code=503, detail="数据库连接尚未就绪，请稍后重试")
-    return ToolAuthorizationService(uow_factory=uow_factory)
+    return ToolAuthorizationService(
+        uow_factory=uow_factory,
+        visibility_sync=getattr(request.app.state.container, "tool_visibility_sync", None),
+    )
 
 
 def _parse_visibility(raw: str) -> ToolVisibility:

@@ -29,6 +29,10 @@ class _PlatformPluginSyncPort(Protocol):
     async def sync_to(self, tenant_id: str) -> None: ...
 
 
+class _ToolVisibilitySyncPort(Protocol):
+    async def apply_to(self, tenant_id: str, pool: asyncpg.Pool) -> int: ...
+
+
 class TenantBuiltinBootstrap:
     """实现 TenantBootstrapPort:按租户取库并幂等预装内置数据。"""
 
@@ -36,9 +40,11 @@ class TenantBuiltinBootstrap:
         self,
         pool_manager: _PoolManagerPort,
         platform_plugin_sync: _PlatformPluginSyncPort | None = None,
+        tool_visibility_sync: _ToolVisibilitySyncPort | None = None,
     ) -> None:
         self._pool_manager = pool_manager
         self._platform_plugin_sync = platform_plugin_sync
+        self._tool_visibility_sync = tool_visibility_sync
 
     async def bootstrap(self, tenant_id: str) -> None:
         pool = await self._pool_manager.pool_for(tenant_id)
@@ -53,4 +59,8 @@ class TenantBuiltinBootstrap:
         # 的会话看不到这些工具，必须等 API 重启。
         if self._platform_plugin_sync is not None:
             await self._platform_plugin_sync.sync_to(tenant_id)
+        # 内置工具的可见范围是平台级的：新库刚按代码默认值插入 public，
+        # 这里要把平台上已设为 internal 的工具改回来，否则等于又放开了。
+        if self._tool_visibility_sync is not None:
+            await self._tool_visibility_sync.apply_to(tenant_id, pool)
         LOGGER.info("租户库内置数据已引导：%s", tenant_id)

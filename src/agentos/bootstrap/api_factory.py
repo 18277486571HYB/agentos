@@ -238,6 +238,14 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             pool_manager=tenant_pools,
         )
 
+        # 内置工具的可见范围是平台级的：__platform__ 行在每个库都有一份副本，
+        # 改一次要写到每个库，否则各租户看到互相矛盾的 public/internal。
+        from agentos.bootstrap.tool_visibility_sync import PlatformToolVisibilitySync
+
+        tool_visibility_sync = PlatformToolVisibilitySync(
+            main_pool=pool, pool_manager=tenant_pools
+        )
+
         (
             context_retriever,
             context_compressor,
@@ -264,6 +272,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             context_compressor=context_compressor,
             context_engine_factory=_context_engine_factory,
             plugin_sync=platform_plugin_sync,
+            tool_visibility_sync=tool_visibility_sync,
         )
         LOGGER.info(
             "数据库连接池初始化完成，RunApplicationService、UnitOfWork 工厂和 "
@@ -368,7 +377,11 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             provisioner=provisioner,
             # 分库模式：新建租户即向该租户库预装内置插件/工具，无需重启 worker。
             bootstrapper=(
-                TenantBuiltinBootstrap(tenant_pools, platform_plugin_sync=platform_plugin_sync)
+                TenantBuiltinBootstrap(
+                    tenant_pools,
+                    platform_plugin_sync=platform_plugin_sync,
+                    tool_visibility_sync=tool_visibility_sync,
+                )
                 if provisioner is not None
                 else None
             ),
