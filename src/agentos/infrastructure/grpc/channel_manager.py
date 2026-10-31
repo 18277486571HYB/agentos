@@ -13,7 +13,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 LOGGER = logging.getLogger(__name__)
@@ -28,11 +28,11 @@ _IDLE_TIMEOUT_SECONDS = 300
 class ChannelConfig:
     """单个 gRPC endpoint 的连接配置。"""
 
-    endpoint: str                         # host:port 格式
-    use_tls: bool = True                  # 是否启用 TLS/mTLS
-    tls_cert_path: str | None = None      # 客户端证书路径（mTLS）
-    tls_key_path: str | None = None       # 客户端私钥路径（mTLS）
-    tls_ca_path: str | None = None        # CA 证书路径
+    endpoint: str  # host:port 格式
+    use_tls: bool = True  # 是否启用 TLS/mTLS
+    tls_cert_path: str | None = None  # 客户端证书路径（mTLS）
+    tls_key_path: str | None = None  # 客户端私钥路径（mTLS）
+    tls_ca_path: str | None = None  # CA 证书路径
     max_concurrency: int = _DEFAULT_MAX_CONCURRENCY
     deadline_seconds: float = 30.0
 
@@ -42,7 +42,7 @@ class ChannelEntry:
 
     def __init__(self, config: ChannelConfig) -> None:
         self.config = config
-        self._channel: Any = None        # grpc.aio.Channel 延迟初始化
+        self._channel: Any = None  # grpc.aio.Channel 延迟初始化
         self._semaphore = asyncio.Semaphore(config.max_concurrency)
         self._lock = asyncio.Lock()
 
@@ -64,7 +64,7 @@ class ChannelEntry:
             raise ImportError(
                 "grpcio 未安装，gRPC Tool Worker 调用需要 grpcio>=1.84。"
                 "请在引入真实 Tool Worker 时安装该依赖。"
-            )
+            ) from None
 
         if not self.config.use_tls:
             LOGGER.warning(

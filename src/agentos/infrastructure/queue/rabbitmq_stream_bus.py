@@ -53,15 +53,15 @@ def _valid_frame(value: object, tenant_id: str, session_id: str) -> bool:
         value.get("tenant_id") == tenant_id
         and value.get("session_id") == session_id
         and value.get("event") in {"stream_start", "delta", "delta_reset", "stream_end"}
-        and all(
-            isinstance(value.get(key), str) for key in ("task_id", "run_id", "stream_id")
-        )
+        and all(isinstance(value.get(key), str) for key in ("task_id", "run_id", "stream_id"))
         and isinstance(value.get("step_index"), int)
         and isinstance(value.get("delta_sequence"), int)
     )
     if value.get("event") == "delta":
-        valid = valid and value.get("kind") in {"content", "reasoning"} and isinstance(
-            value.get("text"), str
+        valid = (
+            valid
+            and value.get("kind") in {"content", "reasoning"}
+            and isinstance(value.get("text"), str)
         )
     return valid
 
@@ -197,9 +197,7 @@ class RabbitMQTokenStreamBus:
             self._connection = connection
             self._channel = channel
             self._exchange = exchange
-            LOGGER.info(
-                "RabbitMQ 实时增量发布器已就绪", extra={"exchange": self._exchange_name}
-            )
+            LOGGER.info("RabbitMQ 实时增量发布器已就绪", extra={"exchange": self._exchange_name})
             return exchange
 
     async def _invalidate(self) -> None:

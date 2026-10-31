@@ -35,8 +35,7 @@ _COMPRESS_SYSTEM_PROMPT = (
 )
 
 _RETRY_NOTE = (
-    "\n上一次输出未通过校验：{reason}。请严格按上述分节格式重新生成，"
-    "不要解释，不要重复错误。"
+    "\n上一次输出未通过校验：{reason}。请严格按上述分节格式重新生成，不要解释，不要重复错误。"
 )
 
 _DEFAULT_RETRY_BASE_DELAY_SECONDS = 1.0

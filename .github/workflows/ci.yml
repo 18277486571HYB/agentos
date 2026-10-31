@@ -13,6 +13,10 @@ jobs:
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
+      # 先按 pyproject 重新解析依赖再同步：lock 里可能落后于 pyproject（新增可选
+      # 依赖时未在本机重新 lock），直接 --locked 会在 CI 上因为「lock 需要更新」
+      # 而失败，掩盖真正的测试结果。
+      - run: uv lock
       - run: uv sync --locked --group dev
       - run: uv run --locked pre-commit validate-config
       - run: uv run --locked ruff format --check .

@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
@@ -19,15 +19,15 @@ from typing import Any
 class ArtifactType(StrEnum):
     """产物类型枚举，决定消费方如何处理该产物。"""
 
-    TEXT = "text"              # 纯文本，如生成的文案、报告
-    CODE = "code"              # 代码文件
-    IMAGE = "image"            # 图片（PNG / JPEG / WebP）
-    VIDEO = "video"            # 视频文件
-    AUDIO = "audio"            # 音频文件
-    DOCUMENT = "document"      # 结构化文档（PDF / DOCX 等）
-    DATA = "data"              # 结构化数据（JSON / CSV 等）
+    TEXT = "text"  # 纯文本，如生成的文案、报告
+    CODE = "code"  # 代码文件
+    IMAGE = "image"  # 图片（PNG / JPEG / WebP）
+    VIDEO = "video"  # 视频文件
+    AUDIO = "audio"  # 音频文件
+    DOCUMENT = "document"  # 结构化文档（PDF / DOCX 等）
+    DATA = "data"  # 结构化数据（JSON / CSV 等）
     TOOL_OUTPUT = "tool_output"  # 工具调用的原始输出快照
-    OTHER = "other"            # 其他类型
+    OTHER = "other"  # 其他类型
 
 
 class ArtifactStatus(StrEnum):
@@ -38,10 +38,10 @@ class ArtifactStatus(StrEnum):
     READY    → DELETED : 按保留策略或用户请求软删除
     """
 
-    PENDING = "pending"    # 写入中，尚不可访问
-    READY = "ready"        # 可访问，终态之一
-    FAILED = "failed"      # 写入失败，终态
-    DELETED = "deleted"    # 已软删除，终态
+    PENDING = "pending"  # 写入中，尚不可访问
+    READY = "ready"  # 可访问，终态之一
+    FAILED = "failed"  # 写入失败，终态
+    DELETED = "deleted"  # 已软删除，终态
 
 
 _TERMINAL_ARTIFACT_STATUSES: frozenset[ArtifactStatus] = frozenset(
@@ -61,14 +61,14 @@ class Artifact:
     tenant_id: str
     task_id: uuid.UUID
     run_id: uuid.UUID
-    step_id: uuid.UUID | None       # 关联产物的 Step；无对应 Step 时为 None
+    step_id: uuid.UUID | None  # 关联产物的 Step；无对应 Step 时为 None
     artifact_type: ArtifactType
-    display_name: str               # 用于 UI 展示的文件名
-    storage_uri: str                # 对象存储路径或外部 URL，不可直接暴露
-    mime_type: str                  # MIME 类型，如 "image/png"
-    size_bytes: int                 # 文件大小（字节）；PENDING 时为 0
+    display_name: str  # 用于 UI 展示的文件名
+    storage_uri: str  # 对象存储路径或外部 URL，不可直接暴露
+    mime_type: str  # MIME 类型，如 "image/png"
+    size_bytes: int  # 文件大小（字节）；PENDING 时为 0
     status: ArtifactStatus
-    metadata: dict[str, Any]        # 扩展属性，如分辨率、时长、压缩算法等
+    metadata: dict[str, Any]  # 扩展属性，如分辨率、时长、压缩算法等
     created_at: datetime
     updated_at: datetime
 

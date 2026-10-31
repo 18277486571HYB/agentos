@@ -12,9 +12,9 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
-from agentos.domain.tool import RiskLevel, Tool
+from agentos.domain.tool import Tool
 
 if TYPE_CHECKING:
     import uuid
@@ -33,7 +33,7 @@ class PolicyResult:
     """PolicyEngine 的决策结果。"""
 
     decision: PolicyDecision
-    reason: str                     # 决策依据（面向内部日志，不直接暴露给用户）
+    reason: str  # 决策依据（面向内部日志，不直接暴露给用户）
     requires_approval: bool = False  # 是否需要创建 Approval 后再执行
 
 
@@ -62,8 +62,8 @@ class PolicyEngine:
         *,
         tool: Tool,
         tenant_id: str,
-        run_id: "uuid.UUID",
-        current_quota: "QuotaStatus",
+        run_id: uuid.UUID,
+        current_quota: QuotaStatus,
         existing_approval: bool = False,
     ) -> PolicyResult:
         """执行完整策略检查，返回决策结果。

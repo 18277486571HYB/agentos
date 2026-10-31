@@ -50,7 +50,7 @@ class QuotaService:
 
     def __init__(
         self,
-        uow_factory: Callable[[], "UnitOfWork"],
+        uow_factory: Callable[[], UnitOfWork],
         *,
         token_limit: int = _DEFAULT_TOKEN_LIMIT,
         tool_calls_limit: int = _DEFAULT_TOOL_CALLS_LIMIT,
@@ -81,9 +81,7 @@ class QuotaService:
         if self._token_limit > 0 and token_used >= self._token_limit:
             exceeded_reason = f"token 用量 {token_used} 超过限额 {self._token_limit}"
         elif self._tool_calls_limit > 0 and tool_calls_used >= self._tool_calls_limit:
-            exceeded_reason = (
-                f"工具调用次数 {tool_calls_used} 超过限额 {self._tool_calls_limit}"
-            )
+            exceeded_reason = f"工具调用次数 {tool_calls_used} 超过限额 {self._tool_calls_limit}"
 
         status = QuotaStatus(
             tenant_id=tenant_id,
@@ -115,4 +113,3 @@ class QuotaService:
         """归还并发名额。"""
         sem = self._get_semaphore(tenant_id)
         sem.release()
-

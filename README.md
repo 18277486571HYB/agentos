@@ -12,7 +12,7 @@ AgentOS 是面向商业化 Agent 产品的 Python Agent 运行时与编排底座
 - 进程角色：`agentos-api` 和 `agentos-worker`
 - 身份与平台权限：`chat-auth`
 - 规范 Proto 与生成的 Python SDK：`chat-common`
-- API 版本：0.27.0（单一通用 Agent 能力：Session、Task、SSE 事件流、插件与工具、OS 基座权限）
+- API 版本：0.28.0（单一通用 Agent 能力：Session、Task、SSE 事件流、插件与工具、OS 基座权限、人工审批）
 
 ### 已完成大步骤
 
@@ -26,6 +26,8 @@ AgentOS 是面向商业化 Agent 产品的 Python Agent 运行时与编排底座
 | 7（已完成） | Model Gateway、ContextEngine、TaskLoopRunner（完整 Agent Loop）|
 | 8（已完成） | Tool 领域模型、ExecutionCapability、GrpcChannelManager、ToolRegistryService |
 | 9（已完成） | Plugin/Skill 领域模型、PolicyEngine、QuotaService、UsageLedger、TenantManager、SecretRef |
+
+PolicyEngine 与 QuotaService 自 0.28.0 起真正接入工具执行链（不可用/配额耗尽拒绝，高风险工具先审批）；`TenantManager` 支持数据导出与永久删除。`CredentialBroker` 目前只有 ENV 后端，Vault/KMS 适配器尚未实现。
 
 产品模型是**一个通用 Agent 能力**：没有 Agent 与 AgentVersion 发布层，会话的全部行为由 `instructions` / `model_config` / `tool_names` / `runtime_policy` 决定，插件负责提供工具能力。（早期规划过 Agent/Version/Publish，已废弃，相关接口与文档已移除。）
 
@@ -300,9 +302,10 @@ JWKS 默认缓存 5 分钟。签发方（chat-auth）换了签名密钥而资源
 两个关键设计：
 
 - **授权键是工具名而不是工具 id。** 内置工具重同步或插件升级会换 id，按名授权不会因此失效。
-- **两道闸门，语义不同。**
+- **三道闸门，语义不同。**
   - 闸门 1（会话创建 / 更新配置）：配置里的 `tool_names` 必须是可用集合的子集，**超出即整体拒绝**并列出未授权的工具名，不静默裁剪——用户需要知道是哪个工具没开通。
   - 闸门 2（运行时每轮加载）：按当时授权状态**重新过滤**，被撤销的工具从下一轮起不再注入模型。这里只过滤不报错：撤销一个工具不应该让进行中的任务失败。
+  - 闸门 3（工具真正执行前）：`RuntimeToolExecutor` 在执行边界独立复核——工具必须仍在会话 `tool_names` 内且仍获授权，否则该次调用记 FAILED、不产生外部副作用。「模型没看到」不等于「不能执行」：模型幻觉、提示注入、Recovery 重放的历史 `tool_call` 都可能指名一个本轮未注入的工具。
 
 可见范围（`visibility`）改的是工具行本身：
 
@@ -325,6 +328,36 @@ JWKS 默认缓存 5 分钟。签发方（chat-auth）换了签名密钥而资源
 每次变更写 `os_tool_grant_audit`，操作人取令牌里的 `user_id`。
 
 **迁移注意**：权限表在租户库里，分库部署时必须用 `python scripts/migrate.py upgrade --all-tenants` 逐个租户库应用 `0013`；只升级主库会让租户请求报 `column "visibility" does not exist`。
+
+### 高危工具的人工审批
+
+风险等级为 `high` / `critical` 的工具（目前只有上传插件可以声明，内置工具全是 `low`）在执行前必须有人批准：
+
+```
+模型请求调用高危工具
+  → PolicyEngine 判定 REQUIRE_APPROVAL
+  → 执行边界创建 PENDING 审批单，拒绝本次调用（Operation 记 FAILED，无副作用）
+  → 人工 POST /v1/approvals/{id}/decision {"approved": true}
+  → 重新提交该任务，Tool 调用即可执行
+```
+
+审批单按 `(tenant_id, task_id)` 与 `metadata.tool_name` 关联，默认有效期 1 小时；同一 Task 对同一工具的重复拦截复用同一张单，不会刷出多条。
+
+**已知边界**：批准后不会自动续跑——任务在等待审批时已按「工具调用失败」结束。自动续跑需要 Task 状态机（`waiting`）与队列重排，尚未实现，文档不假装它可用。
+
+### 租户状态、导出与永久删除
+
+`POST /v1/tenants/{id}/suspend` 之前只改状态不拦请求；现在业务接口（会话、任务、运行、产物、设置、审批）在入口校验租户状态，`suspended` / `deleted` 一律 403。平台管理接口不校验——否则暂停就成了单向操作，无法恢复。
+
+注册表里没有该租户行时按可用处理：单库部署与历史库可能根本没有 `tenants` 行，没有行就没有「被暂停」的事实。状态变更后本进程立即生效，多副本下其它进程最多 30 秒 TTL 窗口。
+
+| 动作 | 端点 | 语义 |
+|---|---|---|
+| 软删除 | `DELETE /v1/tenants/{id}` | 状态改 `deleted`，数据全部保留 |
+| 导出 | `GET /v1/tenants/{id}/export` | 只读，返回会话/任务/产物/审批/授权/设置/事件快照；事件受上限约束并标注 `events_truncated` |
+| 永久删除 | `DELETE /v1/tenants/{id}/purge?confirm=<slug>` | **不可恢复**：删租户库 + 删注册行。必须先软删除且 `confirm` 等于 slug |
+
+永久删除刻意做成两步：一次误调用不该丢掉整个租户的数据。未配置分库模板时 `database_dropped=false`——注册行删了但库还在，运维需自行清理。
 
 ### 插件与工具的父子关系
 
@@ -431,7 +464,7 @@ uv run agentos-console ask --tenant-id <tenant-id> --session-id <session-uuid> "
 |---|---|
 | `uv run python scripts/migrate.py status` | 查看已应用/待应用版本 |
 | `uv run python scripts/migrate.py upgrade` | 应用全部待应用迁移（每迁移独立事务） |
-| `uv run python scripts/migrate.py baseline --version 0006` | 存量库补记基线（不执行 DDL） |
+| `uv run python scripts/migrate.py baseline` | 补记基线（不执行 DDL）；默认 `latest` = 全部已知版本 |
 
 迁移文件是纯 SQL（可 `\i` 引用 `src/agentos/infrastructure/postgres/sql/` 共享文件）；Alembic 曾被评估后移除（无 ORM、SQL 集中管理的项目规则下引入 SQLAlchemy 元数据得不偿失），本脚本提供同等能力。新库初始化：
 
@@ -440,7 +473,7 @@ uv run agentos-console ask --tenant-id <tenant-id> --session-id <session-uuid> "
 psql -U agentos -h 127.0.0.1 -p 55432 -d agentos -f scripts/schema.sql
 ```
 
-已有历史数据库升级前必须备份。存量库首次接入版本化迁移时，先按实际状态 `baseline`（如已手工执行过 schema.sql 的全部内容则 `--version 0007`），再 `upgrade`。历史 0002 Schema 遗留的 `sessions.agent_id` / `sessions.agent_version_id` 两列会被保留但改为可空（它们不属于当前产品模型，只为兼容旧库），不要直接删除历史数据或表。若旧库存在重复 `(session_id, sequence)` 或重复 Outbox 幂等键，必须先人工清理，不能绕过唯一约束。
+已有历史数据库升级前必须备份。`schema.sql` 建的新库只建表、不写版本行，建完后执行 `python scripts/migrate.py baseline`（默认 `latest`，把全部已知版本记为已应用），之后 `upgrade` 只会应用新迁移。存量库首次接入版本化迁移时，按实际已执行的迁移手动指定 `--version`。历史 0002 Schema 遗留的 `sessions.agent_id` / `sessions.agent_version_id` 两列会被保留但改为可空（它们不属于当前产品模型，只为兼容旧库），不要直接删除历史数据或表。若旧库存在重复 `(session_id, sequence)` 或重复 Outbox 幂等键，必须先人工清理，不能绕过唯一约束。
 
 如果本地没有 `psql` 命令行，可以在 pgAdmin 或 DBeaver 中执行同一脚本。当前没有经过真实数据库连接验收时，只能报告单元测试通过，不能报告 Schema 升级或并发写入已验收。
 

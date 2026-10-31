@@ -192,7 +192,8 @@ async def test_rls_cross_tenant_write_blocked(rls_pool: Any) -> None:
                 await conn.execute("SELECT set_config('app.tenant_id', 'tenant-a', true)")
                 with pytest.raises(asyncpg.InsufficientPrivilegeError):
                     await conn.execute(
-                        "INSERT INTO sessions (id, tenant_id, user_id, status, created_at, updated_at) "
+                        "INSERT INTO sessions "
+                        "(id, tenant_id, user_id, status, created_at, updated_at) "
                         "VALUES ($1::uuid, 'tenant-b', 'rls-test', 'idle', now(), now())",
                         str(uuid.uuid4()),
                     )

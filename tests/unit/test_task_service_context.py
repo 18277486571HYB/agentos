@@ -21,9 +21,6 @@ class _SessionRepository:
     async def get_for_update(self, session_id: uuid.UUID, tenant_id: str) -> Session | None:
         return await self.get(session_id, tenant_id)
 
-    async def get_for_update(self, session_id: uuid.UUID, tenant_id: str) -> Session | None:
-        return await self.get(session_id, tenant_id)
-
     async def save(self, session: Session) -> None:
         self.session = session
 

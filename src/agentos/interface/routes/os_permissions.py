@@ -39,6 +39,7 @@ AdminTenantDep = Annotated[str, Depends(require_platform_tenant)]
 
 # ── DTO ──────────────────────────────────────────────────────────────────
 
+
 class ToolGrantResponse(BaseModel):
     tenant_id: str = Field(..., description="授权生效的租户")
     user_id: str = Field(..., description="被授权的用户标识")
@@ -104,6 +105,7 @@ def _parse_visibility(raw: str) -> ToolVisibility:
 
 
 # ── 路由 ──────────────────────────────────────────────────────────────────
+
 
 @router.get("/tool-grants", response_model=ToolGrantPageResponse)
 async def list_tool_grants(

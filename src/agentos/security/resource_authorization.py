@@ -15,7 +15,6 @@ from agentos.security.ports import (
     AuthorizationError,
     PermissionChecker,
     PermissionEffect,
-    Principal,
     ResourceAuthorization,
     TenantContext,
 )
@@ -70,14 +69,6 @@ class ResourceAuthorizationService:
                     "resource_type": resource_type,
                     "action": action,
                 },
-            )
-            decision = ResourceAuthorization(
-                principal=principal,
-                resource_type=resource_type,
-                resource_id=resource_id,
-                action=action,
-                effect=PermissionEffect.DENY,
-                reason="跨租户访问被拒绝",
             )
             raise AuthorizationError("无权访问该资源")
 

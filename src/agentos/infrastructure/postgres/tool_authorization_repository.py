@@ -88,22 +88,16 @@ class PostgresToolAuthorizationRepository:
         removed = await self._conn.fetchval(_SQL_GRANT_DELETE, tenant_id, user_id, tool_name)
         return bool(removed)
 
-    async def authorized_names(
-        self, tenant_id: str, user_id: str, names: list[str]
-    ) -> set[str]:
+    async def authorized_names(self, tenant_id: str, user_id: str, names: list[str]) -> set[str]:
         """按判定公式返回 names 中该用户确实可用的工具名（默认拒绝）。"""
         if not names:
             return set()
         rows = await self._conn.fetch(_SQL_AUTHORIZED_NAMES, tenant_id, user_id, list(names))
         return {str(row["name"]) for row in rows}
 
-    async def set_visibility(
-        self, tenant_id: str, name: str, visibility: ToolVisibility
-    ) -> int:
+    async def set_visibility(self, tenant_id: str, name: str, visibility: ToolVisibility) -> int:
         """改写某工具名在租户下的可见范围；返回受影响行数（0 表示不存在）。"""
-        affected = await self._conn.fetchval(
-            _SQL_VISIBILITY_SET, tenant_id, name, visibility.value
-        )
+        affected = await self._conn.fetchval(_SQL_VISIBILITY_SET, tenant_id, name, visibility.value)
         return int(affected or 0)
 
     async def record_audit(

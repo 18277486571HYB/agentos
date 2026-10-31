@@ -29,13 +29,13 @@ class ExecutionCapability:
     id: uuid.UUID
     tenant_id: str
     run_id: uuid.UUID
-    step_id: str             # AgentStep UUID 字符串，可为 tool_call_id
+    step_id: str  # AgentStep UUID 字符串，可为 tool_call_id
     tool_name: str
-    operation_id: str        # 与 Operation 幂等账本中的 operation_id 一一对应
-    capability_token: str    # 不透明签名字符串，不含 JWT 原文
+    operation_id: str  # 与 Operation 幂等账本中的 operation_id 一一对应
+    capability_token: str  # 不透明签名字符串，不含 JWT 原文
     issued_at: datetime
     expires_at: datetime
-    scope: str               # 能力范围描述，如 "tool:video.generate:write"
+    scope: str  # 能力范围描述，如 "tool:video.generate:write"
 
     @property
     def is_expired(self) -> bool:

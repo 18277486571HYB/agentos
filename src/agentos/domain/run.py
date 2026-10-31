@@ -195,9 +195,7 @@ class AgentStep:
         若当前已是终态，抛出 StepAlreadyTerminalError。
         """
         if self.is_terminal:
-            raise StepAlreadyTerminalError(
-                f"步骤 {self.id} 已处于终态 {self.status}，不可再次迁移"
-            )
+            raise StepAlreadyTerminalError(f"步骤 {self.id} 已处于终态 {self.status}，不可再次迁移")
         return AgentStep(
             id=self.id,
             run_id=self.run_id,

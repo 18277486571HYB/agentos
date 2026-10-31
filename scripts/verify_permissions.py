@@ -117,9 +117,7 @@ def _verify(
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(
-        description="只读核验 AgentOS 权限是否已在 chat-auth 中注册"
-    )
+    parser = argparse.ArgumentParser(description="只读核验 AgentOS 权限是否已在 chat-auth 中注册")
     parser.add_argument("--chat-auth-url", required=True, help="chat-auth 服务根 URL")
     parser.add_argument("--token", required=True, help="机器 Token（不打印到日志）")
     parser.add_argument(
@@ -139,9 +137,7 @@ def main(argv: list[str] | None = None) -> None:
     manifest_path = Path(args.manifest)
     LOGGER.info("加载权限清单：%s", manifest_path.resolve())
     manifest_permissions = _load_manifest(manifest_path)
-    declared_count = sum(
-        1 for p in manifest_permissions if p.get("effect", "allow") == "allow"
-    )
+    declared_count = sum(1 for p in manifest_permissions if p.get("effect", "allow") == "allow")
     LOGGER.info("清单中声明了 %d 个 allow 权限", declared_count)
 
     LOGGER.info("查询 chat-auth 已注册权限（app_id=%s）", args.app_id)

@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
@@ -20,25 +20,25 @@ from typing import Any
 class ToolStatus(StrEnum):
     """Tool 生命周期状态。"""
 
-    DRAFT = "draft"          # 草稿，尚未发布
-    ACTIVE = "active"        # 活跃，可被 Agent 绑定和调用
+    DRAFT = "draft"  # 草稿，尚未发布
+    ACTIVE = "active"  # 活跃，可被 Agent 绑定和调用
     DEPRECATED = "deprecated"  # 废弃中，已绑定的 Run 可继续，新绑定拒绝
-    DISABLED = "disabled"    # 已下线，所有调用均拒绝；可通过 :meth:`Tool.enable` 恢复
+    DISABLED = "disabled"  # 已下线，所有调用均拒绝；可通过 :meth:`Tool.enable` 恢复
 
 
 class RiskLevel(StrEnum):
     """工具调用风险等级，决定是否需要 Approval 和 PolicyEngine 校验。"""
 
-    LOW = "low"          # 只读/幂等操作，无需额外审批
-    MEDIUM = "medium"    # 写操作，需 PolicyEngine 校验
-    HIGH = "high"        # 高风险写操作，需人工 Approval
+    LOW = "low"  # 只读/幂等操作，无需额外审批
+    MEDIUM = "medium"  # 写操作，需 PolicyEngine 校验
+    HIGH = "high"  # 高风险写操作，需人工 Approval
     CRITICAL = "critical"  # 关键操作，需双重审批和审计记录
 
 
 class ToolOrigin(StrEnum):
     """工具来源，决定状态由谁驱动、能否被租户下线。"""
 
-    BUILTIN = "builtin"    # 随代码发布的内置工具，bootstrap 幂等同步，租户不可删除
+    BUILTIN = "builtin"  # 随代码发布的内置工具，bootstrap 幂等同步，租户不可删除
     EXTERNAL = "external"  # 租户上传插件声明的工具，随插件安装/卸载改变可用性
 
 
@@ -57,9 +57,9 @@ class ToolVisibility(StrEnum):
 class ToolSchema:
     """工具调用的 JSON Schema 定义，用于参数校验。"""
 
-    input_schema: dict[str, Any]    # 工具输入的 JSON Schema
-    output_schema: dict[str, Any]   # 工具输出的 JSON Schema（供文档和校验使用）
-    version: str = "1.0.0"          # Schema 版本，发布后不可修改
+    input_schema: dict[str, Any]  # 工具输入的 JSON Schema
+    output_schema: dict[str, Any]  # 工具输出的 JSON Schema（供文档和校验使用）
+    version: str = "1.0.0"  # Schema 版本，发布后不可修改
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,15 +67,15 @@ class Tool:
     """Tool 实体：平台工具注册表中的可执行工具定义。"""
 
     id: uuid.UUID
-    tenant_id: str           # 归属租户；平台内置工具 tenant_id 为 "__platform__"
-    name: str                # 工具名称，如 "video.generate"
-    display_name: str        # 显示名称
-    description: str         # 工具用途描述，会注入到 Agent 的工具列表
-    version: str             # 语义版本号，如 "1.2.0"
+    tenant_id: str  # 归属租户；平台内置工具 tenant_id 为 "__platform__"
+    name: str  # 工具名称，如 "video.generate"
+    display_name: str  # 显示名称
+    description: str  # 工具用途描述，会注入到 Agent 的工具列表
+    version: str  # 语义版本号，如 "1.2.0"
     status: ToolStatus
     risk_level: RiskLevel
     schema: ToolSchema
-    runtime_endpoint: str    # gRPC / HTTP endpoint，执行时由 GrpcChannelManager 使用
+    runtime_endpoint: str  # gRPC / HTTP endpoint，执行时由 GrpcChannelManager 使用
     metadata: dict[str, Any]
     created_at: datetime
     updated_at: datetime

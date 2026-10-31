@@ -43,7 +43,7 @@ class InvalidTransitionError(Exception):
 _RUN_TRANSITIONS: dict[RunStatus, frozenset[RunStatus]] = {
     RunStatus.PENDING: frozenset({RunStatus.RUNNING, RunStatus.CANCELLED}),
     RunStatus.RUNNING: frozenset({RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED}),
-    RunStatus.FAILED:  frozenset({RunStatus.RUNNING}),
+    RunStatus.FAILED: frozenset({RunStatus.RUNNING}),
     RunStatus.COMPLETED: frozenset(),
     RunStatus.CANCELLED: frozenset(),
 }
@@ -52,11 +52,11 @@ _RUN_TRANSITIONS: dict[RunStatus, frozenset[RunStatus]] = {
 # PENDING  → RUNNING / SKIPPED
 # RUNNING  → COMPLETED / FAILED
 _STEP_TRANSITIONS: dict[StepStatus, frozenset[StepStatus]] = {
-    StepStatus.PENDING:   frozenset({StepStatus.RUNNING, StepStatus.SKIPPED}),
-    StepStatus.RUNNING:   frozenset({StepStatus.COMPLETED, StepStatus.FAILED}),
+    StepStatus.PENDING: frozenset({StepStatus.RUNNING, StepStatus.SKIPPED}),
+    StepStatus.RUNNING: frozenset({StepStatus.COMPLETED, StepStatus.FAILED}),
     StepStatus.COMPLETED: frozenset(),
-    StepStatus.FAILED:    frozenset(),
-    StepStatus.SKIPPED:   frozenset(),
+    StepStatus.FAILED: frozenset(),
+    StepStatus.SKIPPED: frozenset(),
 }
 
 # ── Task ──
@@ -66,14 +66,20 @@ _STEP_TRANSITIONS: dict[StepStatus, frozenset[StepStatus]] = {
 # PAUSED   → RUNNING / CANCELLED
 # FAILED   → CANCELLED  （系统归档，非重试）
 _TASK_TRANSITIONS: dict[TaskStatus, frozenset[TaskStatus]] = {
-    TaskStatus.PENDING:   frozenset({TaskStatus.RUNNING, TaskStatus.CANCELLED}),
-    TaskStatus.RUNNING:   frozenset({TaskStatus.WAITING, TaskStatus.PAUSED,
-                                     TaskStatus.COMPLETED, TaskStatus.FAILED,
-                                     TaskStatus.CANCELLED}),
-    TaskStatus.WAITING:   frozenset({TaskStatus.RUNNING, TaskStatus.CANCELLED}),
-    TaskStatus.PAUSED:    frozenset({TaskStatus.RUNNING, TaskStatus.CANCELLED}),
+    TaskStatus.PENDING: frozenset({TaskStatus.RUNNING, TaskStatus.CANCELLED}),
+    TaskStatus.RUNNING: frozenset(
+        {
+            TaskStatus.WAITING,
+            TaskStatus.PAUSED,
+            TaskStatus.COMPLETED,
+            TaskStatus.FAILED,
+            TaskStatus.CANCELLED,
+        }
+    ),
+    TaskStatus.WAITING: frozenset({TaskStatus.RUNNING, TaskStatus.CANCELLED}),
+    TaskStatus.PAUSED: frozenset({TaskStatus.RUNNING, TaskStatus.CANCELLED}),
     TaskStatus.COMPLETED: frozenset(),
-    TaskStatus.FAILED:    frozenset({TaskStatus.CANCELLED}),
+    TaskStatus.FAILED: frozenset({TaskStatus.CANCELLED}),
     TaskStatus.CANCELLED: frozenset(),
 }
 
@@ -83,35 +89,38 @@ _TASK_TRANSITIONS: dict[TaskStatus, frozenset[TaskStatus]] = {
 # WAITING   → RUNNING / IDLE / ARCHIVED
 # PAUSED    → IDLE / RUNNING / ARCHIVED
 _SESSION_TRANSITIONS: dict[SessionStatus, frozenset[SessionStatus]] = {
-    SessionStatus.IDLE:     frozenset({SessionStatus.RUNNING, SessionStatus.ARCHIVED}),
-    SessionStatus.RUNNING:  frozenset({SessionStatus.IDLE, SessionStatus.WAITING,
-                                       SessionStatus.PAUSED, SessionStatus.ARCHIVED}),
-    SessionStatus.WAITING:  frozenset({SessionStatus.RUNNING, SessionStatus.IDLE,
-                                       SessionStatus.ARCHIVED}),
-    SessionStatus.PAUSED:   frozenset({SessionStatus.IDLE, SessionStatus.RUNNING,
-                                       SessionStatus.ARCHIVED}),
+    SessionStatus.IDLE: frozenset({SessionStatus.RUNNING, SessionStatus.ARCHIVED}),
+    SessionStatus.RUNNING: frozenset(
+        {SessionStatus.IDLE, SessionStatus.WAITING, SessionStatus.PAUSED, SessionStatus.ARCHIVED}
+    ),
+    SessionStatus.WAITING: frozenset(
+        {SessionStatus.RUNNING, SessionStatus.IDLE, SessionStatus.ARCHIVED}
+    ),
+    SessionStatus.PAUSED: frozenset(
+        {SessionStatus.IDLE, SessionStatus.RUNNING, SessionStatus.ARCHIVED}
+    ),
     SessionStatus.ARCHIVED: frozenset(),
 }
 
 # ── Approval ──
 # PENDING → APPROVED / REJECTED / EXPIRED
 _APPROVAL_TRANSITIONS: dict[ApprovalStatus, frozenset[ApprovalStatus]] = {
-    ApprovalStatus.PENDING:  frozenset({ApprovalStatus.APPROVED,
-                                        ApprovalStatus.REJECTED,
-                                        ApprovalStatus.EXPIRED}),
+    ApprovalStatus.PENDING: frozenset(
+        {ApprovalStatus.APPROVED, ApprovalStatus.REJECTED, ApprovalStatus.EXPIRED}
+    ),
     ApprovalStatus.APPROVED: frozenset(),
     ApprovalStatus.REJECTED: frozenset(),
-    ApprovalStatus.EXPIRED:  frozenset(),
+    ApprovalStatus.EXPIRED: frozenset(),
 }
 
 # ── Operation ──
 # PENDING → SUCCESS / FAILED / UNKNOWN
 _OPERATION_TRANSITIONS: dict[OperationStatus, frozenset[OperationStatus]] = {
-    OperationStatus.PENDING: frozenset({OperationStatus.SUCCESS,
-                                        OperationStatus.FAILED,
-                                        OperationStatus.UNKNOWN}),
+    OperationStatus.PENDING: frozenset(
+        {OperationStatus.SUCCESS, OperationStatus.FAILED, OperationStatus.UNKNOWN}
+    ),
     OperationStatus.SUCCESS: frozenset(),
-    OperationStatus.FAILED:  frozenset(),
+    OperationStatus.FAILED: frozenset(),
     OperationStatus.UNKNOWN: frozenset(),
 }
 
@@ -120,8 +129,8 @@ _OPERATION_TRANSITIONS: dict[OperationStatus, frozenset[OperationStatus]] = {
 # READY   → DELETED
 _ARTIFACT_TRANSITIONS: dict[ArtifactStatus, frozenset[ArtifactStatus]] = {
     ArtifactStatus.PENDING: frozenset({ArtifactStatus.READY, ArtifactStatus.FAILED}),
-    ArtifactStatus.READY:   frozenset({ArtifactStatus.DELETED}),
-    ArtifactStatus.FAILED:  frozenset(),
+    ArtifactStatus.READY: frozenset({ArtifactStatus.DELETED}),
+    ArtifactStatus.FAILED: frozenset(),
     ArtifactStatus.DELETED: frozenset(),
 }
 
@@ -129,22 +138,21 @@ _ARTIFACT_TRANSITIONS: dict[ArtifactStatus, frozenset[ArtifactStatus]] = {
 # ACTIVE    → SUSPENDED / DELETED
 # SUSPENDED → ACTIVE / DELETED
 _TENANT_TRANSITIONS: dict[TenantStatus, frozenset[TenantStatus]] = {
-    TenantStatus.ACTIVE:    frozenset({TenantStatus.SUSPENDED, TenantStatus.DELETED}),
+    TenantStatus.ACTIVE: frozenset({TenantStatus.SUSPENDED, TenantStatus.DELETED}),
     TenantStatus.SUSPENDED: frozenset({TenantStatus.ACTIVE, TenantStatus.DELETED}),
-    TenantStatus.DELETED:   frozenset(),
+    TenantStatus.DELETED: frozenset(),
 }
 
 # 聚合根类型 → (名称, 转换表)
 _REGISTRY: dict[type, tuple[str, dict]] = {
-    RunStatus:      ("AgentRun",  _RUN_TRANSITIONS),
-    StepStatus:     ("AgentStep", _STEP_TRANSITIONS),
-    TaskStatus:     ("Task",      _TASK_TRANSITIONS),
-    SessionStatus:  ("Session",   _SESSION_TRANSITIONS),
-    ApprovalStatus: ("Approval",  _APPROVAL_TRANSITIONS),
-    OperationStatus:("Operation", _OPERATION_TRANSITIONS),
-
-    ArtifactStatus: ("Artifact",  _ARTIFACT_TRANSITIONS),
-    TenantStatus:   ("Tenant",    _TENANT_TRANSITIONS),
+    RunStatus: ("AgentRun", _RUN_TRANSITIONS),
+    StepStatus: ("AgentStep", _STEP_TRANSITIONS),
+    TaskStatus: ("Task", _TASK_TRANSITIONS),
+    SessionStatus: ("Session", _SESSION_TRANSITIONS),
+    ApprovalStatus: ("Approval", _APPROVAL_TRANSITIONS),
+    OperationStatus: ("Operation", _OPERATION_TRANSITIONS),
+    ArtifactStatus: ("Artifact", _ARTIFACT_TRANSITIONS),
+    TenantStatus: ("Tenant", _TENANT_TRANSITIONS),
 }
 
 

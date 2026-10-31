@@ -234,15 +234,24 @@ async def test_sink_rejects_empty_and_oversized_content(tmp_path: Path) -> None:
 
 def test_sink_factory_requires_tenant_and_uuid_task(tmp_path: Path) -> None:
     factory = LocalArtifactSinkFactory(root=tmp_path, uow_factory=lambda: _UoW(_ArtifactRepo()))
-    assert factory.build(
-        tenant_id="", session_id=None, task_id=str(uuid.uuid4()), run_id=None, step_id=None
-    ) is None
-    assert factory.build(
-        tenant_id="t", session_id=None, task_id="not-a-uuid", run_id=None, step_id=None
-    ) is None
-    assert factory.build(
-        tenant_id="t", session_id=None, task_id=str(uuid.uuid4()), run_id=None, step_id=None
-    ) is not None
+    assert (
+        factory.build(
+            tenant_id="", session_id=None, task_id=str(uuid.uuid4()), run_id=None, step_id=None
+        )
+        is None
+    )
+    assert (
+        factory.build(
+            tenant_id="t", session_id=None, task_id="not-a-uuid", run_id=None, step_id=None
+        )
+        is None
+    )
+    assert (
+        factory.build(
+            tenant_id="t", session_id=None, task_id=str(uuid.uuid4()), run_id=None, step_id=None
+        )
+        is not None
+    )
 
 
 # ── 写入工具 ──────────────────────────────────────────────────────────────
@@ -379,8 +388,13 @@ class _ArtifactUoW:
         return None
 
 
-def _make_artifact(root: Path, *, task_id: uuid.UUID, status: ArtifactStatus = ArtifactStatus.READY,
-                   storage_uri: str | None = None) -> Artifact:
+def _make_artifact(
+    root: Path,
+    *,
+    task_id: uuid.UUID,
+    status: ArtifactStatus = ArtifactStatus.READY,
+    storage_uri: str | None = None,
+) -> Artifact:
     path = root / "tenant" / str(task_id) / "file.md"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("hello", encoding="utf-8")
@@ -451,9 +465,7 @@ async def test_artifact_service_hides_cross_session_access(tmp_path: Path) -> No
     svc = ArtifactApplicationService(uow, storage_root=str(tmp_path))
 
     with pytest.raises(NotFoundError):
-        await svc.read_content(
-            tenant_id="tenant", session_id=session_id, artifact_id=artifact.id
-        )
+        await svc.read_content(tenant_id="tenant", session_id=session_id, artifact_id=artifact.id)
 
 
 # ── 分块写入 ──────────────────────────────────────────────────────────────

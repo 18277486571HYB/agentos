@@ -443,9 +443,7 @@ class TaskLoopRunner:
                 # 单步输出上限：LoopConfig.max_tokens_per_step 是权威值，只有
                 # model_config 显式写了 max_tokens 时才以用户值为准（历史兼容）。
                 # 不写进 Session 配置，避免把运行策略悄悄持久化成模型参数。
-                model_config_value.setdefault(
-                    "max_tokens", loop_config.max_tokens_per_step
-                )
+                model_config_value.setdefault("max_tokens", loop_config.max_tokens_per_step)
                 inference_messages = ctx.message_list
                 # 原生图片只在本次任务的首次推理轮次附带：图片已在首轮进入事件流，
                 # 后续轮次重复发送只会重复计费并挤占上下文。

@@ -12,6 +12,24 @@ import pytest
 import pytest_asyncio
 
 _SCHEMA_PATH = Path(__file__).resolve().parents[2] / "scripts" / "schema.sql"
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+"""schema.sql 是给 psql 用的，含 ``\i <path>`` 元命令；asyncpg 不认识它。
+在测试侧把 include 展开成真实内容，既保持 schema.sql 对 psql 可直接执行，
+又让集成测试能真正建表——否则这里会静默失败成「语法错误」而 CI 又跳过。"""
+
+
+def _expand_psql_includes(sql: str, *, base: Path) -> str:
+    lines: list[str] = []
+    for line in sql.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("\\i "):
+            target = base / stripped[3:].strip()
+            if not target.is_file():
+                raise FileNotFoundError(f"schema.sql 引用的文件不存在：{target}")
+            lines.append(target.read_text(encoding="utf-8"))
+        else:
+            lines.append(line)
+    return "\n".join(lines)
 
 
 @pytest_asyncio.fixture
@@ -41,6 +59,7 @@ async def postgres_pool() -> AsyncIterator[asyncpg.Pool]:
     )
     try:
         schema_sql = await asyncio.to_thread(_SCHEMA_PATH.read_text, encoding="utf-8")
+        schema_sql = _expand_psql_includes(schema_sql, base=_REPO_ROOT)
         async with pool.acquire() as connection:
             await connection.execute(schema_sql)
         yield pool

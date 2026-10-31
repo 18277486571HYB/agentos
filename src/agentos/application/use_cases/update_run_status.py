@@ -11,7 +11,6 @@ from dataclasses import dataclass
 from agentos.application.run_repository import RunNotFoundError, RunRepository
 from agentos.domain.run import AgentRun, RunStatus
 
-
 # 终态一旦设置，不允许再迁移——用于防御性校验
 _TERMINAL_STATUSES: frozenset[RunStatus] = frozenset(
     {RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED}
@@ -22,9 +21,7 @@ class RunAlreadyTerminalError(Exception):
     """尝试修改已处于终态的 AgentRun 时抛出。"""
 
     def __init__(self, run_id: uuid.UUID, current_status: RunStatus) -> None:
-        super().__init__(
-            f"AgentRun {run_id} 已处于终态 {current_status}，不允许再次迁移状态"
-        )
+        super().__init__(f"AgentRun {run_id} 已处于终态 {current_status}，不允许再次迁移状态")
         self.run_id = run_id
         self.current_status = current_status
 
@@ -56,9 +53,7 @@ class UpdateRunStatusUseCase:
     async def execute(self, command: UpdateRunStatusCommand) -> AgentRun:
         """执行状态迁移；终态保护和租户隔离均在此层完成。"""
         # 先查询当前状态，执行终态保护
-        current = await self._repo.get_run(
-            tenant_id=command.tenant_id, run_id=command.run_id
-        )
+        current = await self._repo.get_run(tenant_id=command.tenant_id, run_id=command.run_id)
         if current is None:
             raise RunNotFoundError(command.tenant_id, command.run_id)
         if current.status in _TERMINAL_STATUSES:

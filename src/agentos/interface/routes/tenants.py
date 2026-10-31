@@ -23,9 +23,9 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Annotated, cast
+from typing import Annotated, Any, cast
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from agentos.application.tenant_manager import TenantManager
@@ -237,3 +237,53 @@ async def delete_tenant(
     except TenantAlreadyDeletedError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return _to_response(tenant)
+
+
+@router.get(
+    "/{tenant_id}/export",
+    summary="导出租户数据",
+    description=(
+        "平台管理员专用，只读。返回该租户的会话、任务、产物、审批、工具授权、"
+        "设置与事件。事件数量受服务端上限约束，超出时 `events_truncated=true` "
+        "且 `events_limit` 给出上限——不会假装返回了全集。"
+    ),
+)
+async def export_tenant(
+    tenant_id: str,
+    principal: PlatformPrincipalDep,
+    request: Request,
+) -> dict[str, Any]:
+    manager = _get_manager(request)
+    try:
+        return await manager.export_tenant(tenant_id=_parse_tenant_id(tenant_id))
+    except NotFoundError as exc:
+        raise HTTPException(status_code=404, detail="租户不存在") from exc
+    except ConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.delete(
+    "/{tenant_id}/purge",
+    summary="永久删除租户",
+    description=(
+        "平台管理员专用，**不可恢复**。前置条件：租户必须已软删除（deleted），"
+        "且查询参数 `confirm` 必须等于该租户的 slug。"
+        "配置了分库模板时删除租户专属库，然后删除注册行；"
+        "未配置时只删注册行，响应中 `database_dropped=false` 明确说明库仍存在。"
+    ),
+)
+async def purge_tenant(
+    tenant_id: str,
+    principal: PlatformPrincipalDep,
+    request: Request,
+    confirm: str = Query(..., description="确认串，必须与租户 slug 完全一致"),
+) -> dict[str, Any]:
+    manager = _get_manager(request)
+    try:
+        return await manager.purge_tenant(
+            tenant_id=_parse_tenant_id(tenant_id), confirm_slug=confirm
+        )
+    except NotFoundError as exc:
+        raise HTTPException(status_code=404, detail="租户不存在") from exc
+    except ConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc

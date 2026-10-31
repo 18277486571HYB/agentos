@@ -388,8 +388,7 @@ class ContextEngine:
             return self._merge_events(middle_window, recent_tail)
 
         full_tokens = (
-            self._history_tokens(None, middle_window + recent_tail, legacy_task_ids)
-            + base_tokens
+            self._history_tokens(None, middle_window + recent_tail, legacy_task_ids) + base_tokens
         )
         if full_tokens <= loop_config.context_input_budget_tokens:
             return self._merge_events(middle_window, recent_tail)
@@ -465,9 +464,7 @@ class ContextEngine:
                 correlation_id=f"context-compression:{session_id}:chunk-{index}",
             )
 
-        summary = validate_summary(
-            running or "", max_chars=loop_config.context_summary_max_chars
-        )
+        summary = validate_summary(running or "", max_chars=loop_config.context_summary_max_chars)
         return summary, total_attempts
 
     @staticmethod
@@ -824,8 +821,7 @@ class ContextEngine:
 def _event_tokens(event: AgentEvent, legacy_task_ids: set[uuid.UUID]) -> int:
     message = _event_to_message(
         event,
-        legacy_user=event.event_type == EventType.TASK_CREATED
-        and event.task_id in legacy_task_ids,
+        legacy_user=event.event_type == EventType.TASK_CREATED and event.task_id in legacy_task_ids,
     )
     return message_tokens(message) if message is not None else 0
 

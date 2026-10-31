@@ -99,9 +99,7 @@ class CostReconciler:
         # 多库部署：逐租户库执行扫描+对账；单库模式 provider 为 None。
         if self._scan_uow_factories_provider is not None:
             processed = 0
-            factories: list[Callable[[], UnitOfWork]] = (
-                await self._scan_uow_factories_provider()
-            )
+            factories: list[Callable[[], UnitOfWork]] = await self._scan_uow_factories_provider()
             for uow_factory in factories:
                 try:
                     processed += await self._reconcile_once_in(uow_factory)
@@ -110,9 +108,7 @@ class CostReconciler:
             return processed
         return await self._reconcile_once_in(self._control_uow_factory)
 
-    async def _reconcile_once_in(
-        self, scan_uow_factory: Callable[[], UnitOfWork]
-    ) -> int:
+    async def _reconcile_once_in(self, scan_uow_factory: Callable[[], UnitOfWork]) -> int:
         await self._expire_stale_in(scan_uow_factory)
         items = await self._load_pending_in(scan_uow_factory)
         processed = 0
@@ -130,9 +126,7 @@ class CostReconciler:
                 limit=self._batch_size, window_seconds=self._window_seconds
             )
 
-    async def _expire_stale_in(
-        self, scan_uow_factory: Callable[[], UnitOfWork]
-    ) -> int:
+    async def _expire_stale_in(self, scan_uow_factory: Callable[[], UnitOfWork]) -> int:
         """把窗口外仍无权威费用的调用标记为 llm_cost_unresolved（终态收敛）。"""
         uow = scan_uow_factory()
         async with uow as active:

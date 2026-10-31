@@ -206,9 +206,7 @@ async def handle_http_exception(request: Request, exc: StarletteHTTPException) -
     )
 
 
-async def handle_validation_error(
-    request: Request, exc: RequestValidationError
-) -> JSONResponse:
+async def handle_validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
     """请求体/查询参数不符合 DTO 时返回 422，格式与领域错误一致。
 
     只回第一个错误的定位与原因：调用方需要知道改哪个字段，不需要整棵错误树。

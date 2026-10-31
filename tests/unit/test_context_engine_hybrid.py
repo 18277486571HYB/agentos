@@ -670,9 +670,7 @@ async def test_summary_that_does_not_fit_the_budget_raises() -> None:
             _event(sequence + 1, EventType.MODEL_RESPONSE, payload={"content": f"结论{index}"})
         )
         sequence += 2
-    events.append(
-        _event(sequence, EventType.USER_MESSAGE, payload={"content": "最近一轮" * 5000})
-    )
+    events.append(_event(sequence, EventType.USER_MESSAGE, payload={"content": "最近一轮" * 5000}))
 
     store = _Store(events)
     engine = ContextEngine(store, _Retriever(), _Compressor())

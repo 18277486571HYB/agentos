@@ -91,9 +91,7 @@ class RecoveryScanner:
             except Exception:
                 LOGGER.exception("RecoveryScanner 单库恢复扫描异常，跳过该库")
 
-    async def _recover_stale_in_uow(
-        self, uow_factory: Callable[[], UnitOfWork]
-    ) -> None:
+    async def _recover_stale_in_uow(self, uow_factory: Callable[[], UnitOfWork]) -> None:
         """原子领取过期 Task，并在同一事务中写入恢复消息。"""
         now = datetime.now(UTC)
         claim_until = now + timedelta(seconds=self._recovery_claim_seconds)

@@ -185,3 +185,124 @@ async def test_missing_principal_scopes_skips_scope_check() -> None:
     await _execute(executor, "demo.write")
 
     assert len(endpoint_executor.calls) == 1
+
+
+# ---------------------------------------------------------------------------
+# OS 基座授权的执行边界复核（闸门 3）
+#
+# 注入时过滤只决定「模型看不看得见」；这里验证「即使模型指名，也不能执行」。
+# ---------------------------------------------------------------------------
+
+
+class _ToolAuth:
+    """按预设集合返回可用工具名，模拟 grant_authorized_names.sql 的结果。"""
+
+    def __init__(self, allowed: set[str]) -> None:
+        self._allowed = allowed
+        self.calls: list[tuple[str, str, list[str]]] = []
+
+    async def authorized_names(self, tenant_id: str, user_id: str, names: list[str]) -> set[str]:
+        self.calls.append((tenant_id, user_id, list(names)))
+        return {name for name in names if name in self._allowed}
+
+
+class _UowWithAuth(_Uow):
+    def __init__(self, tools: _Tools, allowed: set[str]) -> None:
+        super().__init__(tools)
+        self.tool_auth = _ToolAuth(allowed)
+
+
+def _authorized_executor(
+    tools: dict[str, Tool], *, allowed: set[str]
+) -> tuple[RuntimeToolExecutor, _EndpointExecutor, _UowWithAuth]:
+    endpoint_executor = _EndpointExecutor()
+    uow = _UowWithAuth(_Tools(tools), allowed)
+    executor = RuntimeToolExecutor(uow_factory=lambda: uow, endpoint_executor=endpoint_executor)
+    return executor, endpoint_executor, uow
+
+
+async def _execute_with_scope(
+    executor: RuntimeToolExecutor,
+    name: str,
+    *,
+    user_id: str | None,
+    session_tool_names: frozenset[str] | None,
+) -> ToolResult:
+    return await executor.execute(
+        _call(name),
+        tenant_id="tenant-a",
+        run_id=str(uuid.uuid4()),
+        step_id=str(uuid.uuid4()),
+        timeout_seconds=5.0,
+        user_id=user_id,
+        session_tool_names=session_tool_names,
+    )
+
+
+@pytest.mark.asyncio
+async def test_tool_outside_session_scope_is_rejected_before_lookup() -> None:
+    """会话配置里没有这个工具 → 直接拒绝，连注册表都不查。"""
+    executor, endpoint_executor, uow = _authorized_executor(
+        {"ops.list_events": _tool(name="ops.list_events", endpoint="inprocess://ops")},
+        allowed={"ops.list_events"},
+    )
+
+    with pytest.raises(ToolAuthorizationError):
+        await _execute_with_scope(
+            executor,
+            "ops.purge",
+            user_id="user-1",
+            session_tool_names=frozenset({"ops.list_events"}),
+        )
+
+    assert endpoint_executor.calls == []
+    assert uow.tool_auth.calls == []
+
+
+@pytest.mark.asyncio
+async def test_tool_revoked_after_injection_is_rejected() -> None:
+    """授权在会话创建后被撤销：模型仍指名也不能执行。"""
+    executor, endpoint_executor, uow = _authorized_executor(
+        {"ops.list_events": _tool(name="ops.list_events", endpoint="inprocess://ops")},
+        allowed=set(),
+    )
+
+    with pytest.raises(ToolAuthorizationError):
+        await _execute_with_scope(
+            executor, "ops.list_events", user_id="user-1", session_tool_names=None
+        )
+
+    assert endpoint_executor.calls == []
+    assert uow.tool_auth.calls == [("tenant-a", "user-1", ["ops.list_events"])]
+
+
+@pytest.mark.asyncio
+async def test_authorized_tool_executes() -> None:
+    executor, endpoint_executor, _ = _authorized_executor(
+        {"ops.list_events": _tool(name="ops.list_events", endpoint="inprocess://ops")},
+        allowed={"ops.list_events"},
+    )
+
+    result = await _execute_with_scope(
+        executor,
+        "ops.list_events",
+        user_id="user-1",
+        session_tool_names=frozenset({"ops.list_events"}),
+    )
+
+    assert result.output == "ok:ops.list_events"
+    assert len(endpoint_executor.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_without_subject_skips_authorization_for_internal_paths() -> None:
+    """不传 user_id 时跳过授权复核（底层排障入口），保持旧装配可用。"""
+    executor, endpoint_executor, uow = _authorized_executor(
+        {"ops.list_events": _tool(name="ops.list_events", endpoint="inprocess://ops")},
+        allowed=set(),
+    )
+
+    await _execute_with_scope(executor, "ops.list_events", user_id=None, session_tool_names=None)
+
+    assert len(endpoint_executor.calls) == 1
+    assert uow.tool_auth.calls == []

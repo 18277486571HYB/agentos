@@ -86,13 +86,9 @@ class PluginService:
         )
 
         async with self._uow_factory() as uow:
-            existing = await uow.plugins.get_by_name_version(
-                manifest_name, version, tenant_id
-            )
+            existing = await uow.plugins.get_by_name_version(manifest_name, version, tenant_id)
             if existing is not None:
-                raise ConflictError(
-                    f"插件 {manifest_name!r} v{version} 已存在"
-                )
+                raise ConflictError(f"插件 {manifest_name!r} v{version} 已存在")
             await uow.plugins.save(plugin)
             await uow.commit()
 

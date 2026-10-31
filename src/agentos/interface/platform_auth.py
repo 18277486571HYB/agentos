@@ -36,10 +36,7 @@ TENANT_HEADER = "X-AgentOS-Tenant"
 
 def is_platform_admin(principal: Principal) -> bool:
     """平台管理员判定：scope 授权或平台哨兵租户身份，二者其一即可。"""
-    return (
-        PLATFORM_MANAGE_SCOPE in principal.scopes
-        or principal.tenant_id == PLATFORM_TENANT_ID
-    )
+    return PLATFORM_MANAGE_SCOPE in principal.scopes or principal.tenant_id == PLATFORM_TENANT_ID
 
 
 async def verify_bearer(request: Request) -> Principal:
@@ -106,9 +103,7 @@ async def require_platform_tenant(request: Request) -> str:
     """
     header_tenant = (request.headers.get(TENANT_HEADER) or "").strip()
     if not header_tenant:
-        raise InvalidTenantHeaderError(
-            "缺少 X-AgentOS-Tenant 请求头：该端点需要显式指定目标租户"
-        )
+        raise InvalidTenantHeaderError("缺少 X-AgentOS-Tenant 请求头：该端点需要显式指定目标租户")
     return header_tenant
 
 

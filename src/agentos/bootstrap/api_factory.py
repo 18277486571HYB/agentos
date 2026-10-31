@@ -159,6 +159,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     """
     config: AppConfig = app.state.config
     pool: asyncpg.Pool | None = None
+    # 未配置数据库时不会创建，但关停路径必须能安全跳过（否则 UnboundLocalError）。
+    tenant_pools = None
     _httpx_client = None
     _es_client = None
     stream_bus = None
@@ -245,9 +247,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         # 改一次要写到每个库，否则各租户看到互相矛盾的 public/internal。
         from agentos.bootstrap.tool_visibility_sync import PlatformToolVisibilitySync
 
-        tool_visibility_sync = PlatformToolVisibilitySync(
-            main_pool=pool, pool_manager=tenant_pools
-        )
+        tool_visibility_sync = PlatformToolVisibilitySync(main_pool=pool, pool_manager=tenant_pools)
 
         (
             context_retriever,
@@ -380,6 +380,11 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         from agentos.application.tenant_status_guard import TenantStatusGuard
 
         tenant_status_guard = TenantStatusGuard(uow_factory=tenant_uow_factory)
+        # 数据导出读租户库（单库部署下回落到主池），只读，不参与事务边界。
+        from agentos.infrastructure.postgres.tenant_export_reader import (
+            TenantDataExportReader,
+        )
+
         tenant_manager = TenantManager(
             uow_factory=tenant_uow_factory,
             provisioner=provisioner,
@@ -395,6 +400,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             ),
             # 暂停/恢复/删除后立即失效入口守卫的缓存。
             status_guard=tenant_status_guard,
+            exporter=TenantDataExportReader(pool_manager=tenant_pools),
         )
         app.state.container = replace(
             app.state.container,
@@ -430,7 +436,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             await metrics_pool.close()
         set_metrics_pool(None)
         try:
-            await tenant_pools.aclose_all()
+            if tenant_pools is not None:
+                await tenant_pools.aclose_all()
         except Exception:
             LOGGER.exception("关闭租户连接池失败")
         if settings_listen_task is not None:
@@ -527,6 +534,9 @@ def create_app(
     app.include_router(tenants_router.router)
     app.include_router(admin_router.router)
     app.include_router(os_permissions_router.router)
+    from agentos.interface.routes import approvals as approvals_router
+
+    app.include_router(approvals_router.router)
 
     app.add_exception_handler(AuthenticationError, handle_authentication_error)  # type: ignore[arg-type]
     app.add_exception_handler(AuthorizationError, handle_authorization_error)  # type: ignore[arg-type]

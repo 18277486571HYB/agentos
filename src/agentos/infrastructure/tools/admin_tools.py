@@ -181,9 +181,7 @@ async def _run_plugins(args: dict[str, Any], ctx: ToolInvocationContext) -> str:
         # PluginRepository 没有分页接口：插件是平台级安装包，量级是个位数到几十，
         # 取全量再在内存里切片，比为此扩一个只有 agent 用的端口更划算。
         plugins = await service.list_plugins(tenant_id=ctx.tenant_id, status=status)
-    return _format_plugins(
-        plugins[offset : offset + limit], offset=offset, total=len(plugins)
-    )
+    return _format_plugins(plugins[offset : offset + limit], offset=offset, total=len(plugins))
 
 
 async def _run_tools(args: dict[str, Any], ctx: ToolInvocationContext) -> str:

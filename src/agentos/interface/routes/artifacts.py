@@ -99,8 +99,7 @@ async def get_artifact_content(
         media_type=artifact.mime_type or "application/octet-stream",
         headers={
             "Content-Disposition": (
-                f'{disposition}; filename="{ascii_name}"; '
-                f"filename*=UTF-8''{encoded_name}"
+                f"{disposition}; filename=\"{ascii_name}\"; filename*=UTF-8''{encoded_name}"
             ),
             "X-Content-Type-Options": "nosniff",
             "Cache-Control": "private, max-age=60",

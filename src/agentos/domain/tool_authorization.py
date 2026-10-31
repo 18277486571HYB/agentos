@@ -18,8 +18,8 @@ from enum import StrEnum
 class ToolGrantAction(StrEnum):
     """写入 os_tool_grant_audit 的变更类型。"""
 
-    GRANT = "grant"            # 授予用户某工具
-    REVOKE = "revoke"          # 撤销用户某工具
+    GRANT = "grant"  # 授予用户某工具
+    REVOKE = "revoke"  # 撤销用户某工具
     VISIBILITY = "visibility"  # 调整工具可见范围（public/internal）
 
 

@@ -87,6 +87,10 @@ class TenantRepository(Protocol):
         """列出全部租户（平台管理控制面用），按 created_at 降序。"""
         ...
 
+    async def delete(self, tenant_id: uuid.UUID) -> bool:
+        """永久删除注册行；返回 False 表示本来就不存在。仅用于永久删除流程。"""
+        ...
+
 
 @runtime_checkable
 class SessionRepository(Protocol):
@@ -291,6 +295,10 @@ class ApprovalRepository(Protocol):
 
     async def list_pending_by_task(self, task_id: uuid.UUID, tenant_id: str) -> list[Approval]: ...
 
+    async def has_approved(self, *, tenant_id: str, task_id: uuid.UUID, tool_name: str) -> bool:
+        """该 Task 上是否存在「已批准且未过期」的对 tool_name 的审批。"""
+        ...
+
 
 @runtime_checkable
 class ArtifactRepository(Protocol):
@@ -490,15 +498,11 @@ class ToolAuthorizationRepository(Protocol):
         """撤销授权；返回 True 表示确实存在并被删除。"""
         ...
 
-    async def authorized_names(
-        self, tenant_id: str, user_id: str, names: list[str]
-    ) -> set[str]:
+    async def authorized_names(self, tenant_id: str, user_id: str, names: list[str]) -> set[str]:
         """按默认拒绝的判定公式，返回 names 中该用户确实可用的工具名。"""
         ...
 
-    async def set_visibility(
-        self, tenant_id: str, name: str, visibility: ToolVisibility
-    ) -> int:
+    async def set_visibility(self, tenant_id: str, name: str, visibility: ToolVisibility) -> int:
         """改写某工具名在租户下的可见范围；返回受影响行数。"""
         ...
 

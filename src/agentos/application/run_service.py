@@ -9,7 +9,6 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass, field
 from typing import Any
 
 from agentos.application.run_repository import RunRepository

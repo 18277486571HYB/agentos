@@ -80,11 +80,15 @@ def test_principal_machine_flag() -> None:
 
 def test_platform_permission_allow_deny() -> None:
     allow = PlatformPermission(
-        code="agentos.run.create", app_id="agentos", group_name="run",
+        code="agentos.run.create",
+        app_id="agentos",
+        group_name="run",
         effect=PermissionEffect.ALLOW,
     )
     deny = PlatformPermission(
-        code="agentos.run.delete", app_id="agentos", group_name="run",
+        code="agentos.run.delete",
+        app_id="agentos",
+        group_name="run",
         effect=PermissionEffect.DENY,
     )
     assert allow.effect == PermissionEffect.ALLOW
@@ -268,10 +272,18 @@ def test_tenant_context_factory_whitespace_tenant_id_fails() -> None:
 def test_parse_permissions_normal() -> None:
     data = {
         "items": [
-            {"code": "agentos.run.create", "app_id": "agentos",
-             "group_name": "run", "effect": "allow"},
-            {"code": "agentos.run.delete", "app_id": "agentos",
-             "group_name": "run", "effect": "deny"},
+            {
+                "code": "agentos.run.create",
+                "app_id": "agentos",
+                "group_name": "run",
+                "effect": "allow",
+            },
+            {
+                "code": "agentos.run.delete",
+                "app_id": "agentos",
+                "group_name": "run",
+                "effect": "deny",
+            },
         ]
     }
     perms = _parse_permissions(data)

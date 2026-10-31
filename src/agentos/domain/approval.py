@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
@@ -25,10 +25,10 @@ class ApprovalStatus(StrEnum):
         PENDING → EXPIRED  : 超过截止时间未处理（系统驱动）
     """
 
-    PENDING = "pending"     # 等待人工决策
-    APPROVED = "approved"   # 已批准，终态
-    REJECTED = "rejected"   # 已拒绝，终态
-    EXPIRED = "expired"     # 已过期，终态
+    PENDING = "pending"  # 等待人工决策
+    APPROVED = "approved"  # 已批准，终态
+    REJECTED = "rejected"  # 已拒绝，终态
+    EXPIRED = "expired"  # 已过期，终态
 
 
 _TERMINAL_APPROVAL_STATUSES: frozenset[ApprovalStatus] = frozenset(
@@ -48,12 +48,12 @@ class Approval:
     tenant_id: str
     task_id: uuid.UUID
     run_id: uuid.UUID
-    step_id: uuid.UUID | None      # 关联的 Step；无对应 Step 时为 None
-    prompt: str                    # 提交给人工审批者的提示内容（不含 Secret）
+    step_id: uuid.UUID | None  # 关联的 Step；无对应 Step 时为 None
+    prompt: str  # 提交给人工审批者的提示内容（不含 Secret）
     status: ApprovalStatus
-    expires_at: datetime           # 超过此时间未处理则自动 EXPIRED
-    decided_by: str | None         # 决策人 user_id；PENDING 时为 None
-    decision_reason: str | None    # 决策理由；可为空字符串
+    expires_at: datetime  # 超过此时间未处理则自动 EXPIRED
+    decided_by: str | None  # 决策人 user_id；PENDING 时为 None
+    decision_reason: str | None  # 决策理由；可为空字符串
     metadata: dict[str, Any]
     created_at: datetime
     updated_at: datetime
@@ -101,7 +101,9 @@ class Approval:
     def expire(self) -> Approval:
         """将审批迁移为 EXPIRED（系统驱动）；已是终态时抛出 ApprovalAlreadyTerminalError。"""
         self._assert_not_terminal()
-        return self._with_decision(ApprovalStatus.EXPIRED, decided_by=None, reason="超过截止时间未处理")
+        return self._with_decision(
+            ApprovalStatus.EXPIRED, decided_by=None, reason="超过截止时间未处理"
+        )
 
     def _with_decision(
         self,

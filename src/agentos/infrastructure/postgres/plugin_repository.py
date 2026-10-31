@@ -46,7 +46,11 @@ def _row_to_plugin(row: asyncpg.Record) -> Plugin:
         manifest_hash=str(row["manifest_hash"]),
         tool_definitions=tuple(_tool_definitions(row)),
     )
-    metadata = json.loads(row["metadata"]) if isinstance(row["metadata"], str) else dict(row["metadata"] or {})
+    metadata = (
+        json.loads(row["metadata"])
+        if isinstance(row["metadata"], str)
+        else dict(row["metadata"] or {})
+    )
     created_at = row["created_at"]
     updated_at = row["updated_at"]
     if created_at.tzinfo is None:

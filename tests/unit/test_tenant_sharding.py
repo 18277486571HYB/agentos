@@ -56,7 +56,9 @@ def test_business_tenant_not_short_circuited() -> None:
     manager._get_or_create = _fake_create  # type: ignore[assignment]
     resolved = asyncio.run(manager.pool_for("chatmov-primary"))
     assert resolved is not main_pool
-    assert seen and seen[0].startswith("chatmov-primary|postgresql://u:p@h:5432/agentos_chatmov-primary")
+    assert seen and seen[0].startswith(
+        "chatmov-primary|postgresql://u:p@h:5432/agentos_chatmov-primary"
+    )
 
 
 def test_metrics_fanout_sums_each_pool_once() -> None:
@@ -77,9 +79,7 @@ def test_metrics_fanout_sums_each_pool_once() -> None:
         metrics_runtime.set_metrics_pools_provider(None)
 
     assert rows is not None
-    completed = [
-        r for r in rows if r["metric"] == "tasks_by_status" and r["label"] == "completed"
-    ]
+    completed = [r for r in rows if r["metric"] == "tasks_by_status" and r["label"] == "completed"]
     assert len(completed) == 1
     assert completed[0]["value"] == 6
 

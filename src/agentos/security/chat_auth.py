@@ -16,7 +16,6 @@ import httpx
 
 from agentos.security.ports import (
     AuthorizationError,
-    PermissionChecker,
     PermissionEffect,
     PlatformPermission,
     Principal,
@@ -64,8 +63,7 @@ class ChatAuthPermissionChecker:
         try:
             perms = await self._fetch_permissions(principal)
             return any(
-                p.code == permission_code and p.effect == PermissionEffect.ALLOW
-                for p in perms
+                p.code == permission_code and p.effect == PermissionEffect.ALLOW for p in perms
             )
         except Exception:
             LOGGER.warning(
@@ -135,9 +133,7 @@ def _parse_permissions(data: Any) -> list[PlatformPermission]:
         app_id = item.get("app_id", "")
         group_name = item.get("group_name", "")
         raw_effect = item.get("effect", "allow")
-        effect = (
-            PermissionEffect.ALLOW if raw_effect == "allow" else PermissionEffect.DENY
-        )
+        effect = PermissionEffect.ALLOW if raw_effect == "allow" else PermissionEffect.DENY
         if code and app_id:
             result.append(
                 PlatformPermission(

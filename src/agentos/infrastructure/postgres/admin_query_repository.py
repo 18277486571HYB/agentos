@@ -86,16 +86,12 @@ class PostgresAdminQueryRepository:
         limit: int = 50,
         offset: int = 0,
     ) -> AdminPageView[AdminTaskSummary]:
-        rows = await self._conn.fetch(
-            _SQL_TASK_LIST, tenant_id, status, session_id, limit, offset
-        )
+        rows = await self._conn.fetch(_SQL_TASK_LIST, tenant_id, status, session_id, limit, offset)
         items = [
             AdminTaskSummary(
                 id=uuid.UUID(str(row["id"])),
                 session_id=uuid.UUID(str(row["session_id"])),
-                agent_run_id=(
-                    uuid.UUID(str(row["agent_run_id"])) if row["agent_run_id"] else None
-                ),
+                agent_run_id=(uuid.UUID(str(row["agent_run_id"])) if row["agent_run_id"] else None),
                 status=str(row["status"]),
                 input_preview=row["input_preview"],
                 output_preview=row["output_preview"],
@@ -117,9 +113,7 @@ class PostgresAdminQueryRepository:
         limit: int = 50,
         offset: int = 0,
     ) -> AdminPageView[AdminRunSummary]:
-        rows = await self._conn.fetch(
-            _SQL_RUN_LIST, tenant_id, status, session_id, limit, offset
-        )
+        rows = await self._conn.fetch(_SQL_RUN_LIST, tenant_id, status, session_id, limit, offset)
         items = [
             AdminRunSummary(
                 id=uuid.UUID(str(row["id"])),

@@ -24,10 +24,10 @@ class PluginStatus(StrEnum):
     """Plugin 生命周期状态。"""
 
     PENDING_REVIEW = "pending_review"  # 等待平台审核（保留兼容，新流程不使用）
-    ACTIVE = "active"                  # 已上传，等待安装
-    INSTALLED = "installed"            # 已安装，工具可被 Agent 调用
-    DEPRECATED = "deprecated"          # 废弃中，新安装拒绝
-    DISABLED = "disabled"              # 禁用终态，所有安装和调用均拒绝
+    ACTIVE = "active"  # 已上传，等待安装
+    INSTALLED = "installed"  # 已安装，工具可被 Agent 调用
+    DEPRECATED = "deprecated"  # 废弃中，新安装拒绝
+    DISABLED = "disabled"  # 禁用终态，所有安装和调用均拒绝
 
 
 class SkillStatus(StrEnum):
@@ -50,14 +50,14 @@ class PluginManifest:
     老插件 ``tool_definitions`` 为空，安装时退化为「无参数 schema」的旧行为。
     """
 
-    name: str                         # Plugin 唯一标识符（反向域名格式，如 com.chatmov.video）
-    display_name: str                  # 显示名称
-    version: str                       # 语义版本号
-    description: str                   # 功能描述
-    tools: list[str]                   # 此 Plugin 提供的工具名称列表
-    required_scopes: list[str]         # 需要的权限范围
-    entry_endpoint: str                # gRPC/HTTP 运行时端点
-    manifest_hash: str                 # SHA-256 内容摘要，发布后不可修改
+    name: str  # Plugin 唯一标识符（反向域名格式，如 com.chatmov.video）
+    display_name: str  # 显示名称
+    version: str  # 语义版本号
+    description: str  # 功能描述
+    tools: list[str]  # 此 Plugin 提供的工具名称列表
+    required_scopes: list[str]  # 需要的权限范围
+    entry_endpoint: str  # gRPC/HTTP 运行时端点
+    manifest_hash: str  # SHA-256 内容摘要，发布后不可修改
     schema_version: int = 1
     tool_definitions: tuple[dict[str, Any], ...] = ()  # 每个工具的完整定义
 
@@ -67,10 +67,10 @@ class Plugin:
     """Platform Plugin 实体：可安装到 Agent 的能力扩展包。"""
 
     id: uuid.UUID
-    tenant_id: str           # "__platform__" 表示平台内置插件
+    tenant_id: str  # "__platform__" 表示平台内置插件
     manifest: PluginManifest
     status: PluginStatus
-    signed_by: str | None    # 发布者签名标识，未签名时为 None
+    signed_by: str | None  # 发布者签名标识，未签名时为 None
     metadata: dict[str, Any]
     created_at: datetime
     updated_at: datetime
@@ -188,11 +188,11 @@ class Skill:
 
     id: uuid.UUID
     tenant_id: str
-    name: str             # Skill 标识符
+    name: str  # Skill 标识符
     display_name: str
     description: str
-    instructions: str     # 注入 Agent 系统提示词的内容
-    tool_names: tuple[str, ...]   # 此 Skill 激活的工具列表
+    instructions: str  # 注入 Agent 系统提示词的内容
+    tool_names: tuple[str, ...]  # 此 Skill 激活的工具列表
     version: str
     status: SkillStatus
     metadata: dict[str, Any]

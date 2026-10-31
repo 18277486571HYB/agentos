@@ -32,6 +32,7 @@ router = APIRouter(prefix="/v1/tools", tags=["工具"])
 
 # ── 认证依赖 ─────────────────────────────────────────────────────────────
 
+
 async def get_principal(request: Request) -> Principal:
     """认证并绑定本请求的租户作用域。
 
@@ -81,6 +82,7 @@ def _bound_tenant_id(principal: Principal) -> str:
 
 # ── DTO ──────────────────────────────────────────────────────────────────
 
+
 class ToolResponse(BaseModel):
     id: uuid.UUID = Field(..., description="工具唯一标识")
     name: str = Field(..., description="工具名称，模型调用时使用")
@@ -92,13 +94,9 @@ class ToolResponse(BaseModel):
     risk_level: str = Field(..., description="风险等级")
     runtime_endpoint: str = Field(..., description="执行端点")
     owner_tenant_id: str = Field(..., description="工具归属租户；内置工具为 __platform__")
-    visibility: str = Field(
-        ..., description="可见范围：public（全体可用）/ internal（需逐个授权）"
-    )
+    visibility: str = Field(..., description="可见范围：public（全体可用）/ internal（需逐个授权）")
     input_schema: dict[str, Any] = Field(default_factory=dict, description="入参 JSON Schema")
-    required_scopes: list[str] = Field(
-        default_factory=list, description="调用所需权限（插件声明）"
-    )
+    required_scopes: list[str] = Field(default_factory=list, description="调用所需权限（插件声明）")
     available: bool = Field(..., description="当前是否可被调用（status=active）")
     created_at: str = Field(..., description="创建时间（UTC）")
     updated_at: str = Field(..., description="最后更新时间（UTC）")
@@ -164,6 +162,7 @@ def _parse_status(raw: str | None) -> ToolStatus | None:
 
 
 # ── 路由 ──────────────────────────────────────────────────────────────────
+
 
 @router.get("", response_model=ToolPageResponse)
 async def list_tools(

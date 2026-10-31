@@ -53,9 +53,7 @@ def validate_summary(text: str, *, max_chars: int) -> str:
     if not summary:
         raise ContextSummaryFormatError("摘要为空")
     if len(summary) > max_chars:
-        raise ContextSummaryFormatError(
-            f"摘要超长：{len(summary)} 字符，上限 {max_chars} 字符"
-        )
+        raise ContextSummaryFormatError(f"摘要超长：{len(summary)} 字符，上限 {max_chars} 字符")
     if "```" in summary:
         raise ContextSummaryFormatError("摘要包含代码围栏")
     for line in summary.splitlines():

@@ -131,9 +131,7 @@ async def run_worker(config: AppConfig) -> None:
         # 单库兼容模式下 pool_for 恒返回主池,行为不变。
         from agentos.bootstrap.tenant_routing import build_tenant_pool_manager
 
-        tenant_pools = build_tenant_pool_manager(
-            config, main_pool=pool, control_pool=control_pool
-        )
+        tenant_pools = build_tenant_pool_manager(config, main_pool=pool, control_pool=control_pool)
 
         def _uow_factory() -> PostgresUnitOfWork:
             if pool is None:  # pragma: no cover - 仅防止错误装配
@@ -327,9 +325,7 @@ async def run_worker(config: AppConfig) -> None:
                 asyncio.create_task(cost_reconciler.run_forever(), name="cost-reconciler")
             )
         background_tasks.append(
-            asyncio.create_task(
-                partition_maintenance.run_forever(), name="partition-maintenance"
-            )
+            asyncio.create_task(partition_maintenance.run_forever(), name="partition-maintenance")
         )
         if index_consumer is not None:
             background_tasks.append(
@@ -483,9 +479,7 @@ def _build_cost_reconciler(
     typed_uow_factory: Callable[[], UnitOfWork],
     http_client: Any,
     control_uow_factory: Callable[[], UnitOfWork] | None = None,
-    scan_uow_factories_provider: Callable[
-        [], Awaitable[list[Callable[[], UnitOfWork]]]
-    ]
+    scan_uow_factories_provider: Callable[[], Awaitable[list[Callable[[], UnitOfWork]]]]
     | None = None,
 ) -> CostReconciler | None:
     """按配置装配成本对账任务；未配置 PAT 时返回 None（关闭对账）。"""
@@ -592,9 +586,16 @@ def _build_tool_executor(
         ),
         inprocess_executor=inprocess_executor,
     )
+    # 策略检查与配额：策略引擎判定工具可用性 / 配额 / 高风险审批；
+    # 配额默认值为 0（不限制），配置后才真正生效。
+    from agentos.application.policy_engine import PolicyEngine
+    from agentos.application.quota_service import QuotaService
+
     return RuntimeToolExecutor(
         uow_factory=uow_factory,
         endpoint_executor=endpoint_executor,
+        policy_engine=PolicyEngine(),
+        quota_service=QuotaService(uow_factory),
     )
 
 

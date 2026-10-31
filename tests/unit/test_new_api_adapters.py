@@ -418,9 +418,7 @@ async def test_new_api_context_compressor_uses_chat_completion() -> None:
         return httpx.Response(
             200,
             json={
-                "choices": [
-                    {"message": {"content": _VALID_SUMMARY}, "finish_reason": "stop"}
-                ],
+                "choices": [{"message": {"content": _VALID_SUMMARY}, "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 15, "completion_tokens": 6, "total_tokens": 21},
             },
             request=request,
@@ -534,9 +532,7 @@ async def test_context_compressor_rejects_summary_missing_sections() -> None:
     http_client, client = _client(httpx.MockTransport(handler))
     try:
         with pytest.raises(ContextCompressorError, match="缺少分节"):
-            await NewApiContextCompressor(
-                client, model="compress-v1", max_attempts=1
-            ).compress(
+            await NewApiContextCompressor(client, model="compress-v1", max_attempts=1).compress(
                 [ModelMessage(role=MessageRole.USER, content="history")],
                 tenant_id="tenant-1",
                 max_chars=2000,
@@ -588,9 +584,7 @@ async def test_new_api_capability_errors_are_sanitized() -> None:
                 "query", ["candidate"], top_k=1
             )
         with pytest.raises(ContextCompressorError, match="摘要请求失败"):
-            await NewApiContextCompressor(
-                client, model="compress-v1", max_attempts=1
-            ).compress(
+            await NewApiContextCompressor(client, model="compress-v1", max_attempts=1).compress(
                 [],
                 tenant_id="tenant-1",
                 max_chars=2000,

@@ -30,9 +30,7 @@ class _FakeToolAuth:
         self._allowed = allowed
         self.calls: list[tuple[str, str, list[str]]] = []
 
-    async def authorized_names(
-        self, tenant_id: str, user_id: str, names: list[str]
-    ) -> set[str]:
+    async def authorized_names(self, tenant_id: str, user_id: str, names: list[str]) -> set[str]:
         self.calls.append((tenant_id, user_id, list(names)))
         return {name for name in names if name in self._allowed}
 

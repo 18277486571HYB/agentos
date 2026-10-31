@@ -12,7 +12,9 @@
   uv run python scripts/migrate.py status  [--dsn ...]   # 查看已应用/待应用版本
   uv run python scripts/migrate.py upgrade [--dsn ...]   # 应用所有待应用迁移
   uv run python scripts/migrate.py baseline [--dsn ...]  # 把既有库标记为基线
-                                                        # （默认 0006，--version 指定）
+                                                        # 默认 latest：刚跑完
+                                                        # schema.sql 的库就是全部
+                                                        # 已知版本；旧库用 --version
 
 --dsn 缺省读 AGENTOS_DATABASE_URL 环境变量（.env 由调用方或 dotenv 提供）。
 
@@ -216,6 +218,9 @@ async def cmd_baseline(dsn: str, *, version: str) -> int:
     try:
         migrations = discover_migrations()
         known = {v for v, _, _ in migrations}
+        if version == "latest":
+            # schema.sql 建的库已经是全部 DDL 的合并结果，基线就是最新版本。
+            version = max(known)
         if version not in known:
             raise MigrationError(f"未知版本：{version}（versions/ 目录中不存在）")
         await conn.execute(_CREATE_VERSION_TABLE)
@@ -242,7 +247,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="AgentOS Schema 版本化迁移工具")
     parser.add_argument("command", choices=["status", "upgrade", "baseline"])
     parser.add_argument("--dsn", default="", help="PostgreSQL DSN；缺省读 AGENTOS_DATABASE_URL")
-    parser.add_argument("--version", default="0006", help="baseline 的目标版本（默认 0006）")
+    parser.add_argument(
+        "--version",
+        default="latest",
+        help="baseline 的目标版本（默认 latest = 全部已知版本，适用于刚跑完 schema.sql 的新库）",
+    )
     parser.add_argument(
         "--all-tenants",
         action="store_true",

@@ -499,16 +499,12 @@ async def _ensure_plugin_tools_declared(
         tools=tool_names,
         manifest_hash=hashlib.sha256(manifest_data).hexdigest(),
     )
-    await uow.plugins.save(
-        replace(plugin, manifest=manifest, updated_at=datetime.now(UTC))
-    )
+    await uow.plugins.save(replace(plugin, manifest=manifest, updated_at=datetime.now(UTC)))
     added = sorted(set(tool_names) - set(declared))
     LOGGER.info("内置插件工具声明已同步：%s，新增 %s", plugin_def["name"], added)
 
 
-async def _ensure_tools_registered(
-    uow: UnitOfWork, plugin_def: dict, version: str
-) -> None:
+async def _ensure_tools_registered(uow: UnitOfWork, plugin_def: dict, version: str) -> None:
     """将插件内每个工具写入 tool_registry（幂等 upsert，schema 变化时更新）。
 
     用 ``get_any_by_name`` 而非 ``get_by_name``：后者只查 ACTIVE，租户下线某个

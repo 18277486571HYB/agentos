@@ -12,7 +12,6 @@ from dataclasses import dataclass
 
 from agentos.security.ports import (
     AuthenticationError,
-    PermissionChecker,
     Principal,
     TenantContext,
     TokenVerifier,
@@ -65,9 +64,7 @@ def extract_bearer_token(authorization_header: str | None) -> str:
         raise AuthenticationError("缺少 Authorization 请求头")
     scheme, _, credential = authorization_header.partition(" ")
     if scheme.lower() != "bearer" or not credential.strip():
-        raise AuthenticationError(
-            "Authorization 头格式无效，期望格式：Bearer <token>"
-        )
+        raise AuthenticationError("Authorization 头格式无效，期望格式：Bearer <token>")
     return credential.strip()
 
 
@@ -82,9 +79,7 @@ class AuthContextDep:
     def require(state_auth: object | None) -> AuthContext:
         """取出 AuthContext；未建立（中间件未运行）时 fail closed。"""
         if not isinstance(state_auth, AuthContext):
-            raise AuthenticationError(
-                "AuthContext 未建立，请确认认证中间件已正确加载"
-            )
+            raise AuthenticationError("AuthContext 未建立，请确认认证中间件已正确加载")
         return state_auth
 
     @staticmethod
@@ -99,6 +94,5 @@ class AuthContextDep:
         """
         if permission_code not in auth_context.principal.scopes:
             from agentos.security.ports import AuthorizationError
-            raise AuthorizationError(
-                f"权限不足：缺少 {permission_code!r}，无法执行此操作"
-            )
+
+            raise AuthorizationError(f"权限不足：缺少 {permission_code!r}，无法执行此操作")

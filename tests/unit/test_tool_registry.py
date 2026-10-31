@@ -294,9 +294,7 @@ async def test_service_filters_by_plugin_declaration() -> None:
         "document.write_pdf",
     }
 
-    page = await service.list_tools(
-        tenant_id="tenant-a", plugin="com.chatmov.builtin.document"
-    )
+    page = await service.list_tools(tenant_id="tenant-a", plugin="com.chatmov.builtin.document")
     assert {t.name for t in page.items} == {"document.read_text", "document.write_pdf"}
     assert page.total == 2
 

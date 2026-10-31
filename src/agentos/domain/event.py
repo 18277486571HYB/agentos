@@ -39,7 +39,7 @@ class EventType(StrEnum):
     RUN_COMPLETED = "run_completed"
     RUN_FAILED = "run_failed"
     RUN_CANCELLED = "run_cancelled"
-    RUN_RECOVERED = "run_recovered"     # 从崩溃或租约丢失中恢复
+    RUN_RECOVERED = "run_recovered"  # 从崩溃或租约丢失中恢复
 
     # ── Step 生命周期 ─────────────────────────────────────────────────────
     STEP_STARTED = "step_started"
@@ -108,13 +108,13 @@ class AgentEvent:
     id: uuid.UUID
     tenant_id: str
     session_id: uuid.UUID
-    task_id: uuid.UUID | None          # SESSION_CREATED 等不属于特定 Task 的事件可为 None
+    task_id: uuid.UUID | None  # SESSION_CREATED 等不属于特定 Task 的事件可为 None
     event_type: EventType
-    payload: dict[str, Any]            # 结构由 event_type 决定，消费方按版本解析
-    schema_version: int                # payload 格式版本号，当前为 1
-    sequence: int | None               # session 事件流中的单调序号；None 表示尚未写入
-    step_index: int | None             # AgentLoop 步骤编号；非 Loop 事件为 None
-    correlation_id: str | None         # 关联 ID；将 TOOL_CALL 与 TOOL_RESULT 配对
+    payload: dict[str, Any]  # 结构由 event_type 决定，消费方按版本解析
+    schema_version: int  # payload 格式版本号，当前为 1
+    sequence: int | None  # session 事件流中的单调序号；None 表示尚未写入
+    step_index: int | None  # AgentLoop 步骤编号；非 Loop 事件为 None
+    correlation_id: str | None  # 关联 ID；将 TOOL_CALL 与 TOOL_RESULT 配对
     occurred_at: datetime
 
     @classmethod

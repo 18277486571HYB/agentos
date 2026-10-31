@@ -449,7 +449,8 @@ CREATE INDEX IF NOT EXISTS idx_agent_settings_audit_tenant_key
     ON agent_settings_audit (tenant_id, key, changed_at DESC);
 
 -- ── schema_migrations 版本表 ────────────────────────────────────────────────
--- 由 scripts/migrate.py 管理；冷启动建库即记录到基线版本（见文件末尾）。
+-- 由 scripts/migrate.py 管理。本脚本只建表、不写版本行：建完库后执行
+-- `python scripts/migrate.py baseline`（默认 latest）把全部已知版本记为已应用。
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version     TEXT PRIMARY KEY,
     name        TEXT NOT NULL,

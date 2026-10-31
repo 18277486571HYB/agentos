@@ -19,7 +19,7 @@ class TenantStatus(StrEnum):
 
     ACTIVE = "active"
     SUSPENDED = "suspended"  # 暂停，可恢复
-    DELETED = "deleted"      # 软删除终态，不可恢复
+    DELETED = "deleted"  # 软删除终态，不可恢复
 
 
 _TERMINAL_TENANT_STATUSES: frozenset[TenantStatus] = frozenset({TenantStatus.DELETED})
@@ -36,8 +36,8 @@ class Tenant:
     """
 
     id: uuid.UUID
-    slug: str           # URL 安全的唯一短标识，如 "acme-corp"
-    name: str           # 显示名称
+    slug: str  # URL 安全的唯一短标识，如 "acme-corp"
+    name: str  # 显示名称
     status: TenantStatus
     created_at: datetime
     updated_at: datetime

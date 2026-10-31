@@ -28,16 +28,14 @@ class SessionStatus(StrEnum):
         *         → ARCHIVED  : 归档终态，不可恢复
     """
 
-    IDLE = "idle"           # 空闲，等待新任务
-    RUNNING = "running"     # 正在执行任务
-    WAITING = "waiting"     # 等待用户确认或外部输入
-    PAUSED = "paused"       # 用户主动暂停
-    ARCHIVED = "archived"   # 归档终态
+    IDLE = "idle"  # 空闲，等待新任务
+    RUNNING = "running"  # 正在执行任务
+    WAITING = "waiting"  # 等待用户确认或外部输入
+    PAUSED = "paused"  # 用户主动暂停
+    ARCHIVED = "archived"  # 归档终态
 
 
-_TERMINAL_SESSION_STATUSES: frozenset[SessionStatus] = frozenset(
-    {SessionStatus.ARCHIVED}
-)
+_TERMINAL_SESSION_STATUSES: frozenset[SessionStatus] = frozenset({SessionStatus.ARCHIVED})
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,8 +50,8 @@ class Session:
     id: uuid.UUID
     tenant_id: str
     config: dict[str, Any]
-    user_id: str                 # 创建此 Session 的用户标识
-    title: str                   # 会话标题，可由用户或 Agent 设置
+    user_id: str  # 创建此 Session 的用户标识
+    title: str  # 会话标题，可由用户或 Agent 设置
     status: SessionStatus
     metadata: dict[str, Any]
     created_at: datetime

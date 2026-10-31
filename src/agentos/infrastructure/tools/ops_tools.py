@@ -185,8 +185,7 @@ OPS_TOOLS: list[dict[str, Any]] = [
                 "since": {
                     "type": "string",
                     "description": (
-                        "统计起点：ISO 8601、纯日期或相对窗口（2h / 1d / 7d），"
-                        "默认最近 24 小时"
+                        "统计起点：ISO 8601、纯日期或相对窗口（2h / 1d / 7d），默认最近 24 小时"
                     ),
                 },
                 "model_limit": {

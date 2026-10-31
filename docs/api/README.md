@@ -49,14 +49,16 @@
 
 ### GET /health
 
-健康检查，供负载均衡和 K8s 存活探针使用，无需认证。
+健康检查，供负载均衡和 K8s 存活探针使用，无需认证。不探测数据库 / 队列 / 检索等外部依赖——它只回答「进程还活着」。
 
 **响应示例（200）**
 
 ```json
 {
   "status": "ok",
-  "version": "0.1.0"
+  "service_name": "agentos",
+  "environment": "local",
+  "checked_at": "2026-10-31T09:00:00Z"
 }
 ```
 
@@ -492,7 +494,7 @@ tenants 注册表在控制库；分库部署下这些端点始终作用于控制
 
 | 字段 | 类型 | 必填 | 说明 |
 |------|------|------|------|
-| `slug` | string | 是 | 租户短标识，全局唯一，1~128 字符 |
+| `slug` | string | 是 | 租户短标识，全局唯一，1~64 字符 |
 | `name` | string | 是 | 显示名称，1~256 字符 |
 
 配置了租户分库模板（`AGENTOS_TENANT_DATABASE_URL_TEMPLATE`）时：先经 TenantProvisioner 建库并初始化 schema，再把 DSN 写入注册表；供给失败则中止，不留半成品注册行。未配置模板（单库模式）时仅写注册表（`dsn` 为空）。
@@ -514,6 +516,58 @@ tenants 注册表在控制库；分库部署下这些端点始终作用于控制
 #### DELETE /v1/tenants/{id} — 软删除租户
 
 状态迁移到 `deleted`（软删除终态，数据保留供审计，不可恢复）；对已 `deleted` 的租户再删 → 409。**响应（200）**：租户结构。
+
+#### GET /v1/tenants/{id}/export — 导出租户数据（0.28.0 新增）
+
+平台管理员专用，**只读**。返回该租户的业务数据快照：
+
+```json
+{
+  "tenant": { "id": "...", "slug": "acme", "name": "Acme", "status": "active" },
+  "generated_at": "2026-10-31T09:00:00Z",
+  "counts": { "sessions": 6, "tasks": 3, "events": 7, "artifacts": 0,
+              "approvals": 0, "tool_grants": 0, "usage_records": 1 },
+  "rows": { "sessions": [...], "tasks": [...], "artifacts": [...],
+            "approvals": [...], "tool_grants": [...], "settings": [...] },
+  "events": [...],
+  "events_truncated": false,
+  "events_limit": 10000
+}
+```
+
+`counts` 是真实总数；`events` 受服务端上限约束，超出时 `events_truncated=true`——**不会假装返回了全集**，需要完整事件时按 `occurred_at` 分批另行拉取（`GET /v1/sessions/{id}/events/history`）。
+
+| HTTP | 触发条件 |
+|---|---|
+| 200 | 导出成功 |
+| 404 | 租户不存在 |
+| 409 | 未配置租户库路由，无法读取该租户数据 |
+
+#### DELETE /v1/tenants/{id}/purge — 永久删除租户（0.28.0 新增）
+
+平台管理员专用，**不可恢复**。三重前置条件缺一不可：
+
+1. 租户必须已软删除（`DELETE /v1/tenants/{id}`），否则 409；
+2. 查询参数 `confirm` 必须等于该租户的 `slug`，否则 409；
+3. 配置了分库模板才会删库；未配置时只删注册行。
+
+```json
+{ "tenant_id": "...", "slug": "acme", "database_dropped": true, "registry_row_deleted": true }
+```
+
+`database_dropped=false` 明确表示「注册行已删，但租户库仍然存在」，运维需自行清理，不要误以为数据已消失。
+
+### 租户状态对业务接口的影响（0.28.0 起真正生效）
+
+`POST /v1/tenants/{id}/suspend` 之前只是改状态、不拦截请求；现在会话、任务、运行、产物、设置、审批等业务接口在入口校验租户状态：
+
+| 租户状态 | 业务接口 | 平台管理接口 |
+|---|---|---|
+| `active` | 正常 | 正常 |
+| `suspended` | 403 `FORBIDDEN`（「租户当前不可用」） | 正常（否则无法恢复） |
+| `deleted` | 403 `FORBIDDEN` | 正常（供 purge / 查询） |
+
+注册表里没有该租户行时按可用处理（单库部署与历史库没有注册行，没有「被暂停」的事实）。状态变更后本进程立即生效，多副本下其它进程最多有 30 秒 TTL 窗口。
 
 ### 数据监控摘要
 
@@ -819,6 +873,7 @@ my-plugin.zip
       "risk_level": "low",
       "runtime_endpoint": "inprocess://document",
       "owner_tenant_id": "__platform__",
+      "visibility": "public",
       "input_schema": {"type": "object", "properties": {"text": {"type": "string"}}},
       "required_scopes": [],
       "available": true,
@@ -872,14 +927,15 @@ AgentOS 自己的权限管理，与 chat-auth 的业务授权无关：chat-auth 
 
 授权键是**工具名**而不是工具 id：内置工具重同步、插件升级换 id 后授权依然有效。
 
-判定发生在两处，语义不同：
+判定发生在三处，语义不同：
 
 | 闸门 | 位置 | 超额工具的处理 |
 |---|---|---|
 | 闸门 1 | `POST /v1/sessions`、`PATCH /v1/sessions/{id}/config` | **整体拒绝**：403，`message` 列出全部未授权工具名，写明先到控制台开通 |
 | 闸门 2 | Worker 每轮推理前加载工具定义 | **只过滤**：未授权的工具从本轮工具列表移除，任务继续；撤销后下一轮即失效 |
+| 闸门 3 | 工具**真正执行前**（`RuntimeToolExecutor`） | **整体拒绝**：工具必须仍在会话 `tool_names` 内且仍获授权，否则该次调用记为 FAILED，不产生外部副作用 |
 
-闸门 2 之所以不报错：撤销一个工具不应该让进行中的任务失败，但也不能让它还能被调用。
+闸门 2 之所以不报错：撤销一个工具不应该让进行中的任务失败。但「模型看不到」不等于「不能执行」——模型幻觉、提示注入、Recovery 重放的历史 `tool_call` 都可能指名一个本轮未注入的工具，因此闸门 3 在执行边界独立复核，与闸门 2 使用同一条判定语句。
 
 ### GET /v1/os/tool-grants — 列出授权行
 
@@ -934,6 +990,56 @@ AgentOS 自己的权限管理，与 chat-auth 的业务授权无关：chat-auth 
 
 ---
 
+## 人工审批接口（0.28.0 新增）
+
+风险等级为 `high` / `critical` 的工具（当前只有上传插件可以声明）在执行前必须先有人批准，否则 `RuntimeToolExecutor` 会创建一张 PENDING 审批单并拒绝本次调用——**被拒绝的调用不会产生任何外部副作用**，Operation 记为 FAILED。
+
+审批单按 `(tenant_id, task_id)` 与 `metadata.tool_name` 关联，有效期默认 1 小时。
+
+### GET /v1/approvals — 列出某 Task 的待审批单
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `task_id` | UUID | 是 | 只返回该 Task 下 `pending` 的单据 |
+
+**响应（200）**：审批单数组，结构见下。
+
+### GET /v1/approvals/{approval_id} — 查询单个审批单
+
+跨租户访问返回 404，不暴露存在性。
+
+**响应（200）**
+
+```json
+{
+  "id": "...",
+  "tenant_id": "acme",
+  "task_id": "...",
+  "run_id": "...",
+  "prompt": "允许执行工具 ops.purge（风险等级 high）？",
+  "status": "pending",
+  "expires_at": "2026-10-31T10:00:00Z",
+  "decided_by": null,
+  "decision_reason": null,
+  "metadata": { "tool_name": "ops.purge", "risk_level": "high" },
+  "created_at": "2026-10-31T09:00:00Z"
+}
+```
+
+### POST /v1/approvals/{approval_id}/decision — 批准或拒绝
+
+请求体 `{"approved": true, "reason": "运维确认过"}`。
+
+| HTTP | 触发条件 |
+|---|---|
+| 200 | 决策成功，返回更新后的审批单 |
+| 404 | 审批单不存在或不属于当前租户 |
+| 409 | 已是终态（重复决策），或缺少决策人身份 |
+
+**已知边界**：批准后不会自动续跑。任务在等待审批时已按「工具调用失败」结束；批准后**重新提交该任务**即可执行被阻断的工具调用。自动续跑需要 Task 状态机与队列重排，尚未实现——这里不假装它已经可用。
+
+---
+
 ## 接口变更记录
 
 | 版本 | 日期 | 变更说明 |
@@ -970,3 +1076,4 @@ AgentOS 自己的权限管理，与 chat-auth 的业务授权无关：chat-auth 
 | 0.25.0 | 2026-10-23 | **上下文压缩语义化改造**（无 HTTP 接口签名变更，`runtime_policy` 字段集合扩展）。① 删除全部首尾投影、中段省略与静默整轮裁剪：未达软阈值时被选中的消息一律原文发送，超预算直接返回明确的上下文压缩失败，不再有损兜底。② 达到软阈值时改用便宜模型生成**累积摘要**（输入为上一条 `CONTEXT_COMPACTED` 的摘要 + 其后的完整中间历史），摘要必须满足五节 Markdown 格式并受 `max_tokens` / `max_chars` 硬限制，空、超长、格式不合格、`finish_reason=length` 与可重试 Provider 错误重试有限次后显式失败。③ 窗口改为 token 模型：新增 `context_window_tokens` / `context_output_reserve_tokens` / `context_safety_margin_tokens` / `context_compression_trigger_ratio` / `context_compression_target_ratio` / `context_recent_tokens` / `context_summary_*` / `context_compression_max_attempts`，旧 `context_max_tokens` 折算兼容；Worker、Console、Session 共用 `parse_runtime_policy()` 校验，非法配置在写入时即 409。④ 检索新增 `min_sequence` 下界，向量与 BM25 不再召回已被最新摘要覆盖的事件。⑤ 压缩事件提交后才能在下一轮读到；压缩失败时 Task 以明确的 `error_message` 终止，不再以「执行异常」泛化，也不会调用主模型继续回答 |
 | 0.26.0 | 2026-10-28 | **OS 基座权限**（AgentOS 自己的工具授权，与 chat-auth 业务授权无关）。工具新增 `visibility`（`public` / `internal`，迁移 0013）；`internal` 工具默认拒绝，需 `os_tool_grants` 中存在 `(tenant_id, user_id, tool_name)` 授权行。判定唯一实现为 `grant_authorized_names.sql`，两道闸门共用：会话创建/更新配置超额**整体 403** 并列出未授权工具名；Worker 每轮加载工具定义时**只过滤不报错**，撤销后下一轮即失效。新增管理端点 `GET/POST/DELETE /v1/os/tool-grants` 与 `PUT /v1/os/tools/{tool_name}/visibility`（仅平台管理员 + `X-AgentOS-Tenant`，变更写 `os_tool_grant_audit`）。分库部署须 `migrate.py upgrade --all-tenants` 逐租户库应用迁移 |
 | 0.27.0 | 2026-10-31 | **文档清理**（无代码变更）：删除已废弃的 `/v1/agents` 整组章节（Agent 创建/列表/查询/状态、AgentVersion 创建与发布、`AgentResponse` / `AgentVersionResponse`）。AgentOS 的产品模型是**单一通用 Agent 能力**——Session 直接承载 `instructions` / `model_config` / `tool_names` / `runtime_policy`，不设 Agent 与版本发布层。`POST /v1/sessions` 请求体示例同步移除 `agent_id` / `agent_version_id`，并补上真实的 `model_config` / `tool_names` / `runtime_policy` 字段 |
+| 0.28.0 | 2026-10-31 | **安全与一致性修复**。① 工具执行边界新增授权复核（闸门 3）：`RuntimeToolExecutor` 执行前校验工具仍在会话 `tool_names` 内且仍获授权，未授权即记 FAILED、不产生外部副作用——注入过滤只决定"模型看不看得见"，不能当作执行许可。② 租户 `suspended`/`deleted` 现在真正拦截业务接口（会话/任务/运行/产物/设置/审批一律 403），平台管理接口不受影响以便恢复租户；注册表缺行按可用处理。③ 路由层 `HTTPException` 与 DTO 校验失败统一为 `{code,message,request_id}`，此前返回 `{"detail":...}`。④ `runtime_policy.max_tokens_per_step` 真正下发为请求 `max_tokens`（`model_config.max_tokens` 显式值优先）；`context_compression_target_ratio` 生效（保留的最近窗口不得超过摘要目标体积）。⑤ PolicyEngine 与 QuotaService 接入执行链：不可用/配额耗尽拒绝执行，高风险工具（high/critical）在执行前创建审批单并拒绝本次调用。新增 `GET /v1/approvals`、`GET /v1/approvals/{id}`、`POST /v1/approvals/{id}/decision`。⑥ 新增 `GET /v1/tenants/{id}/export`（只读导出）与 `DELETE /v1/tenants/{id}/purge`（永久删除，需先软删除且 confirm 匹配 slug） |

@@ -55,9 +55,7 @@ class PostgresUnitOfWork:
 
     def __init__(self, pool: asyncpg.Pool | Callable[[], asyncpg.Pool]) -> None:
         # 兼容两种注入:直接传池(单库/测试),或传 provider(多库按租户路由)。
-        self._pool_provider: Callable[[], asyncpg.Pool] = (
-            pool if callable(pool) else (lambda: pool)
-        )
+        self._pool_provider: Callable[[], asyncpg.Pool] = pool if callable(pool) else (lambda: pool)
         # 以下属性在 __aenter__ 后可用
         self._conn: asyncpg.Connection
         self.tenants: PostgresTenantRepository
@@ -84,9 +82,7 @@ class PostgresUnitOfWork:
         # 未进入租户作用域时不注入（app.tenant_id 保持未设置，RLS fail-closed）。
         tenant_id = current_tenant_id()
         if tenant_id is not None:
-            await self._conn.execute(
-                "SELECT set_config('app.tenant_id', $1, true)", tenant_id
-            )
+            await self._conn.execute("SELECT set_config('app.tenant_id', $1, true)", tenant_id)
         # 所有 Repository 共享同一 Connection，保证事务原子性
         self.tenants = PostgresTenantRepository(self._conn)
         self.sessions = PostgresSessionRepository(self._conn)

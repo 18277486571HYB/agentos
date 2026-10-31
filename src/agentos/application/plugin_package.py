@@ -102,8 +102,7 @@ def parse_plugin_package(data: bytes) -> PluginPackage:
     manifest_path = _find_manifest(files)
     if manifest_path is None:
         raise InvalidArgumentError(
-            "插件包缺少 plugin.json（或 manifest.json）；"
-            "请把它放在压缩包根目录或唯一的顶层目录里"
+            "插件包缺少 plugin.json（或 manifest.json）；请把它放在压缩包根目录或唯一的顶层目录里"
         )
 
     manifest = _load_json(files[manifest_path], manifest_path)

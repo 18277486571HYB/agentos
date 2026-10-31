@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import logging
 import uuid
-from collections.abc import Callable, Coroutine
 from typing import Any
 
 from fastapi.responses import JSONResponse

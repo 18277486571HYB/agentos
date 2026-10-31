@@ -105,9 +105,7 @@ class ToolAuthorizationService:
         tool_name: str | None = None,
     ) -> list[ToolGrant]:
         async with self._uow_factory() as uow:
-            return await uow.tool_auth.list_grants(
-                tenant_id, user_id=user_id, tool_name=tool_name
-            )
+            return await uow.tool_auth.list_grants(tenant_id, user_id=user_id, tool_name=tool_name)
 
     # ── 变更（写审计） ────────────────────────────────
 

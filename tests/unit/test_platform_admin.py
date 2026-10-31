@@ -251,9 +251,7 @@ def test_admin_repo_maps_event_rows() -> None:
         ]
     )
     repo = PostgresAdminQueryRepository(conn)  # type: ignore[arg-type]
-    page = asyncio.run(
-        repo.list_events(tenant_id="acme", q="x", limit=100, offset=0)
-    )
+    page = asyncio.run(repo.list_events(tenant_id="acme", q="x", limit=100, offset=0))
     assert page.items[0].payload_preview == '{"x": 1}'
     assert page.items[0].payload_size == 8
     assert page.items[0].sequence == 3
@@ -420,9 +418,7 @@ async def test_plugin_admin_with_header_binds_and_targets_tenant() -> None:
     from agentos.infrastructure.postgres.tenant_context import current_tenant_id
     from agentos.interface.routes import plugins as plugins_route
 
-    req = _plugin_request(
-        _principal(tenant_id=PLATFORM_TENANT_ID), {TENANT_HEADER: "acme-corp"}
-    )
+    req = _plugin_request(_principal(tenant_id=PLATFORM_TENANT_ID), {TENANT_HEADER: "acme-corp"})
     await plugins_route.get_platform_principal(req)
     assert current_tenant_id() == "acme-corp"
     assert plugins_route._tenant_id(req) == "acme-corp"

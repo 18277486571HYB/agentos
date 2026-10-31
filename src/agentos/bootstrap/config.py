@@ -163,9 +163,7 @@ class AppConfig:
             log_level=source.get("AGENTOS_LOG_LEVEL", _DEFAULT_LOG_LEVEL).upper(),
             database_url=source.get("AGENTOS_DATABASE_URL", ""),
             control_database_url=source.get("AGENTOS_CONTROL_DATABASE_URL", ""),
-            tenant_database_url_template=source.get(
-                "AGENTOS_TENANT_DATABASE_URL_TEMPLATE", ""
-            ),
+            tenant_database_url_template=source.get("AGENTOS_TENANT_DATABASE_URL_TEMPLATE", ""),
             tenant_pool_cache_size=_read_int(
                 source, "AGENTOS_TENANT_POOL_CACHE_SIZE", 64, minimum=1, maximum=1024
             ),

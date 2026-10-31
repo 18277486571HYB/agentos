@@ -10,7 +10,6 @@
 
 from __future__ import annotations
 
-import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -26,10 +25,10 @@ class OperationStatus(StrEnum):
         PENDING → UNKNOWN : 外部副作用已发出但结果不确定（禁止重试）
     """
 
-    PENDING = "pending"   # 意图已记录，副作用尚未发出或结果未知
-    SUCCESS = "success"   # 副作用已确认成功，终态
-    FAILED = "failed"     # 副作用已确认失败（可以用新 operation_id 重试），终态
-    UNKNOWN = "unknown"   # 副作用已发出但结果不确定，禁止重试，须人工核查，终态
+    PENDING = "pending"  # 意图已记录，副作用尚未发出或结果未知
+    SUCCESS = "success"  # 副作用已确认成功，终态
+    FAILED = "failed"  # 副作用已确认失败（可以用新 operation_id 重试），终态
+    UNKNOWN = "unknown"  # 副作用已发出但结果不确定，禁止重试，须人工核查，终态
 
 
 _TERMINAL_OPERATION_STATUSES: frozenset[OperationStatus] = frozenset(
@@ -46,13 +45,13 @@ class Operation:
     若进程在发出副作用后崩溃，status 保持 UNKNOWN，后续由 Recovery 机制核查。
     """
 
-    operation_id: str           # 幂等键，由调用方生成（UUID 字符串）
+    operation_id: str  # 幂等键，由调用方生成（UUID 字符串）
     tenant_id: str
-    category: str               # 操作类别，如 "tool_call.video.generate"
-    intent: str                 # 人类可读的意图描述，禁止包含 Secret
+    category: str  # 操作类别，如 "tool_call.video.generate"
+    intent: str  # 人类可读的意图描述，禁止包含 Secret
     status: OperationStatus
     result_summary: str | None  # 结果摘要（成功 / 失败原因）；PENDING 时为 None
-    metadata: dict[str, Any]    # 扩展字段（工具名、参数摘要等），禁止包含 Secret
+    metadata: dict[str, Any]  # 扩展字段（工具名、参数摘要等），禁止包含 Secret
     created_at: datetime
     resolved_at: datetime | None
 

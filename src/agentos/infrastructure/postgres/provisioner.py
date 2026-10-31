@@ -89,14 +89,37 @@ class TenantProvisioner:
         # CREATE DATABASE 不能参数化(标识符),库名已由白名单消毒,无注入面。
         admin = await asyncpg.connect(self._admin_dsn)
         try:
-            exists = await admin.fetchval(
-                "SELECT 1 FROM pg_database WHERE datname = $1", db_name
-            )
+            exists = await admin.fetchval("SELECT 1 FROM pg_database WHERE datname = $1", db_name)
             if exists:
                 LOGGER.info("租户库已存在,跳过创建:%s", db_name)
                 return
             await admin.execute(f'CREATE DATABASE "{db_name}"')
             LOGGER.info("已创建租户库:%s", db_name)
+        finally:
+            await admin.close()
+
+    async def drop_database(self, tenant_id: str) -> bool:
+        """删除租户库（不可恢复）；返回是否真的删除了。
+
+        仅由租户永久删除流程调用，且调用方必须已确认租户处于 deleted 状态。
+        先强制断开该库上的残留连接，否则 DROP DATABASE 会因为「有其他会话」失败。
+        库名来自白名单消毒后的模板渲染结果，不接受调用方原文。
+        """
+        db_name = self.database_name(tenant_id)
+        admin = await asyncpg.connect(self._admin_dsn)
+        try:
+            exists = await admin.fetchval("SELECT 1 FROM pg_database WHERE datname = $1", db_name)
+            if not exists:
+                LOGGER.info("租户库不存在,无需删除:%s", db_name)
+                return False
+            await admin.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                "WHERE datname = $1 AND pid <> pg_backend_pid()",
+                db_name,
+            )
+            await admin.execute(f'DROP DATABASE "{db_name}"')
+            LOGGER.warning("已删除租户库:%s", db_name)
+            return True
         finally:
             await admin.close()
 

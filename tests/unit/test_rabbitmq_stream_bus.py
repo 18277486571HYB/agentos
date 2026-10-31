@@ -131,8 +131,10 @@ async def test_publish_reuses_connection_and_routes_by_session(
     assert len(broker.exchange.calls) == 2
     expected_key = _routing_key("tenant-1", "session-1")
     assert all(call["routing_key"] == expected_key for call in broker.exchange.calls)
-    assert all(call["message"].delivery_mode == _FakeDeliveryMode.NOT_PERSISTENT
-               for call in broker.exchange.calls)
+    assert all(
+        call["message"].delivery_mode == _FakeDeliveryMode.NOT_PERSISTENT
+        for call in broker.exchange.calls
+    )
     assert json.loads(broker.exchange.calls[0]["message"].body)["text"] == "你"
 
     await bus.aclose()

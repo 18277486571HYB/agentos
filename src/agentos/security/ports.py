@@ -10,7 +10,6 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Protocol, runtime_checkable
 
-
 # ──────────────────────────────────────────────
 # 身份模型
 # ──────────────────────────────────────────────
@@ -47,8 +46,7 @@ class TenantContext:
         """断言目标资源属于当前租户；失败时抛出 AuthorizationError。"""
         if self.tenant_id != other_tenant_id:
             raise AuthorizationError(
-                f"跨租户访问被拒绝：当前租户 {self.tenant_id!r}，"
-                f"目标租户 {other_tenant_id!r}"
+                f"跨租户访问被拒绝：当前租户 {self.tenant_id!r}，目标租户 {other_tenant_id!r}"
             )
 
 

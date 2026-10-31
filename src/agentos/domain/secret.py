@@ -9,19 +9,16 @@
 
 from __future__ import annotations
 
-import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any
 
 
 class SecretProvider(StrEnum):
     """Secret 存储后端类型。"""
 
-    ENV = "env"           # 环境变量（本地开发）
-    VAULT = "vault"       # HashiCorp Vault 或兼容实现（生产）
-    KMS = "kms"           # 云 KMS（AWS / GCP / Azure）
+    ENV = "env"  # 环境变量（本地开发）
+    VAULT = "vault"  # HashiCorp Vault 或兼容实现（生产）
+    KMS = "kms"  # 云 KMS（AWS / GCP / Azure）
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,12 +29,12 @@ class SecretRef:
     实际值仅在 CredentialBroker.resolve() 返回后在执行边界内短暂存在。
     """
 
-    ref_id: str                  # 唯一引用 ID（如 "openai_api_key"）
-    tenant_id: str               # 所属租户
-    provider: SecretProvider     # 后端类型，决定解析方式
-    path: str                    # 后端中的路径或环境变量名
-    description: str             # 描述用途，禁止包含值的任何部分
-    scope: str                   # 允许使用此 Secret 的工具/能力范围
+    ref_id: str  # 唯一引用 ID（如 "openai_api_key"）
+    tenant_id: str  # 所属租户
+    provider: SecretProvider  # 后端类型，决定解析方式
+    path: str  # 后端中的路径或环境变量名
+    description: str  # 描述用途，禁止包含值的任何部分
+    scope: str  # 允许使用此 Secret 的工具/能力范围
 
     def __repr__(self) -> str:
         """确保任何打印输出都不包含 Secret 值。"""

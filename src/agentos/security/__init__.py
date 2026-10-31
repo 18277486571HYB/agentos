@@ -3,7 +3,12 @@
 对外暴露最小必要接口；其余内部类型通过子模块直接导入。
 """
 
-from agentos.security.auth_context import AuthContext, AuthContextDep, build_auth_context, extract_bearer_token
+from agentos.security.auth_context import (
+    AuthContext,
+    AuthContextDep,
+    build_auth_context,
+    extract_bearer_token,
+)
 from agentos.security.chat_auth import ChatAuthPermissionChecker, TenantContextFactory
 from agentos.security.jwt_verifier import JwtVerifier
 from agentos.security.ports import (

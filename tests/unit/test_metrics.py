@@ -134,7 +134,5 @@ def _collect_value(name: str) -> int:
 
 def _count_samples(text: str, name: str) -> int:
     return sum(
-        1
-        for line in text.splitlines()
-        if line.startswith(name + " ") or (name + "{" in line)
+        1 for line in text.splitlines() if line.startswith(name + " ") or (name + "{" in line)
     )

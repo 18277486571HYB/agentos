@@ -4,7 +4,12 @@
 """
 
 from agentos.domain.approval import Approval, ApprovalAlreadyTerminalError, ApprovalStatus
-from agentos.domain.artifact import Artifact, ArtifactAlreadyTerminalError, ArtifactStatus, ArtifactType
+from agentos.domain.artifact import (
+    Artifact,
+    ArtifactAlreadyTerminalError,
+    ArtifactStatus,
+    ArtifactType,
+)
 from agentos.domain.errors import (
     AgentOSError,
     AlreadyTerminalError,
@@ -23,7 +28,14 @@ from agentos.domain.errors import (
     UnknownSideEffectError,
 )
 from agentos.domain.event import AgentEvent, EventType
-from agentos.domain.loop import LoopConfig, MessageRole, ModelMessage, ModelResponse, ToolCall, ToolResult
+from agentos.domain.loop import (
+    LoopConfig,
+    MessageRole,
+    ModelMessage,
+    ModelResponse,
+    ToolCall,
+    ToolResult,
+)
 from agentos.domain.ports import (
     ApprovalRepository,
     ArtifactRepository,
@@ -41,46 +53,102 @@ from agentos.domain.ports import (
     UnitOfWork,
     UsageRepository,
 )
-from agentos.domain.run import AgentRun, AgentStep, RunStatus, StepAlreadyTerminalError, StepStatus, StepTransitionError
+from agentos.domain.run import (
+    AgentRun,
+    AgentStep,
+    RunStatus,
+    StepAlreadyTerminalError,
+    StepStatus,
+    StepTransitionError,
+)
 from agentos.domain.session import Session, SessionAlreadyArchivedError, SessionStatus
+from agentos.domain.state_machines import (
+    InvalidTransitionError,
+    allowed_transitions,
+    assert_transition,
+    is_terminal,
+)
 from agentos.domain.task import Task, TaskAlreadyTerminalError, TaskStatus
 from agentos.domain.tenant import Tenant, TenantAlreadyDeletedError, TenantStatus
 from agentos.domain.usage import UsageCategory, UsageRecord
-from agentos.domain.state_machines import (
-    InvalidTransitionError,
-    assert_transition,
-    allowed_transitions,
-    is_terminal,
-)
 
 __all__ = [
     # Approval
-    "Approval", "ApprovalStatus", "ApprovalAlreadyTerminalError",
+    "Approval",
+    "ApprovalStatus",
+    "ApprovalAlreadyTerminalError",
     # Artifact
-    "Artifact", "ArtifactType", "ArtifactStatus", "ArtifactAlreadyTerminalError",
+    "Artifact",
+    "ArtifactType",
+    "ArtifactStatus",
+    "ArtifactAlreadyTerminalError",
     # Errors
-    "ErrorCode", "AgentOSError", "InvalidArgumentError", "MissingRequiredFieldError",
-    "PolicyViolationError", "QuotaExceededError", "NotFoundError", "ConflictError",
-    "AlreadyTerminalError", "OptimisticLockError", "DeadlineExceededError",
-    "ToolTimeoutError", "UnknownSideEffectError", "ExternalDependencyError", "InternalError",
+    "ErrorCode",
+    "AgentOSError",
+    "InvalidArgumentError",
+    "MissingRequiredFieldError",
+    "PolicyViolationError",
+    "QuotaExceededError",
+    "NotFoundError",
+    "ConflictError",
+    "AlreadyTerminalError",
+    "OptimisticLockError",
+    "DeadlineExceededError",
+    "ToolTimeoutError",
+    "UnknownSideEffectError",
+    "ExternalDependencyError",
+    "InternalError",
     # Event
-    "AgentEvent", "EventType",
+    "AgentEvent",
+    "EventType",
     # Loop
-    "LoopConfig", "MessageRole", "ModelMessage", "ModelResponse", "ToolCall", "ToolResult",
+    "LoopConfig",
+    "MessageRole",
+    "ModelMessage",
+    "ModelResponse",
+    "ToolCall",
+    "ToolResult",
     # Ports
-    "Clock", "IdGenerator", "TenantRepository", "SessionRepository",
-    "TaskRepository", "RunRepository", "EventStore", "ApprovalRepository",
-    "ArtifactRepository", "UsageRepository", "UnitOfWork", "OutboxPort",
-    "ModelGateway", "ToolExecutor", "CapabilityIssuer",
+    "Clock",
+    "IdGenerator",
+    "TenantRepository",
+    "SessionRepository",
+    "TaskRepository",
+    "RunRepository",
+    "EventStore",
+    "ApprovalRepository",
+    "ArtifactRepository",
+    "UsageRepository",
+    "UnitOfWork",
+    "OutboxPort",
+    "ModelGateway",
+    "ToolExecutor",
+    "CapabilityIssuer",
     # Run
-    "AgentRun", "RunStatus", "AgentStep", "StepStatus",
-    "StepTransitionError", "StepAlreadyTerminalError",
+    "AgentRun",
+    "RunStatus",
+    "AgentStep",
+    "StepStatus",
+    "StepTransitionError",
+    "StepAlreadyTerminalError",
     # Session
-    "Session", "SessionStatus", "SessionAlreadyArchivedError",
+    "Session",
+    "SessionStatus",
+    "SessionAlreadyArchivedError",
     # Task
-    "Task", "TaskStatus", "TaskAlreadyTerminalError",
+    "Task",
+    "TaskStatus",
+    "TaskAlreadyTerminalError",
     # Tenant
-    "Tenant", "TenantStatus", "TenantAlreadyDeletedError",
+    "Tenant",
+    "TenantStatus",
+    "TenantAlreadyDeletedError",
     # Usage
-    "UsageRecord", "UsageCategory",
+    "UsageRecord",
+    "UsageCategory",
+    # State machines
+    "InvalidTransitionError",
+    "allowed_transitions",
+    "assert_transition",
+    "is_terminal",
 ]

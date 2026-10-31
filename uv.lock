@@ -12,7 +12,6 @@ version = "0.1.0.dev0"
 source = { editable = "." }
 dependencies = [
     { name = "asyncpg" },
-    { name = "chat-platform-grpc-python" },
     { name = "fastapi" },
     { name = "httpx" },
     { name = "pydantic" },
@@ -55,7 +54,6 @@ requires-dist = [
     { name = "aio-pika", marker = "extra == 'all'", specifier = ">=9.0,<10" },
     { name = "aio-pika", marker = "extra == 'queue'", specifier = ">=9.0,<10" },
     { name = "asyncpg", specifier = ">=0.30,<0.31" },
-    { name = "chat-platform-grpc-python", path = "D:/ChatMov/chat-common/python-sdk/dist/chat_platform_grpc_python-0.1.0-py3-none-any.whl" },
     { name = "elasticsearch", marker = "extra == 'all'", specifier = ">=8.0,<9" },
     { name = "elasticsearch", marker = "extra == 'search'", specifier = ">=8.0,<9" },
     { name = "fastapi", specifier = ">=0.115,<1" },
@@ -295,26 +293,6 @@ sdist = { url = "https://files.pythonhosted.org/packages/4e/b5/721b8799b04bf9afe
 wheels = [
     { url = "https://files.pythonhosted.org/packages/db/3c/33bac158f8ab7f89b2e59426d5fe2e4f63f7ed25df84c036890172b412b5/cfgv-3.5.0-py2.py3-none-any.whl", hash = "sha256:a8dc6b26ad22ff227d2634a65cb388215ce6cc96bbcc5cfde7641ae87e8dacc0", size = 7445, upload-time = "2025-11-19T20:55:50.744Z" },
 ]
-
-[[package]]
-name = "chat-platform-grpc-python"
-version = "0.1.0"
-source = { path = "D:/ChatMov/chat-common/python-sdk/dist/chat_platform_grpc_python-0.1.0-py3-none-any.whl" }
-dependencies = [
-    { name = "grpcio" },
-    { name = "protobuf" },
-]
-wheels = [
-    { filename = "chat_platform_grpc_python-0.1.0-py3-none-any.whl", hash = "sha256:9120452e112489640cf2a888a12d585e630027345d9739e18a4e19e5d3b5be9e" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "grpcio", specifier = ">=1.84.0,<1.85.0" },
-    { name = "grpcio-tools", marker = "extra == 'codegen'", specifier = "==1.84.0" },
-    { name = "protobuf", specifier = ">=7.35.1,<8.0.0" },
-]
-provides-extras = ["codegen"]
 
 [[package]]
 name = "click"

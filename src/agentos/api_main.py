@@ -10,6 +10,7 @@ from pathlib import Path
 # 在读取环境变量之前加载 .env 文件（本地开发专用，不覆盖已有环境变量）
 try:
     from dotenv import load_dotenv
+
     _env_file = Path(__file__).resolve().parents[2] / ".env"
     if _env_file.exists():
         load_dotenv(_env_file, override=False)

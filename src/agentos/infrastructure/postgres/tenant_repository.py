@@ -27,6 +27,7 @@ _SQL_INSERT = _load_sql("tenant_insert.sql")
 _SQL_SELECT_BY_ID = _load_sql("tenant_select_by_id.sql")
 _SQL_SELECT_BY_SLUG = _load_sql("tenant_select_by_slug.sql")
 _SQL_LIST_ALL = _load_sql("tenant_list.sql")
+_SQL_DELETE = _load_sql("tenant_delete.sql")
 
 
 def _utc(dt: datetime | None) -> datetime | None:
@@ -84,6 +85,11 @@ class PostgresTenantRepository:
         """
         rows = await self._conn.fetch(_SQL_LIST_ALL)
         return [_row_to_tenant_without_dsn(row) for row in rows]
+
+    async def delete(self, tenant_id: uuid.UUID) -> bool:
+        """永久删除注册行；返回 False 表示本来就不存在。仅用于永久删除流程。"""
+        row = await self._conn.fetchval(_SQL_DELETE, tenant_id)
+        return row is not None
 
     async def save(self, tenant: Tenant) -> None:
         """新增或更新租户（幂等）。slug 全局唯一，冲突时 DB 层抛出 UniqueViolationError。"""

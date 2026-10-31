@@ -42,7 +42,7 @@ async def get_principal(request: Request) -> Principal:
     auth_header = request.headers.get("Authorization", "")
     if not auth_header.startswith("Bearer "):
         raise AuthenticationError("缺少 Authorization: Bearer <token> 请求头")
-    token = auth_header[len("Bearer "):]
+    token = auth_header[len("Bearer ") :]
     verifier = request.app.state.container.token_verifier
     principal = await verifier.verify(token)
     # 入口限流 + RLS 配合（见 sessions.py 同名依赖的说明）。
@@ -111,8 +111,7 @@ async def create_run(
     "/runs/{run_id}",
     summary="查询 AgentRun",
     description=(
-        "按 `run_id` 查询指定运行。\n\n"
-        "- 跨租户访问时返回 404，不暴露其他租户的资源存在性。"
+        "按 `run_id` 查询指定运行。\n\n- 跨租户访问时返回 404，不暴露其他租户的资源存在性。"
     ),
     response_model=RunResponse,
 )
@@ -191,10 +190,7 @@ async def create_step(
 @router.get(
     "/runs/{run_id}/steps",
     summary="列出 AgentRun 的所有步骤",
-    description=(
-        "返回指定运行下的全部步骤，按 `step_index` 升序排列。\n\n"
-        "- 跨租户访问返回 404。"
-    ),
+    description=("返回指定运行下的全部步骤，按 `step_index` 升序排列。\n\n- 跨租户访问返回 404。"),
     response_model=list[StepResponse],
 )
 async def list_steps(

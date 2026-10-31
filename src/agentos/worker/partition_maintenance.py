@@ -227,6 +227,7 @@ def _build_ensure_sql(months: int) -> str:
         raise ValueError("months 必须是非负整数")
     return _SQL_ENSURE_TEMPLATE.format(months=months)
 
+
 _SQL_LIST_PARTITIONS = """
 SELECT c.relname AS partition_name
 FROM pg_inherits i

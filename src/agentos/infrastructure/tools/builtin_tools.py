@@ -399,9 +399,7 @@ async def _write_document(
     mime_type, artifact_type = _WRITE_TEXT_TYPES.get(
         extension, ("text/plain; charset=utf-8", ArtifactType.TEXT)
     )
-    return await _save_artifact(
-        ctx, display_name, text.encode("utf-8"), mime_type, artifact_type
-    )
+    return await _save_artifact(ctx, display_name, text.encode("utf-8"), mime_type, artifact_type)
 
 
 async def _save_artifact(
@@ -645,21 +643,35 @@ def _build_pdf(markdown_text: str, *, title: str = "") -> bytes:
     # 悄悄回落 Helvetica 导致中文全是 ■）。
     styles = {
         "title": ParagraphStyle(
-            "title", fontName=bold_font, fontSize=20, leading=28,
-            spaceAfter=12, alignment=1,
+            "title",
+            fontName=bold_font,
+            fontSize=20,
+            leading=28,
+            spaceAfter=12,
+            alignment=1,
         ),
         "h1": ParagraphStyle("h1", fontName=bold_font, fontSize=16, leading=22, spaceAfter=8),
         "h2": ParagraphStyle("h2", fontName=bold_font, fontSize=14, leading=20, spaceAfter=6),
         "h3": ParagraphStyle("h3", fontName=bold_font, fontSize=12, leading=18, spaceAfter=4),
         "body": ParagraphStyle("body", fontName=font_name, fontSize=10.5, leading=16, spaceAfter=6),
         "bullet": ParagraphStyle(
-            "bullet", fontName=font_name, fontSize=10.5, leading=16, spaceAfter=6,
-            leftIndent=14, bulletIndent=4,
+            "bullet",
+            fontName=font_name,
+            fontSize=10.5,
+            leading=16,
+            spaceAfter=6,
+            leftIndent=14,
+            bulletIndent=4,
         ),
         # 代码块也用中文字体：等宽字体无 CJK 字形，中文会渲染成方块。
         "code": ParagraphStyle(
-            "code", fontName=font_name, fontSize=9, leading=13,
-            leftIndent=10, spaceAfter=2, spaceBefore=2,
+            "code",
+            fontName=font_name,
+            fontSize=9,
+            leading=13,
+            leftIndent=10,
+            spaceAfter=2,
+            spaceBefore=2,
         ),
     }
 
