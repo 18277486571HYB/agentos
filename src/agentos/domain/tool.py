@@ -27,12 +27,16 @@ class ToolStatus(StrEnum):
 
 
 class RiskLevel(StrEnum):
-    """工具调用风险等级，决定是否需要 Approval 和 PolicyEngine 校验。"""
+    """工具调用风险等级，只用于展示与排序，不参与准入判定。
 
-    LOW = "low"  # 只读/幂等操作，无需额外审批
-    MEDIUM = "medium"  # 写操作，需 PolicyEngine 校验
-    HIGH = "high"  # 高风险写操作，需人工 Approval
-    CRITICAL = "critical"  # 关键操作，需双重审批和审计记录
+    准入只看可见范围与用户授权（``visibility`` + ``os_tool_grants``）；
+    风险等级留给后续「与用户交互式确认」决定是否需要额外提示。
+    """
+
+    LOW = "low"  # 只读/幂等操作
+    MEDIUM = "medium"  # 写操作
+    HIGH = "high"  # 高风险写操作
+    CRITICAL = "critical"  # 关键操作，建议在展示层标注并要求确认
 
 
 class ToolOrigin(StrEnum):
@@ -184,11 +188,6 @@ class Tool:
     def is_callable(self) -> bool:
         """当前状态是否允许被 AgentLoop 调用。"""
         return self.status == ToolStatus.ACTIVE
-
-    @property
-    def requires_approval(self) -> bool:
-        """是否需要人工 Approval 才能执行。"""
-        return self.risk_level in (RiskLevel.HIGH, RiskLevel.CRITICAL)
 
 
 class ToolStatusError(Exception):

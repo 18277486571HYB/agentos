@@ -1,8 +1,8 @@
-"""租户状态守卫与高危工具审批的单元测试。
+"""租户状态守卫与工具准入边界的单元测试。
 
-两者都是「入口/执行边界」的拒绝逻辑，必须有稳定覆盖：
 - 暂停/删除的租户不能在旧令牌下继续调用业务接口；
-- 高风险工具在无人批准前不得产生外部副作用。
+- 工具准入只看可见范围与用户授权，``risk_level`` 不构成准入条件；
+- 配额耗尽仍然拒绝执行。
 """
 
 from __future__ import annotations
@@ -111,7 +111,7 @@ async def test_result_is_cached_until_invalidated() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 高危工具审批
+# 工具准入：可见范围 + 用户授权，与风险等级无关
 # ---------------------------------------------------------------------------
 
 
@@ -145,13 +145,8 @@ class _ToolAuth:
 
 
 class _Approvals:
-    def __init__(self, approved: bool = False) -> None:
-        self.approved = approved
+    def __init__(self) -> None:
         self.saved: list[Approval] = []
-
-    async def has_approved(self, *, tenant_id: str, task_id: uuid.UUID, tool_name: str) -> bool:
-        del tenant_id, task_id, tool_name
-        return self.approved
 
     async def list_pending_by_task(self, task_id: uuid.UUID, tenant_id: str) -> list[Approval]:
         del task_id, tenant_id
@@ -161,12 +156,12 @@ class _Approvals:
         self.saved.append(approval)
 
 
-def _approval_uow(tools: dict[str, Tool], *, approved: bool = False) -> Any:
+def _policy_uow(tools: dict[str, Tool]) -> Any:
     class _Uow:
         def __init__(self) -> None:
             self.tools = _Tools(tools)
             self.tool_auth = _ToolAuth()
-            self.approvals = _Approvals(approved)
+            self.approvals = _Approvals()
 
         async def __aenter__(self) -> _Uow:
             return self
@@ -192,11 +187,11 @@ class _EndpointExecutor:
         return ToolResult(tool_call_id=call.id, output="ok")
 
 
-async def _run_tool(*, approved: bool) -> tuple[_EndpointExecutor, list[Approval]]:
+async def _run_risky_tool() -> _EndpointExecutor:
     from agentos.application.policy_engine import PolicyEngine
 
     tool = _risky_tool()
-    uow = _approval_uow({tool.name: tool}, approved=approved)
+    uow = _policy_uow({tool.name: tool})
     endpoint_executor = _EndpointExecutor()
     executor = RuntimeToolExecutor(
         uow_factory=lambda: uow,
@@ -212,23 +207,53 @@ async def _run_tool(*, approved: bool) -> tuple[_EndpointExecutor, list[Approval
         task_id=str(uuid.uuid4()),
         user_id="user-1",
     )
-    return endpoint_executor, uow.approvals.saved
+    return endpoint_executor
 
 
 @pytest.mark.asyncio
-async def test_high_risk_tool_without_approval_is_blocked_and_creates_pending() -> None:
+async def test_risk_level_is_not_an_admission_condition() -> None:
+    """风险等级只影响展示，不构成准入条件：准入只看可见范围与用户授权。"""
+    endpoint_executor = await _run_risky_tool()
+    assert endpoint_executor.calls == ["ops.purge"]
+
+
+@pytest.mark.asyncio
+async def test_quota_exhaustion_blocks_execution() -> None:
+    """配额耗尽是真正的准入拒绝（与授权无关的另一条边界）。"""
+    from agentos.application.policy_engine import PolicyEngine, QuotaStatus
     from agentos.application.ports.tool_executor import ToolAuthorizationError
 
+    class _ExhaustedQuota:
+        async def get_quota_status(self, *, tenant_id: str, window_hours: int = 1) -> QuotaStatus:
+            del tenant_id, window_hours
+            return QuotaStatus(
+                tenant_id="tenant-a",
+                token_used=100,
+                token_limit=100,
+                tool_calls_used=0,
+                tool_calls_limit=0,
+                exceeded_reason="token 配额已耗尽",
+            )
+
+    tool = _risky_tool()
+    endpoint_executor = _EndpointExecutor()
+    executor = RuntimeToolExecutor(
+        uow_factory=lambda: _policy_uow({tool.name: tool}),
+        endpoint_executor=endpoint_executor,
+        policy_engine=PolicyEngine(),
+        quota_service=_ExhaustedQuota(),
+    )
     with pytest.raises(ToolAuthorizationError) as exc:
-        await _run_tool(approved=False)
-
-    assert "需要人工审批" in str(exc.value)
-
-
-@pytest.mark.asyncio
-async def test_high_risk_tool_with_approval_executes() -> None:
-    endpoint_executor, _ = await _run_tool(approved=True)
-    assert endpoint_executor.calls == ["ops.purge"]
+        await executor.execute(
+            ToolCall(id="c1", tool_name=tool.name, args={}, arguments_json="{}"),
+            tenant_id="tenant-a",
+            run_id=str(uuid.uuid4()),
+            step_id=str(uuid.uuid4()),
+            timeout_seconds=5.0,
+            user_id="user-1",
+        )
+    assert "配额" in str(exc.value)
+    assert endpoint_executor.calls == []
 
 
 def test_approval_expiry_is_in_the_future() -> None:

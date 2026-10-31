@@ -12,7 +12,7 @@ AgentOS 是面向商业化 Agent 产品的 Python Agent 运行时与编排底座
 - 进程角色：`agentos-api` 和 `agentos-worker`
 - 身份与平台权限：`chat-auth`
 - 规范 Proto 与生成的 Python SDK：`chat-common`
-- API 版本：0.28.0（单一通用 Agent 能力：Session、Task、SSE 事件流、插件与工具、OS 基座权限、人工审批）
+- API 版本：0.28.0（单一通用 Agent 能力：Session、Task、SSE 事件流、插件与工具、OS 基座权限）
 
 ### 已完成大步骤
 
@@ -27,7 +27,7 @@ AgentOS 是面向商业化 Agent 产品的 Python Agent 运行时与编排底座
 | 8（已完成） | Tool 领域模型、ExecutionCapability、GrpcChannelManager、ToolRegistryService |
 | 9（已完成） | Plugin/Skill 领域模型、PolicyEngine、QuotaService、UsageLedger、TenantManager、SecretRef |
 
-PolicyEngine 与 QuotaService 自 0.28.0 起真正接入工具执行链（不可用/配额耗尽拒绝，高风险工具先审批）；`TenantManager` 支持数据导出与永久删除。`CredentialBroker` 目前只有 ENV 后端，Vault/KMS 适配器尚未实现。
+PolicyEngine 与 QuotaService 自 0.28.0 起真正接入工具执行链（工具不可用/配额耗尽拒绝；`risk_level` 不参与准入判定，准入只看可见范围与用户授权）；`TenantManager` 支持数据导出与永久删除。`CredentialBroker` 目前只有 ENV 后端，Vault/KMS 适配器尚未实现。
 
 产品模型是**一个通用 Agent 能力**：没有 Agent 与 AgentVersion 发布层，会话的全部行为由 `instructions` / `model_config` / `tool_names` / `runtime_policy` 决定，插件负责提供工具能力。（早期规划过 Agent/Version/Publish，已废弃，相关接口与文档已移除。）
 
@@ -329,21 +329,22 @@ JWKS 默认缓存 5 分钟。签发方（chat-auth）换了签名密钥而资源
 
 **迁移注意**：权限表在租户库里，分库部署时必须用 `python scripts/migrate.py upgrade --all-tenants` 逐个租户库应用 `0013`；只升级主库会让租户请求报 `column "visibility" does not exist`。
 
-### 高危工具的人工审批
+### 工具准入只看两件事：可见范围 + 用户授权
 
-风险等级为 `high` / `critical` 的工具（目前只有上传插件可以声明，内置工具全是 `low`）在执行前必须有人批准：
+工具能不能被调用，只有一条判据（`grant_authorized_names.sql`）：
 
 ```
-模型请求调用高危工具
-  → PolicyEngine 判定 REQUIRE_APPROVAL
-  → 执行边界创建 PENDING 审批单，拒绝本次调用（Operation 记 FAILED，无副作用）
-  → 人工 POST /v1/approvals/{id}/decision {"approved": true}
-  → 重新提交该任务，Tool 调用即可执行
+可用 = ACTIVE ∧ 未被本租户下线 ∧ ( visibility='public' ∨ 存在该用户的授权行 )
 ```
 
-审批单按 `(tenant_id, task_id)` 与 `metadata.tool_name` 关联，默认有效期 1 小时；同一 Task 对同一工具的重复拦截复用同一张单，不会刷出多条。
+- **`public` 工具**：租户内所有用户都可调用，无需授权。
+- **`internal` 工具**：默认拒绝，必须为具体用户开通（`os_tool_grants`）。
 
-**已知边界**：批准后不会自动续跑——任务在等待审批时已按「工具调用失败」结束。自动续跑需要 Task 状态机（`waiting`）与队列重排，尚未实现，文档不假装它可用。
+`risk_level`（low / medium / high / critical）**不参与准入判定**，只用于界面展示与后续可能接入的交互式确认。这是刻意的：用一个可被插件自报的字段当安全边界没有意义，真正的边界是「谁被授权用哪个工具」。
+
+执行链上有两道独立校验（见上方三道闸门）：注入前过滤决定模型看不看得见，执行前复核决定能不能真的执行。二者共用同一条 SQL，不会漂移。
+
+**人工审批数据结构**：`approvals` 表、`Approval` 领域模型与 `GET/POST /v1/approvals` 接口已经就绪，但**当前没有生产者**——拦截流程尚未接入（它属于「与用户交互式确认」这一层，未来接入时复用这套结构）。因此现在查询审批列表恒为空，不要把它当作已生效的准入机制。
 
 ### 租户状态、导出与永久删除
 

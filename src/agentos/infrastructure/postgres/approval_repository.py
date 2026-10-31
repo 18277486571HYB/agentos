@@ -28,7 +28,6 @@ def _load_sql(name: str) -> str:
 _SQL_SELECT = _load_sql("approval_select.sql")
 _SQL_INSERT = _load_sql("approval_insert.sql")
 _SQL_LIST_PENDING = _load_sql("approval_list_pending.sql")
-_SQL_FIND_APPROVED = _load_sql("approval_find_approved.sql")
 
 
 def _utc(dt: datetime | None) -> datetime | None:
@@ -94,8 +93,3 @@ class PostgresApprovalRepository:
     ) -> list[Approval]:
         rows = await self._conn.fetch(_SQL_LIST_PENDING, task_id, tenant_id)
         return [_row_to_approval(r) for r in rows]
-
-    async def has_approved(self, *, tenant_id: str, task_id: uuid.UUID, tool_name: str) -> bool:
-        """该 Task 上是否已有人批准过对这个工具的调用（且未过期）。"""
-        row = await self._conn.fetchval(_SQL_FIND_APPROVED, task_id, tenant_id, tool_name)
-        return row is not None

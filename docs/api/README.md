@@ -990,11 +990,11 @@ AgentOS 自己的权限管理，与 chat-auth 的业务授权无关：chat-auth 
 
 ---
 
-## 人工审批接口（0.28.0 新增）
+## 人工审批接口（0.28.0 新增，当前无生产者）
 
-风险等级为 `high` / `critical` 的工具（当前只有上传插件可以声明）在执行前必须先有人批准，否则 `RuntimeToolExecutor` 会创建一张 PENDING 审批单并拒绝本次调用——**被拒绝的调用不会产生任何外部副作用**，Operation 记为 FAILED。
+> **状态说明**：这套接口与 `approvals` 表已经就绪，但**当前没有任何代码创建审批单**。工具准入只由「可见范围 + 用户授权」决定（`visibility` + `os_tool_grants`），与 `risk_level` 无关。本组接口保留给后续的「与用户交互式确认」流程接入，现在查询恒为空——不要把它当作已生效的准入机制。
 
-审批单按 `(tenant_id, task_id)` 与 `metadata.tool_name` 关联，有效期默认 1 小时。
+审批单结构上按 `(tenant_id, task_id)` 与 `metadata.tool_name` 关联，有效期由创建方决定。
 
 ### GET /v1/approvals — 列出某 Task 的待审批单
 
@@ -1036,7 +1036,7 @@ AgentOS 自己的权限管理，与 chat-auth 的业务授权无关：chat-auth 
 | 404 | 审批单不存在或不属于当前租户 |
 | 409 | 已是终态（重复决策），或缺少决策人身份 |
 
-**已知边界**：批准后不会自动续跑。任务在等待审批时已按「工具调用失败」结束；批准后**重新提交该任务**即可执行被阻断的工具调用。自动续跑需要 Task 状态机与队列重排，尚未实现——这里不假装它已经可用。
+**已知边界**：批准后不会自动续跑。将来接入时，任务在等待确认期间需要 Task 状态机（`waiting`）与队列重排配合；这些尚未实现——这里不假装它已经可用。
 
 ---
 
@@ -1076,4 +1076,4 @@ AgentOS 自己的权限管理，与 chat-auth 的业务授权无关：chat-auth 
 | 0.25.0 | 2026-10-23 | **上下文压缩语义化改造**（无 HTTP 接口签名变更，`runtime_policy` 字段集合扩展）。① 删除全部首尾投影、中段省略与静默整轮裁剪：未达软阈值时被选中的消息一律原文发送，超预算直接返回明确的上下文压缩失败，不再有损兜底。② 达到软阈值时改用便宜模型生成**累积摘要**（输入为上一条 `CONTEXT_COMPACTED` 的摘要 + 其后的完整中间历史），摘要必须满足五节 Markdown 格式并受 `max_tokens` / `max_chars` 硬限制，空、超长、格式不合格、`finish_reason=length` 与可重试 Provider 错误重试有限次后显式失败。③ 窗口改为 token 模型：新增 `context_window_tokens` / `context_output_reserve_tokens` / `context_safety_margin_tokens` / `context_compression_trigger_ratio` / `context_compression_target_ratio` / `context_recent_tokens` / `context_summary_*` / `context_compression_max_attempts`，旧 `context_max_tokens` 折算兼容；Worker、Console、Session 共用 `parse_runtime_policy()` 校验，非法配置在写入时即 409。④ 检索新增 `min_sequence` 下界，向量与 BM25 不再召回已被最新摘要覆盖的事件。⑤ 压缩事件提交后才能在下一轮读到；压缩失败时 Task 以明确的 `error_message` 终止，不再以「执行异常」泛化，也不会调用主模型继续回答 |
 | 0.26.0 | 2026-10-28 | **OS 基座权限**（AgentOS 自己的工具授权，与 chat-auth 业务授权无关）。工具新增 `visibility`（`public` / `internal`，迁移 0013）；`internal` 工具默认拒绝，需 `os_tool_grants` 中存在 `(tenant_id, user_id, tool_name)` 授权行。判定唯一实现为 `grant_authorized_names.sql`，两道闸门共用：会话创建/更新配置超额**整体 403** 并列出未授权工具名；Worker 每轮加载工具定义时**只过滤不报错**，撤销后下一轮即失效。新增管理端点 `GET/POST/DELETE /v1/os/tool-grants` 与 `PUT /v1/os/tools/{tool_name}/visibility`（仅平台管理员 + `X-AgentOS-Tenant`，变更写 `os_tool_grant_audit`）。分库部署须 `migrate.py upgrade --all-tenants` 逐租户库应用迁移 |
 | 0.27.0 | 2026-10-31 | **文档清理**（无代码变更）：删除已废弃的 `/v1/agents` 整组章节（Agent 创建/列表/查询/状态、AgentVersion 创建与发布、`AgentResponse` / `AgentVersionResponse`）。AgentOS 的产品模型是**单一通用 Agent 能力**——Session 直接承载 `instructions` / `model_config` / `tool_names` / `runtime_policy`，不设 Agent 与版本发布层。`POST /v1/sessions` 请求体示例同步移除 `agent_id` / `agent_version_id`，并补上真实的 `model_config` / `tool_names` / `runtime_policy` 字段 |
-| 0.28.0 | 2026-10-31 | **安全与一致性修复**。① 工具执行边界新增授权复核（闸门 3）：`RuntimeToolExecutor` 执行前校验工具仍在会话 `tool_names` 内且仍获授权，未授权即记 FAILED、不产生外部副作用——注入过滤只决定"模型看不看得见"，不能当作执行许可。② 租户 `suspended`/`deleted` 现在真正拦截业务接口（会话/任务/运行/产物/设置/审批一律 403），平台管理接口不受影响以便恢复租户；注册表缺行按可用处理。③ 路由层 `HTTPException` 与 DTO 校验失败统一为 `{code,message,request_id}`，此前返回 `{"detail":...}`。④ `runtime_policy.max_tokens_per_step` 真正下发为请求 `max_tokens`（`model_config.max_tokens` 显式值优先）；`context_compression_target_ratio` 生效（保留的最近窗口不得超过摘要目标体积）。⑤ PolicyEngine 与 QuotaService 接入执行链：不可用/配额耗尽拒绝执行，高风险工具（high/critical）在执行前创建审批单并拒绝本次调用。新增 `GET /v1/approvals`、`GET /v1/approvals/{id}`、`POST /v1/approvals/{id}/decision`。⑥ 新增 `GET /v1/tenants/{id}/export`（只读导出）与 `DELETE /v1/tenants/{id}/purge`（永久删除，需先软删除且 confirm 匹配 slug） |
+| 0.28.0 | 2026-10-31 | **安全与一致性修复**。① 工具执行边界新增授权复核（闸门 3）：`RuntimeToolExecutor` 执行前校验工具仍在会话 `tool_names` 内且仍获授权，未授权即记 FAILED、不产生外部副作用——注入过滤只决定"模型看不看得见"，不能当作执行许可。② 租户 `suspended`/`deleted` 现在真正拦截业务接口（会话/任务/运行/产物/设置/审批一律 403），平台管理接口不受影响以便恢复租户；注册表缺行按可用处理。③ 路由层 `HTTPException` 与 DTO 校验失败统一为 `{code,message,request_id}`，此前返回 `{"detail":...}`。④ `runtime_policy.max_tokens_per_step` 真正下发为请求 `max_tokens`（`model_config.max_tokens` 显式值优先）；`context_compression_target_ratio` 生效（保留的最近窗口不得超过摘要目标体积）。⑤ PolicyEngine 与 QuotaService 接入执行链：工具不可用或租户配额耗尽时拒绝执行。`risk_level` **不参与准入判定**——工具能否调用只由可见范围与用户授权决定。新增 `GET /v1/approvals`、`GET /v1/approvals/{id}`、`POST /v1/approvals/{id}/decision` 与 `approvals` 表，但当前**没有生产者**（保留给后续交互式确认流程，查询恒为空）。⑥ 新增 `GET /v1/tenants/{id}/export`（只读导出）与 `DELETE /v1/tenants/{id}/purge`（永久删除，需先软删除且 confirm 匹配 slug） |

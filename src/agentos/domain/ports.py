@@ -295,10 +295,6 @@ class ApprovalRepository(Protocol):
 
     async def list_pending_by_task(self, task_id: uuid.UUID, tenant_id: str) -> list[Approval]: ...
 
-    async def has_approved(self, *, tenant_id: str, task_id: uuid.UUID, tool_name: str) -> bool:
-        """该 Task 上是否存在「已批准且未过期」的对 tool_name 的审批。"""
-        ...
-
 
 @runtime_checkable
 class ArtifactRepository(Protocol):
