@@ -61,6 +61,9 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(__name__)
 
+# 对外声明的 API 版本，与 docs/api/README.md 的变更记录保持一致。
+_API_VERSION = "0.27.0"
+
 
 class _PoolEventReader:
     """Pool-level read-only wrapper for PostgresEventStore.
@@ -458,11 +461,11 @@ def create_app(
     app = FastAPI(
         title="AgentOS API",
         description=(
-            "通用 Agent Runtime HTTP 接口，"
+            "通用 Agent Runtime HTTP 接口：单一通用 Agent 能力，"
             "提供 Session、Task、AgentRun 和 AgentStep 的完整生命周期管理，"
-            "以及 SSE 事件流订阅能力。"
+            "以及插件与工具管理、OS 基座权限和 SSE 事件流订阅能力。"
         ),
-        version="0.3.0",
+        version=_API_VERSION,
         docs_url="/docs",
         redoc_url="/redoc",
         lifespan=_lifespan,

@@ -70,6 +70,8 @@ Prometheus 文本格式指标，无需认证（部署时必须由网络层限制
 
 ## AgentRun 接口
 
+AgentRun 是运行记录（一次 Agent 执行），不是可配置的 Agent 实体。`agent_id` 只是一个标识字符串——由 TaskLoopRunner 执行的会话固定写 `generic-agent`，该接口用于底层排障与直接驱动 Runtime。
+
 ### POST /v1/runs — 创建 AgentRun
 
 为当前租户创建一次新的 Agent 运行，初始状态为 `pending`。
@@ -231,151 +233,7 @@ running → completed / failed
 
 ---
 
-## Agent 管理接口（步骤五新增）
-
-### POST /v1/agents — 创建 Agent
-
-创建租户内的新 Agent，初始状态为 `draft`。
-
-**请求体**
-
-```json
-{
-  "name": "视频导演 Agent",
-  "slug": "video-director",
-  "description": "根据剧本生成分镜和视频"
-}
-```
-
-| 字段 | 类型 | 必填 | 说明 |
-|------|------|------|------|
-| `name` | string | 是 | 显示名称，1~256 字符 |
-| `slug` | string | 是 | URL 安全短标识，租户内唯一，1~128 字符 |
-| `description` | string | 否 | 描述，默认空字符串 |
-
-**响应（201）**：`AgentResponse`，见下方响应结构。
-
----
-
-### GET /v1/agents — 列出 Agent
-
-列出租户下所有 Agent，可按状态过滤，按 `created_at` 降序。
-
-**查询参数**
-
-| 参数 | 类型 | 说明 |
-|------|------|------|
-| `status` | string \| null | 可选，过滤状态：draft / active / archived |
-
-**响应（200）**：`AgentResponse` 数组。
-
----
-
-### GET /v1/agents/{agent_id} — 查询 Agent
-
-**路径参数**
-
-| 参数 | 类型 | 说明 |
-|------|------|------|
-| `agent_id` | UUID | Agent 唯一标识 |
-
-**响应（200）**：`AgentResponse`。
-
----
-
-### PATCH /v1/agents/{agent_id}/status — 更新 Agent 状态
-
-**路径参数**
-
-| 参数 | 类型 | 说明 |
-|------|------|------|
-| `agent_id` | UUID | Agent 唯一标识 |
-
-**请求体**
-
-```json
-{ "status": "active" }
-```
-
-**AgentStatus 状态机**
-
-```
-draft → active
-active → archived
-```
-
-归档（`archived`）是终态，不可再次迁移，返回 409 `CONFLICT`。
-
----
-
-### POST /v1/agents/{agent_id}/versions — 创建 AgentVersion
-
-**路径参数**
-
-| 参数 | 类型 | 说明 |
-|------|------|------|
-| `agent_id` | UUID | 归属 Agent |
-
-**请求体**
-
-```json
-{
-  "instructions": "你是一个视频导演助手...",
-  "model_config": { "provider": "anthropic", "model": "claude-opus-5-5" },
-  "tool_names": ["video.generate"],
-  "skill_names": []
-}
-```
-
-**响应（201）**：`AgentVersionResponse`，`published` 为 `false`。
-
----
-
-### POST /v1/agents/{agent_id}/versions/{version_id}/publish — 发布 AgentVersion
-
-将指定版本标记为已发布，配置锁定不可修改。
-
-**响应（200）**：`AgentVersionResponse`，`published` 变为 `true`。
-
----
-
-### AgentResponse 结构
-
-```json
-{
-  "id": "...",
-  "tenant_id": "tenant-abc",
-  "name": "视频导演 Agent",
-  "slug": "video-director",
-  "description": "根据剧本生成分镜和视频",
-  "status": "draft",
-  "created_at": "2026-09-27T10:00:00Z",
-  "updated_at": "2026-09-27T10:00:00Z"
-}
-```
-
----
-
-### AgentVersionResponse 结构
-
-```json
-{
-  "id": "...",
-  "agent_id": "...",
-  "tenant_id": "tenant-abc",
-  "version_number": 1,
-  "instructions": "你是一个视频导演助手...",
-  "model_config": { "provider": "anthropic", "model": "claude-opus-5-5" },
-  "tool_names": ["video.generate"],
-  "skill_names": [],
-  "published": false,
-  "created_at": "2026-09-27T10:00:00Z"
-}
-```
-
----
-
-## Session 与 Task 接口（步骤五新增）
+## Session 与 Task 接口
 
 ### POST /v1/sessions — 创建 Session
 
@@ -383,12 +241,15 @@ active → archived
 
 ```json
 {
-  "agent_id": "550e8400-...",
-  "agent_version_id": "661f9511-...",
   "instructions": "你是一个通用办公助手，所有回复使用中文。",
+  "model_config": { "provider": "new-api", "model": "gpt-5.6-sol" },
+  "tool_names": ["document.write_text"],
+  "runtime_policy": { "max_steps": 20 },
   "title": "2026年Q3广告片制作"
 }
 ```
+
+AgentOS 只提供**一个通用 Agent 能力**：会话的全部行为由 `instructions` / `model_config` / `tool_names` / `runtime_policy` 决定，不存在 Agent 与版本发布这一层。`tool_names` 里的工具必须是当前用户可用集合的子集，否则整体 403 并列出未授权工具名。
 
 `instructions` 为会话的通用系统指令，可选，缺省为空。它不写入事件流，而是在**每一轮**推理时作为首条 `system` 消息置于上下文最前面；留空则不添加该消息。`model_config`、`tool_names`、`runtime_policy` 与 `PATCH /v1/sessions/{session_id}/config` 语义一致。
 
@@ -908,7 +769,7 @@ my-plugin.zip
 
 ## 工具清单管理（0.15.0 新增）
 
-列出本租户可见的工具、查看详情，并把工具**下线**或重新**上线**。下线是运维动作而非删除：历史事件、会话配置、已发布的 AgentVersion 都不受影响，重新上线即恢复。
+列出本租户可见的工具、查看详情，并把工具**下线**或重新**上线**。下线是运维动作而非删除：历史事件与会话配置都不受影响，重新上线即恢复。
 
 工具来源由 `origin` 区分：
 
@@ -1079,7 +940,7 @@ AgentOS 自己的权限管理，与 chat-auth 的业务授权无关：chat-auth 
 |------|------|---------|
 | 0.1.0 | 2026-09-27 | 初始版本：健康检查、AgentRun CRUD、AgentStep 创建与列表 |
 | 0.2.0 | 2026-09-27 | 步骤四：新增数据库基础设施（无 API 变更） |
-| 0.3.0 | 2026-09-27 | 步骤五：Agent 管理、AgentVersion 发布、Session、Task、SSE 事件流 |
+| 0.3.0 | 2026-09-27 | 步骤五：Session、Task、SSE 事件流（早期规划的 Agent/AgentVersion 发布层已废弃，产品模型为单一通用 Agent 能力，见 0.27.0） |
 | 0.4.0 | 2026-10-12 | 会话附件：`POST /v1/sessions/{id}/attachments` 上传、Task `attachment_ids` 绑定、`AttachmentResponse`、SSE 工具事件 payload 说明 |
 | 0.5.0 | 2026-10-13 | **破坏性变更**：附件改为「随任务内联传递、不做存储」。`POST /v1/sessions/{id}/tasks` 变为 `multipart/form-data`（`input_message` + 可重复 `files`）；移除 `POST /v1/sessions/{id}/attachments` 与全部附件 CRUD 端点、`attachment_ids` 字段与 `AttachmentResponse`；附件不再落库/落盘，`AGENTOS_ATTACHMENT_STORAGE_DIR` 失效，`AGENTOS_ATTACHMENT_MAX_BYTES` 改为提交期单文件校验上限 |
 | 0.6.0 | 2026-10-14 | 计费上报：新增 `usage_recorded` 事件（每次模型调用的 token + 权威费用，`cost_status` 区分 pending/final）；用量记录改为按 `(tenant_id, correlation_id, category)` 幂等，修复任务重试时的重复计数 |
@@ -1108,3 +969,4 @@ AgentOS 自己的权限管理，与 chat-auth 的业务授权无关：chat-auth 
 | 0.24.0 | 2026-10-23 | **上下文正确性修复**（无接口签名变更）。① Session `instructions` 现在真正发给模型：它作为首条 `system` 消息进入每轮上下文（此前它被后续消息列表整体覆盖，模型从未收到）。② 附件清单改为**每轮注入**并插在最后一条用户消息之后：此前只在首轮注入，模型第一次工具调用后即丢失其余附件 ID，一次提交多个文件时只有第一个能被读取。③ 上下文投影的工具结果改为**保留首尾**（开头 400 + 结尾 120 字符，中间标注省略量与原长），此前只留开头会丢掉结构化结果的状态、`artifact_id` 与文档结论；多组中等体积工具结果累积超预算时改为统一压缩而非整组丢弃，整段历史得以保留 |
 | 0.25.0 | 2026-10-23 | **上下文压缩语义化改造**（无 HTTP 接口签名变更，`runtime_policy` 字段集合扩展）。① 删除全部首尾投影、中段省略与静默整轮裁剪：未达软阈值时被选中的消息一律原文发送，超预算直接返回明确的上下文压缩失败，不再有损兜底。② 达到软阈值时改用便宜模型生成**累积摘要**（输入为上一条 `CONTEXT_COMPACTED` 的摘要 + 其后的完整中间历史），摘要必须满足五节 Markdown 格式并受 `max_tokens` / `max_chars` 硬限制，空、超长、格式不合格、`finish_reason=length` 与可重试 Provider 错误重试有限次后显式失败。③ 窗口改为 token 模型：新增 `context_window_tokens` / `context_output_reserve_tokens` / `context_safety_margin_tokens` / `context_compression_trigger_ratio` / `context_compression_target_ratio` / `context_recent_tokens` / `context_summary_*` / `context_compression_max_attempts`，旧 `context_max_tokens` 折算兼容；Worker、Console、Session 共用 `parse_runtime_policy()` 校验，非法配置在写入时即 409。④ 检索新增 `min_sequence` 下界，向量与 BM25 不再召回已被最新摘要覆盖的事件。⑤ 压缩事件提交后才能在下一轮读到；压缩失败时 Task 以明确的 `error_message` 终止，不再以「执行异常」泛化，也不会调用主模型继续回答 |
 | 0.26.0 | 2026-10-28 | **OS 基座权限**（AgentOS 自己的工具授权，与 chat-auth 业务授权无关）。工具新增 `visibility`（`public` / `internal`，迁移 0013）；`internal` 工具默认拒绝，需 `os_tool_grants` 中存在 `(tenant_id, user_id, tool_name)` 授权行。判定唯一实现为 `grant_authorized_names.sql`，两道闸门共用：会话创建/更新配置超额**整体 403** 并列出未授权工具名；Worker 每轮加载工具定义时**只过滤不报错**，撤销后下一轮即失效。新增管理端点 `GET/POST/DELETE /v1/os/tool-grants` 与 `PUT /v1/os/tools/{tool_name}/visibility`（仅平台管理员 + `X-AgentOS-Tenant`，变更写 `os_tool_grant_audit`）。分库部署须 `migrate.py upgrade --all-tenants` 逐租户库应用迁移 |
+| 0.27.0 | 2026-10-31 | **文档清理**（无代码变更）：删除已废弃的 `/v1/agents` 整组章节（Agent 创建/列表/查询/状态、AgentVersion 创建与发布、`AgentResponse` / `AgentVersionResponse`）。AgentOS 的产品模型是**单一通用 Agent 能力**——Session 直接承载 `instructions` / `model_config` / `tool_names` / `runtime_policy`，不设 Agent 与版本发布层。`POST /v1/sessions` 请求体示例同步移除 `agent_id` / `agent_version_id`，并补上真实的 `model_config` / `tool_names` / `runtime_policy` 字段 |

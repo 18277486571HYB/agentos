@@ -12,7 +12,7 @@ AgentOS 是面向商业化 Agent 产品的 Python Agent 运行时与编排底座
 - 进程角色：`agentos-api` 和 `agentos-worker`
 - 身份与平台权限：`chat-auth`
 - 规范 Proto 与生成的 Python SDK：`chat-common`
-- API 版本：0.3.0（包含 Agent 管理、Session、Task、SSE 事件流）
+- API 版本：0.27.0（单一通用 Agent 能力：Session、Task、SSE 事件流、插件与工具、OS 基座权限）
 
 ### 已完成大步骤
 
@@ -26,6 +26,8 @@ AgentOS 是面向商业化 Agent 产品的 Python Agent 运行时与编排底座
 | 7（已完成） | Model Gateway、ContextEngine、TaskLoopRunner（完整 Agent Loop）|
 | 8（已完成） | Tool 领域模型、ExecutionCapability、GrpcChannelManager、ToolRegistryService |
 | 9（已完成） | Plugin/Skill 领域模型、PolicyEngine、QuotaService、UsageLedger、TenantManager、SecretRef |
+
+产品模型是**一个通用 Agent 能力**：没有 Agent 与 AgentVersion 发布层，会话的全部行为由 `instructions` / `model_config` / `tool_names` / `runtime_policy` 决定，插件负责提供工具能力。（早期规划过 Agent/Version/Publish，已废弃，相关接口与文档已移除。）
 
 ## 工程规则
 
@@ -281,7 +283,7 @@ JWKS 默认缓存 5 分钟。签发方（chat-auth）换了签名密钥而资源
 | `builtin` | 随代码发布的 26 个内置工具，bootstrap 幂等同步 | `__platform__`，所有租户共享同一行 | 租户级覆盖表 `tool_tenant_overrides` |
 | `external` | 租户上传插件里声明的工具 | 租户自己 | 工具行本身的 `status` |
 
-`GET /v1/tools` 列出本租户可见的工具，支持 `origin` / `status` 过滤、`q` 关键字搜索（匹配名称、展示名与描述，通配符按字面转义）与 `limit`/`offset` 分页；`total` 是应用全部过滤条件后的总条数。`POST /v1/tools/{id}/disable` 下线，`POST /v1/tools/{id}/enable` 重新上线。**下线是可逆的运维动作，不是删除**：历史事件、会话配置、已发布的 AgentVersion 都保持原样，重新上线即恢复。下线只影响「之后能否被调用」——已开始的 Run 用的是本轮推理开始时加载的工具 schema，下一轮才反映新状态。
+`GET /v1/tools` 列出本租户可见的工具，支持 `origin` / `status` 过滤、`q` 关键字搜索（匹配名称、展示名与描述，通配符按字面转义）与 `limit`/`offset` 分页；`total` 是应用全部过滤条件后的总条数。`POST /v1/tools/{id}/disable` 下线，`POST /v1/tools/{id}/enable` 重新上线。**下线是可逆的运维动作，不是删除**：历史事件与会话配置都保持原样，重新上线即恢复。下线只影响「之后能否被调用」——已开始的 Run 用的是本轮推理开始时加载的工具 schema，下一轮才反映新状态。
 
 ### OS 基座权限：谁能用哪个内部工具
 
@@ -438,7 +440,7 @@ uv run agentos-console ask --tenant-id <tenant-id> --session-id <session-uuid> "
 psql -U agentos -h 127.0.0.1 -p 55432 -d agentos -f scripts/schema.sql
 ```
 
-已有历史数据库升级前必须备份。存量库首次接入版本化迁移时，先按实际状态 `baseline`（如已手工执行过 schema.sql 的全部内容则 `--version 0007`），再 `upgrade`。历史 0002 Schema 中的 `sessions.agent_id` 和 `agent_version_id` 会被保留但改为可空，以兼容当前 Session Repository；不要直接删除历史数据或表。若旧库存在重复 `(session_id, sequence)` 或重复 Outbox 幂等键，必须先人工清理，不能绕过唯一约束。
+已有历史数据库升级前必须备份。存量库首次接入版本化迁移时，先按实际状态 `baseline`（如已手工执行过 schema.sql 的全部内容则 `--version 0007`），再 `upgrade`。历史 0002 Schema 遗留的 `sessions.agent_id` / `sessions.agent_version_id` 两列会被保留但改为可空（它们不属于当前产品模型，只为兼容旧库），不要直接删除历史数据或表。若旧库存在重复 `(session_id, sequence)` 或重复 Outbox 幂等键，必须先人工清理，不能绕过唯一约束。
 
 如果本地没有 `psql` 命令行，可以在 pgAdmin 或 DBeaver 中执行同一脚本。当前没有经过真实数据库连接验收时，只能报告单元测试通过，不能报告 Schema 升级或并发写入已验收。
 
