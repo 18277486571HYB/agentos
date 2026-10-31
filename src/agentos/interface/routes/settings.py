@@ -52,16 +52,22 @@ async def get_principal(request: Request) -> Principal:
 
     enforce(principal, get_rate_limiter())
 
-    from agentos.interface.platform_auth import TENANT_HEADER, is_platform_admin
+    from agentos.interface.platform_auth import (
+        TENANT_HEADER,
+        ensure_tenant_active,
+        is_platform_admin,
+    )
     from agentos.security.ports import AuthorizationError
 
     header_tenant = (request.headers.get(TENANT_HEADER) or "").strip()
     if header_tenant:
         if not is_platform_admin(principal):
             raise AuthorizationError("仅平台管理员可使用租户指定头")
+        await ensure_tenant_active(request, header_tenant)
         bind_tenant(header_tenant)
         return principal
 
+    await ensure_tenant_active(request, principal.tenant_id)
     bind_tenant(principal.tenant_id)
     return principal
 

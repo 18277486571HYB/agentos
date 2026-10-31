@@ -49,8 +49,10 @@ async def get_principal(request: Request) -> Principal:
     from agentos.bootstrap.rate_limit_runtime import get_rate_limiter
     from agentos.infrastructure.postgres.tenant_context import bind_tenant
     from agentos.infrastructure.throttling.dependency import enforce
+    from agentos.interface.platform_auth import ensure_tenant_active
 
     enforce(principal, get_rate_limiter())
+    await ensure_tenant_active(request, principal.tenant_id)
     bind_tenant(principal.tenant_id)
     return principal
 

@@ -57,6 +57,17 @@ async def verify_bearer(request: Request) -> Principal:
     return principal
 
 
+async def ensure_tenant_active(request: Request, tenant_id: str) -> None:
+    """业务路由入口的租户状态校验；租户被暂停/删除时抛 403。
+
+    平台管理面（``require_platform_principal`` 系）刻意不调用本函数——
+    租户被暂停后仍要能通过管理端恢复它。守卫未装配（未配置数据库）时跳过。
+    """
+    guard = getattr(request.app.state.container, "tenant_status_guard", None)
+    if guard is not None:
+        await guard.ensure_active(tenant_id)
+
+
 def _forbidden(message: str) -> AuthorizationError:
     return AuthorizationError(message)
 

@@ -10,7 +10,9 @@ import logging
 import uuid
 
 from fastapi import Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from agentos.application.run_repository import RunNotFoundError
 from agentos.application.use_cases.create_step import RunNotActiveError
@@ -159,4 +161,74 @@ async def handle_unhandled_exception(request: Request, exc: Exception) -> JSONRe
     return JSONResponse(
         status_code=500,
         content=_make_error("INTERNAL_ERROR", "服务器内部错误，请稍后重试", rid),
+    )
+
+
+# HTTP 状态码 → 统一错误码。路由里 `raise HTTPException` 也要落进同一套格式，
+# 否则调用方会在 `{code,message,request_id}` 与 `{detail}` 之间二选一。
+_CODE_BY_HTTP_STATUS: dict[int, str] = {
+    400: "VALIDATION_ERROR",
+    401: "UNAUTHENTICATED",
+    403: "FORBIDDEN",
+    404: "NOT_FOUND",
+    405: "METHOD_NOT_ALLOWED",
+    409: "CONFLICT",
+    413: "PAYLOAD_TOO_LARGE",
+    415: "UNSUPPORTED_MEDIA_TYPE",
+    422: "VALIDATION_ERROR",
+    429: "RATE_LIMITED",
+    500: "INTERNAL_ERROR",
+    502: "EXTERNAL_DEPENDENCY_FAILED",
+    503: "SERVICE_UNAVAILABLE",
+    504: "DEADLINE_EXCEEDED",
+}
+
+
+async def handle_http_exception(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+    """把路由层的 ``raise HTTPException(detail=...)`` 收敛成统一 ErrorResponse。
+
+    不改变状态码，只统一响应体；``headers``（如 429 的 Retry-After）原样保留。
+    """
+    rid = _request_id(request)
+    status_code = exc.status_code
+    code = _CODE_BY_HTTP_STATUS.get(status_code, "HTTP_ERROR")
+    detail = exc.detail
+    message = detail if isinstance(detail, str) else "请求未能完成"
+    if status_code >= 500:
+        LOGGER.error(
+            "请求以 HTTP 异常结束",
+            extra={"request_id": rid, "path": request.url.path, "status": status_code},
+        )
+    return JSONResponse(
+        status_code=status_code,
+        content=_make_error(code, message, rid),
+        headers=getattr(exc, "headers", None),
+    )
+
+
+async def handle_validation_error(
+    request: Request, exc: RequestValidationError
+) -> JSONResponse:
+    """请求体/查询参数不符合 DTO 时返回 422，格式与领域错误一致。
+
+    只回第一个错误的定位与原因：调用方需要知道改哪个字段，不需要整棵错误树。
+    原始输入刻意不回显，避免把用户提交的敏感值写进错误信息与日志。
+    """
+    rid = _request_id(request)
+    errors = exc.errors()
+    first = errors[0] if errors else {}
+    loc = ".".join(str(part) for part in first.get("loc", ()) if part != "body")
+    reason = str(first.get("msg", "参数校验失败"))
+    message = f"请求参数不合法：{loc} {reason}".strip() if loc else f"请求参数不合法：{reason}"
+    LOGGER.info(
+        "请求参数校验失败",
+        extra={
+            "request_id": rid,
+            "path": request.url.path,
+            "error_fields": [loc] if loc else [],
+        },
+    )
+    return JSONResponse(
+        status_code=422,
+        content=_make_error("VALIDATION_ERROR", message, rid),
     )

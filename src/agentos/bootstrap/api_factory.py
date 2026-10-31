@@ -375,6 +375,11 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             Callable[[], UnitOfWork],
             lambda: PostgresUnitOfWork(control_pool),
         )
+        # 租户状态守卫：被暂停/删除的租户不得继续调用业务接口。查询必须走
+        # 控制池（tenants 注册表在控制库），不能复用按租户头路由的 UoW。
+        from agentos.application.tenant_status_guard import TenantStatusGuard
+
+        tenant_status_guard = TenantStatusGuard(uow_factory=tenant_uow_factory)
         tenant_manager = TenantManager(
             uow_factory=tenant_uow_factory,
             provisioner=provisioner,
@@ -388,8 +393,14 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 if provisioner is not None
                 else None
             ),
+            # 暂停/恢复/删除后立即失效入口守卫的缓存。
+            status_guard=tenant_status_guard,
         )
-        app.state.container = replace(app.state.container, tenant_manager=tenant_manager)
+        app.state.container = replace(
+            app.state.container,
+            tenant_manager=tenant_manager,
+            tenant_status_guard=tenant_status_guard,
+        )
         LOGGER.info(
             "租户管理服务已就绪（provisioner=%s）",
             "已配置" if provisioner is not None else "未配置（单库模式）",
@@ -532,6 +543,16 @@ def create_app(
 
     app.add_exception_handler(InvalidTenantHeaderError, handle_invalid_tenant_header)  # type: ignore[arg-type]
     app.add_exception_handler(AgentOSError, handle_agent_os_error)  # type: ignore[arg-type]
+
+    # 统一错误格式：路由层的 HTTPException 与 DTO 校验失败也必须走
+    # {code, message, request_id}，否则调用方要同时处理两种错误结构。
+    from fastapi.exceptions import RequestValidationError
+    from starlette.exceptions import HTTPException as StarletteHTTPException
+
+    from agentos.interface.errors import handle_http_exception, handle_validation_error
+
+    app.add_exception_handler(StarletteHTTPException, handle_http_exception)  # type: ignore[arg-type]
+    app.add_exception_handler(RequestValidationError, handle_validation_error)  # type: ignore[arg-type]
     from agentos.infrastructure.throttling.dependency import (
         RateLimitExceededError,
         rate_limit_response,

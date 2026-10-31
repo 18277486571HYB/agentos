@@ -332,6 +332,11 @@ class TaskLoopRunner:
         agent_config, session_user_id, loop_config = await self._load_agent_config(
             session_id=session_id, tenant_id=tenant_id
         )
+        # 本次会话允许的工具范围。执行边界用它复核「模型没看到 ≠ 不能执行」：
+        # 注入过滤挡不住模型幻觉、提示注入或 Recovery 重放的历史 tool_call。
+        session_tool_names = frozenset(
+            name for name in agent_config.get("tool_names") or [] if isinstance(name, str)
+        )
 
         # 2. 创建 AgentRun
         run = await self._create_run(
@@ -424,6 +429,8 @@ class TaskLoopRunner:
                         fencing_token=fencing_token,
                         attachments=attachments,
                         principal_scopes=principal_scopes,
+                        user_id=session_user_id,
+                        session_tool_names=session_tool_names,
                     )
                     # 工具恢复不是一次新的模型推理，不消耗 max_steps。
                     # 下一轮必须重新构建上下文，确认 assistant/tool 配对已完整。
@@ -433,6 +440,12 @@ class TaskLoopRunner:
                 if lease_check is not None:
                     await lease_check()
                 model_config_value = dict(agent_config["model_config"])
+                # 单步输出上限：LoopConfig.max_tokens_per_step 是权威值，只有
+                # model_config 显式写了 max_tokens 时才以用户值为准（历史兼容）。
+                # 不写进 Session 配置，避免把运行策略悄悄持久化成模型参数。
+                model_config_value.setdefault(
+                    "max_tokens", loop_config.max_tokens_per_step
+                )
                 inference_messages = ctx.message_list
                 # 原生图片只在本次任务的首次推理轮次附带：图片已在首轮进入事件流，
                 # 后续轮次重复发送只会重复计费并挤占上下文。
@@ -588,6 +601,8 @@ class TaskLoopRunner:
                     fencing_token=fencing_token,
                     attachments=attachments,
                     principal_scopes=principal_scopes,
+                    user_id=session_user_id,
+                    session_tool_names=session_tool_names,
                 )
 
             else:
@@ -1178,8 +1193,14 @@ class TaskLoopRunner:
         fencing_token: int | None = None,
         attachments: list[InlineAttachment] | None = None,
         principal_scopes: frozenset[str] | None = None,
+        user_id: str | None = None,
+        session_tool_names: Collection[str] | None = None,
     ) -> None:
-        """并发执行所有工具调用，每次调用前写 Operation PENDING，完成后更新终态。"""
+        """并发执行所有工具调用，每次调用前写 Operation PENDING，完成后更新终态。
+
+        ``user_id`` 透传给执行器做授权复核；``session_tool_names`` 取自本次
+        Session 配置，执行器据此拒绝不在会话范围内的工具。
+        """
         completed_ids = completed_tool_call_ids or set()
         skipped_ids = {call.id for call in tool_calls if call.id in completed_ids}
         if skipped_ids:
@@ -1203,6 +1224,8 @@ class TaskLoopRunner:
                 fencing_token=fencing_token,
                 attachments=attachments,
                 principal_scopes=principal_scopes,
+                user_id=user_id,
+                session_tool_names=session_tool_names,
             )
             for index, tc in enumerate(tool_calls)
             if tc.id not in completed_ids
@@ -1228,6 +1251,8 @@ class TaskLoopRunner:
         fencing_token: int | None = None,
         attachments: list[InlineAttachment] | None = None,
         principal_scopes: frozenset[str] | None = None,
+        user_id: str | None = None,
+        session_tool_names: Collection[str] | None = None,
     ) -> None:
         """执行单个工具调用并持久化 Operation 和 TOOL_RESULT 事件。"""
         operation_id = str(uuid.uuid4())
@@ -1274,6 +1299,8 @@ class TaskLoopRunner:
                     task_id=str(task_id),
                     attachments=attachments,
                     principal_scopes=principal_scopes,
+                    user_id=user_id,
+                    session_tool_names=session_tool_names,
                 ),
                 cancel_event,
             )

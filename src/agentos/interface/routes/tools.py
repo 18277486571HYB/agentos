@@ -42,7 +42,11 @@ async def get_principal(request: Request) -> Principal:
     from agentos.bootstrap.rate_limit_runtime import get_rate_limiter
     from agentos.infrastructure.postgres.tenant_context import bind_tenant
     from agentos.infrastructure.throttling.dependency import enforce
-    from agentos.interface.platform_auth import TENANT_HEADER, is_platform_admin
+    from agentos.interface.platform_auth import (
+        TENANT_HEADER,
+        ensure_tenant_active,
+        is_platform_admin,
+    )
     from agentos.security.ports import AuthenticationError, AuthorizationError
 
     auth_header = request.headers.get("Authorization", "")
@@ -56,9 +60,11 @@ async def get_principal(request: Request) -> Principal:
     if header_tenant:
         if not is_platform_admin(principal):
             raise AuthorizationError("仅平台管理员可使用租户指定头")
+        await ensure_tenant_active(request, header_tenant)
         bind_tenant(header_tenant)
         return principal
 
+    await ensure_tenant_active(request, principal.tenant_id)
     bind_tenant(principal.tenant_id)
     return principal
 

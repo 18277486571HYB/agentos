@@ -58,6 +58,10 @@ async def get_principal(request: Request) -> Principal:
     from agentos.infrastructure.throttling.dependency import enforce
 
     enforce(principal, get_rate_limiter())
+    # 租户状态：被暂停/删除的租户不得继续调用业务接口（管理面另有入口）。
+    from agentos.interface.platform_auth import ensure_tenant_active
+
+    await ensure_tenant_active(request, principal.tenant_id)
     # RLS 配合：把已认证租户绑定到请求协程，后续本请求内所有 UoW 事务
     # 自动注入 app.tenant_id；contextvar 随请求任务生死，无需显式清理。
     from agentos.infrastructure.postgres.tenant_context import bind_tenant

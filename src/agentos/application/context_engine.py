@@ -280,11 +280,18 @@ class ContextEngine:
         compaction_event, post_compaction = self._split_at_last_compaction(all_events)
         post_compaction = self._drop_failed_task_steps(post_compaction)
         legacy_task_ids = self._legacy_task_ids(post_compaction)
+        # 保留的最近窗口受「摘要目标体积」约束：目标比例的语义是
+        # 「压缩后应落在什么量级」，因此尾窗口单独一项就不能超过它，
+        # 否则压完仍然超过目标，说明这次摘要没有实际收益。
+        # context_recent_tokens 显式配置时取两者较小值。
+        recent_cap = loop_config.context_compression_target_tokens
+        if loop_config.context_recent_tokens is not None:
+            recent_cap = min(recent_cap, loop_config.context_recent_tokens)
         recent_tail, middle_window = self._split_recent_tail(
             post_compaction,
             loop_config.context_recent_window,
             legacy_task_ids,
-            max_tokens=loop_config.context_recent_tokens,
+            max_tokens=recent_cap,
         )
         if not middle_window:
             return False

@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from agentos.application.run_service import RunApplicationService
     from agentos.application.settings_service import SettingsApplicationService
     from agentos.application.tenant_manager import TenantManager
+    from agentos.application.tenant_status_guard import TenantStatusGuard
     from agentos.bootstrap.platform_plugin_sync import PlatformPluginSync
     from agentos.bootstrap.tool_visibility_sync import PlatformToolVisibilitySync
     from agentos.domain.ports import EventStore
@@ -75,6 +76,8 @@ class ApplicationContainer:
     plugin_sync: PlatformPluginSync | None = None
     # 内置工具可见范围的跨库传播器（分库模式）：调整可见范围后由服务触发。
     tool_visibility_sync: PlatformToolVisibilitySync | None = None
+    # 租户状态守卫：entry 校验 suspended/deleted，避免暂停后旧令牌继续可用。
+    tenant_status_guard: TenantStatusGuard | None = None
 
 
 def build_container(config: AppConfig) -> ApplicationContainer:

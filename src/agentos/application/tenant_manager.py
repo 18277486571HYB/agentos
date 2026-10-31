@@ -34,6 +34,12 @@ class TenantBootstrapPort(Protocol):
     async def bootstrap(self, tenant_id: str) -> None: ...
 
 
+class TenantStatusGuardPort(Protocol):
+    """租户状态守卫的失效接口：状态变更后立即让缓存失效。"""
+
+    def invalidate(self, tenant_id: str) -> None: ...
+
+
 class TenantManager:
     """租户创建、状态变更和数据导出的应用服务。
 
@@ -48,10 +54,12 @@ class TenantManager:
         *,
         provisioner: TenantProvisionerPort | None = None,
         bootstrapper: TenantBootstrapPort | None = None,
+        status_guard: TenantStatusGuardPort | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._provisioner = provisioner
         self._bootstrapper = bootstrapper
+        self._status_guard = status_guard
 
     async def create_tenant(
         self,
@@ -102,7 +110,7 @@ class TenantManager:
             return list(await uow.tenants.list_all())
 
     async def suspend_tenant(self, *, tenant_id: uuid.UUID) -> Tenant:
-        """暂停租户（ACTIVE → SUSPENDED）；暂停期间 API 调用均被拒绝。"""
+        """暂停租户（ACTIVE → SUSPENDED）；暂停期间业务接口拒绝访问。"""
         async with self._uow_factory() as uow:
             tenant = await uow.tenants.get_by_id(tenant_id)
             if tenant is None:
@@ -110,6 +118,7 @@ class TenantManager:
             updated = tenant.with_status(TenantStatus.SUSPENDED)
             await uow.tenants.save(updated)
             await uow.commit()
+        self._invalidate(updated.slug)
         return updated
 
     async def reactivate_tenant(self, *, tenant_id: uuid.UUID) -> Tenant:
@@ -125,6 +134,7 @@ class TenantManager:
             updated = tenant.with_status(TenantStatus.ACTIVE)
             await uow.tenants.save(updated)
             await uow.commit()
+        self._invalidate(updated.slug)
         return updated
 
     async def delete_tenant(self, *, tenant_id: uuid.UUID) -> Tenant:
@@ -136,5 +146,11 @@ class TenantManager:
             updated = tenant.with_status(TenantStatus.DELETED)
             await uow.tenants.save(updated)
             await uow.commit()
+        self._invalidate(updated.slug)
         return updated
+
+    def _invalidate(self, slug: str) -> None:
+        """状态变更后让入口守卫的缓存立即失效，不必等 TTL 过期。"""
+        if self._status_guard is not None:
+            self._status_guard.invalidate(slug)
 
