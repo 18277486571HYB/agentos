@@ -16,10 +16,10 @@ import pytest
 from agentos.application.runtime_tool_executor import RuntimeToolExecutor
 from agentos.application.tenant_status_guard import TenantStatusGuard
 from agentos.domain.approval import Approval, ApprovalStatus
+from agentos.domain.errors import ForbiddenError
 from agentos.domain.loop import ToolCall, ToolResult
 from agentos.domain.tenant import Tenant, TenantStatus
 from agentos.domain.tool import RiskLevel, Tool, ToolSchema
-from agentos.security.ports import AuthorizationError
 
 
 class _Tenants:
@@ -73,14 +73,14 @@ async def test_active_tenant_passes() -> None:
 @pytest.mark.asyncio
 async def test_suspended_tenant_is_rejected() -> None:
     guard = _guard({"acme": _tenant("acme", TenantStatus.SUSPENDED)})
-    with pytest.raises(AuthorizationError):
+    with pytest.raises(ForbiddenError):
         await guard.ensure_active("acme")
 
 
 @pytest.mark.asyncio
 async def test_deleted_tenant_is_rejected() -> None:
     guard = _guard({"acme": _tenant("acme", TenantStatus.DELETED)})
-    with pytest.raises(AuthorizationError):
+    with pytest.raises(ForbiddenError):
         await guard.ensure_active("acme")
 
 
@@ -106,7 +106,7 @@ async def test_result_is_cached_until_invalidated() -> None:
     await guard.ensure_active("acme")
     # 显式失效后立刻拒绝。
     guard.invalidate("acme")
-    with pytest.raises(AuthorizationError):
+    with pytest.raises(ForbiddenError):
         await guard.ensure_active("acme")
 
 

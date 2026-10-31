@@ -24,8 +24,8 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
+from agentos.domain.errors import ForbiddenError
 from agentos.domain.tenant import TenantStatus
-from agentos.security.ports import AuthorizationError
 
 if TYPE_CHECKING:
     from agentos.domain.ports import UnitOfWork
@@ -53,13 +53,15 @@ class TenantStatusGuard:
         self._cache: dict[str, tuple[bool, float]] = {}
 
     async def ensure_active(self, tenant_id: str) -> None:
-        """租户不可用时抛 AuthorizationError（403）。"""
+        """租户不可用时抛 ForbiddenError（403）。"""
         if not tenant_id or tenant_id == PLATFORM_TENANT_ID:
             return
         if await self._is_active(tenant_id):
             return
         LOGGER.warning("拒绝来自不可用租户的请求", extra={"tenant_id": tenant_id})
-        raise AuthorizationError("租户当前不可用，请联系平台管理员")
+        # 用领域错误而不是认证层的 AuthorizationError：后者的响应文案是固定的
+        # 「权限不足」，运维看不出是被暂停了还是缺权限。
+        raise ForbiddenError("租户当前不可用（已暂停或已删除），请联系平台管理员")
 
     def invalidate(self, tenant_id: str) -> None:
         """状态变更后立即失效缓存，让暂停/恢复在本进程内马上生效。"""
