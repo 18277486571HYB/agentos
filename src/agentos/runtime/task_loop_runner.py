@@ -47,6 +47,7 @@ from agentos.domain.model_history import ToolLoopDiagnostics
 from agentos.domain.operation import Operation
 from agentos.domain.run import AgentRun, AgentStep, RunStatus
 from agentos.domain.runtime_policy import parse_runtime_policy
+from agentos.domain.usage import UsageCategory, UsageRecord
 from agentos.runtime.context import AgentContext
 
 if TYPE_CHECKING:
@@ -416,6 +417,7 @@ class TaskLoopRunner:
                         session_id=session_id,
                         tenant_id=tenant_id,
                         task_id=task_id,
+                        agent_id=run.agent_id,
                         step_index=steps_executed,
                         tool_calls=list(ctx.pending_tool_calls),
                         loop_config=loop_config,
@@ -587,6 +589,7 @@ class TaskLoopRunner:
                     session_id=session_id,
                     tenant_id=tenant_id,
                     task_id=task_id,
+                    agent_id=run.agent_id,
                     step_index=steps_executed - 1,
                     tool_calls=list(response.tool_calls),
                     # 新响应的 call 不应被更早轮次的同名 ID 抑制；
@@ -1181,6 +1184,7 @@ class TaskLoopRunner:
         session_id: uuid.UUID,
         tenant_id: str,
         task_id: uuid.UUID,
+        agent_id: str,
         step_index: int,
         tool_calls: list[ToolCall],
         loop_config: LoopConfig,
@@ -1212,6 +1216,7 @@ class TaskLoopRunner:
                 session_id=session_id,
                 tenant_id=tenant_id,
                 task_id=task_id,
+                agent_id=agent_id,
                 step_index=step_index,
                 tool_call_index=index,
                 tool_call=tc,
@@ -1239,6 +1244,7 @@ class TaskLoopRunner:
         session_id: uuid.UUID,
         tenant_id: str,
         task_id: uuid.UUID,
+        agent_id: str,
         step_index: int,
         tool_call_index: int = 0,
         tool_call: ToolCall,
@@ -1403,6 +1409,28 @@ class TaskLoopRunner:
                 fencing_token=fencing_token,
             )
             await u2.operations.save(final_op)
+            # 工具用量事实：一条记录代表一次执行尝试。逻辑调用去重靠
+            # metadata.logical_call_id（模型给出的 tool_call.id），重试时不变；
+            # 业务侧按 attempts 或 logical_calls 自行决定计费口径，AgentOS 不定价。
+            await u2.usage.save(
+                UsageRecord.create(
+                    tenant_id=tenant_id,
+                    agent_id=agent_id,
+                    category=UsageCategory.TOOL_CALL,
+                    quantity=1,
+                    session_id=session_id,
+                    task_id=task_id,
+                    run_id=run_id,
+                    correlation_id=f"tool:{operation_id}",
+                    metadata={
+                        "tool_name": tool_call.tool_name,
+                        "logical_call_id": tool_call.id,
+                        "operation_id": operation_id,
+                        "status": final_op.status.value,
+                        "step_index": step_index,
+                    },
+                )
+            )
             tool_event = AgentEvent.create(
                 tenant_id=tenant_id,
                 session_id=session_id,

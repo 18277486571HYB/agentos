@@ -136,8 +136,38 @@ class UsageModelSummary:
 
 
 @dataclass(frozen=True, slots=True)
+class ToolUsageSummary:
+    """某一工具在统计窗口内的调用次数聚合。
+
+    AgentOS 只提供次数事实，不判断业务侧怎么定价：
+
+    - ``attempts``：实际执行尝试次数，每次执行产生一条 ``tool_call`` 记录；
+    - ``logical_calls``：按模型给出的 ``tool_call.id`` 去重后的逻辑调用次数；
+    - ``success`` / ``failed`` / ``unknown``：按最终判定状态拆分。
+
+    重试或 Recovery 会让 ``attempts`` 大于 ``logical_calls``，业务侧按需要
+    选择计费口径，AgentOS 不做选择。
+    """
+
+    tool_name: str
+    attempts: int
+    logical_calls: int
+    success: int
+    failed: int
+    unknown: int
+
+
+@dataclass(frozen=True, slots=True)
+class UsageRecordPage:
+    """按时间倒序的用量明细分页。"""
+
+    items: tuple[UsageRecord, ...]
+    total: int
+
+
+@dataclass(frozen=True, slots=True)
 class UsageSummary:
-    """租户在统计窗口内的用量总账，供 ops.get_usage_summary 与内部查询使用。
+    """租户在统计窗口内的用量总账，供计量查询接口与内部查询使用。
 
     ``cost_micro_usd`` 只统计已由成本对账确认权威费用的调用；
     ``unresolved_cost_records`` 是窗口内仍未取到费用的调用数，提示金额可能偏低。
@@ -154,6 +184,8 @@ class UsageSummary:
     record_count: int
     model_count: int
     models: tuple[UsageModelSummary, ...] = ()
+    until: datetime | None = None
+    tools: tuple[ToolUsageSummary, ...] = ()
 
     @property
     def total_tokens(self) -> int:

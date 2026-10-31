@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from agentos.application.settings_service import SettingsApplicationService
     from agentos.application.tenant_manager import TenantManager
     from agentos.application.tenant_status_guard import TenantStatusGuard
+    from agentos.application.usage_query_service import UsageQueryService
     from agentos.bootstrap.platform_plugin_sync import PlatformPluginSync
     from agentos.bootstrap.tool_visibility_sync import PlatformToolVisibilitySync
     from agentos.domain.ports import EventStore
@@ -78,6 +79,8 @@ class ApplicationContainer:
     tool_visibility_sync: PlatformToolVisibilitySync | None = None
     # 租户状态守卫：entry 校验 suspended/deleted，避免暂停后旧令牌继续可用。
     tenant_status_guard: TenantStatusGuard | None = None
+    # 用量计量查询（只读）：token/费用透传 New API，工具只给次数，不做定价。
+    usage_service: UsageQueryService | None = None
 
 
 def build_container(config: AppConfig) -> ApplicationContainer:

@@ -12,7 +12,7 @@ AgentOS 是面向商业化 Agent 产品的 Python Agent 运行时与编排底座
 - 进程角色：`agentos-api` 和 `agentos-worker`
 - 身份与平台权限：`chat-auth`
 - 规范 Proto 与生成的 Python SDK：`chat-common`
-- API 版本：0.28.0（单一通用 Agent 能力：Session、Task、SSE 事件流、插件与工具、OS 基座权限）
+- API 版本：0.29.0（单一通用 Agent 能力：Session、Task、SSE 事件流、插件与工具、OS 基座权限、用量计量）
 
 ### 已完成大步骤
 
@@ -181,6 +181,23 @@ SSE 的 `event: delta` 瞬时增量（reasoning / content token）经 **RabbitMQ
 设计要点：模型调用路径**绝不因费用回查而增加延迟**；候选来自 `usage_records` 中「已结算 token、尚未写费用终态」的行（**DB 即队列**，无需额外表）；回查依赖 New API 的 `X-Oneapi-Request-Id` 响应头，与日志行 `request_id` 同值。查不到费用或未配置 PAT 时只下发 token，费用保持未知而**不伪造**。用量记录以 `(tenant_id, correlation_id, category)` 唯一约束保证幂等——任务重试/恢复不会重复计数。
 
 **失败收敛**：超过对账窗口（缺省 30 分钟）仍未取到权威费用的调用，会被写入一条 `llm_cost_unresolved` 终态标记并补发 `cost_status="unresolved"` 事件——费用显式「未知」，账本收敛，业务侧可按 category 精确区分「已计费 / 费用未知」，不存在永久 pending。
+
+### 用量查询接口：业务侧计费的数据源
+
+基座只做**计量**，不做**定价**：模型费用直接透传 New API 的权威结算，工具只给次数。业务侧拿这两份事实自行决定怎么收费、出账和扣余额——AgentOS 里没有价格表、套餐、余额或账期。
+
+| 端点 | 内容 |
+|---|---|
+| `GET /v1/usage/summary` | 窗口内 token 合计、New API 权威费用（微美元）、按模型明细，以及按工具次数明细 |
+| `GET /v1/usage/records` | 窗口内用量明细分页（时间倒序），可按 `category` / `tool_name` 过滤，响应含 `total` |
+
+口径：
+
+- **模型**：费用只累加已由成本对账确认的 `llm_cost` 行；`unresolved_cost_records` > 0 表示窗口内仍有调用未取到费用，金额可能偏低，接口不会把未知费用当作 0。
+- **工具**：每次执行（尝试）写入一条 `tool_call` 记录，`attempts` 是尝试次数，`logical_calls` 是按模型给出的 `tool_call.id` 去重后的逻辑调用次数，另按 `success` / `failed` / `unknown` 拆分。重试或 Recovery 会让 `attempts` 大于 `logical_calls`，**业务侧自行选择按哪个口径计费**，基座不做选择也不记金额。
+- 记录 append-only；`tool:<operation_id>` 作为幂等键，任务重试不会把同一次执行重复计入。
+
+`since` 缺省为最近 24 小时，`until` 缺省为当前时间；租户一律取自已认证 Principal，不接受查询参数指定租户。
 
 相关环境变量：
 

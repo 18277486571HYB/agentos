@@ -17,8 +17,11 @@ import asyncpg  # type: ignore[import-untyped]
 
 from agentos.domain.usage import (
     CostReconciliationItem,
+    ToolUsageSummary,
+    UsageCategory,
     UsageModelSummary,
     UsageRecord,
+    UsageRecordPage,
     UsageSummary,
 )
 
@@ -34,6 +37,9 @@ _SQL_SUM_TOKENS = _load_sql("usage_sum_tokens.sql")
 _SQL_SUM_TOOL_CALLS = _load_sql("usage_sum_tool_calls.sql")
 _SQL_SUMMARY = _load_sql("usage_summary.sql")
 _SQL_SUMMARY_BY_MODEL = _load_sql("usage_summary_by_model.sql")
+_SQL_SUMMARY_TOOLS = _load_sql("usage_summary_tools.sql")
+_SQL_LIST_RECORDS = _load_sql("usage_list_records.sql")
+_SQL_COUNT_RECORDS = _load_sql("usage_count_records.sql")
 _SQL_COST_PENDING = _load_sql("usage_cost_pending.sql")
 _SQL_COST_EXPIRED = _load_sql("usage_cost_expired.sql")
 _SQL_IDEMPOTENCY_CLAIM = _load_sql("usage_idempotency_claim.sql")
@@ -114,11 +120,14 @@ class PostgresUsageRepository:
         tenant_id: str,
         *,
         since: datetime,
+        until: datetime | None = None,
         model_limit: int = 10,
     ) -> UsageSummary:
         """聚合租户在时间窗口内的用量总账，并返回按费用倒序的模型明细。"""
-        row = await self._conn.fetchrow(_SQL_SUMMARY, tenant_id, since)
-        model_rows = await self._conn.fetch(_SQL_SUMMARY_BY_MODEL, tenant_id, since, model_limit)
+        row = await self._conn.fetchrow(_SQL_SUMMARY, tenant_id, since, until)
+        model_rows = await self._conn.fetch(
+            _SQL_SUMMARY_BY_MODEL, tenant_id, since, until, model_limit
+        )
         models = tuple(
             UsageModelSummary(
                 model_id=str(item["model_id"]),
@@ -142,6 +151,7 @@ class PostgresUsageRepository:
                 record_count=0,
                 model_count=0,
                 models=models,
+                until=until,
             )
         return UsageSummary(
             tenant_id=tenant_id,
@@ -155,6 +165,72 @@ class PostgresUsageRepository:
             record_count=int(row["record_count"]),
             model_count=int(row["model_count"]),
             models=models,
+            until=until,
+        )
+
+    async def summarize_tools(
+        self,
+        tenant_id: str,
+        *,
+        since: datetime,
+        until: datetime | None = None,
+    ) -> list[ToolUsageSummary]:
+        """按工具聚合调用次数；只有次数事实，没有任何价格或金额。"""
+        rows = await self._conn.fetch(_SQL_SUMMARY_TOOLS, tenant_id, since, until)
+        return [
+            ToolUsageSummary(
+                tool_name=str(row["tool_name"]),
+                attempts=int(row["attempts"]),
+                logical_calls=int(row["logical_calls"]),
+                success=int(row["success"]),
+                failed=int(row["failed"]),
+                unknown=int(row["unknown"]),
+            )
+            for row in rows
+        ]
+
+    async def list_records(
+        self,
+        tenant_id: str,
+        *,
+        since: datetime,
+        until: datetime | None = None,
+        category: UsageCategory | None = None,
+        tool_name: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> UsageRecordPage:
+        """按时间倒序返回用量明细，附带同条件总数。"""
+        category_value = category.value if category is not None else None
+        rows = await self._conn.fetch(
+            _SQL_LIST_RECORDS, tenant_id, since, until, category_value, tool_name, limit, offset
+        )
+        total_row = await self._conn.fetchrow(
+            _SQL_COUNT_RECORDS, tenant_id, since, until, category_value, tool_name
+        )
+        return UsageRecordPage(
+            items=tuple(self._to_record(row) for row in rows),
+            total=int(total_row["total"]) if total_row is not None else 0,
+        )
+
+    def _to_record(self, row: asyncpg.Record) -> UsageRecord:
+        metadata = row["metadata"]
+        if isinstance(metadata, str):
+            metadata = json.loads(metadata)
+        return UsageRecord(
+            id=row["id"],
+            tenant_id=row["tenant_id"],
+            agent_id=row["agent_id"],
+            session_id=row["session_id"],
+            task_id=row["task_id"],
+            run_id=row["run_id"],
+            category=UsageCategory(row["category"]),
+            quantity=int(row["quantity"]),
+            model_id=row["model_id"],
+            unit_cost_micro_usd=int(row["unit_cost_micro_usd"]),
+            correlation_id=row["correlation_id"],
+            metadata=dict(metadata or {}),
+            occurred_at=row["occurred_at"],
         )
 
     async def list_expired_cost(

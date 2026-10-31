@@ -227,6 +227,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         repo: RunRepository = PostgresRunRepository(pool=pool)
         service = RunApplicationService(repo)
 
+        from agentos.application.usage_query_service import UsageQueryService
         from agentos.infrastructure.postgres.unit_of_work import PostgresUnitOfWork
 
         def _uow_factory() -> PostgresUnitOfWork:
@@ -276,6 +277,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             context_engine_factory=_context_engine_factory,
             plugin_sync=platform_plugin_sync,
             tool_visibility_sync=tool_visibility_sync,
+            usage_service=UsageQueryService(uow_factory=typed_uow_factory),
         )
         LOGGER.info(
             "数据库连接池初始化完成，RunApplicationService、UnitOfWork 工厂和 "
@@ -537,6 +539,10 @@ def create_app(
     from agentos.interface.routes import approvals as approvals_router
 
     app.include_router(approvals_router.router)
+
+    from agentos.interface.routes import usage as usage_router
+
+    app.include_router(usage_router.router)
 
     app.add_exception_handler(AuthenticationError, handle_authentication_error)  # type: ignore[arg-type]
     app.add_exception_handler(AuthorizationError, handle_authorization_error)  # type: ignore[arg-type]

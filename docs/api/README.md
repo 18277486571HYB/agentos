@@ -1040,6 +1040,112 @@ AgentOS 自己的权限管理，与 chat-auth 的业务授权无关：chat-auth 
 
 ---
 
+## 用量计量接口（0.29.0 新增）
+
+基座只做**计量**，不做**定价**：模型费用直接透传 New API 的权威结算，工具只返回调用次数。业务侧拿这些事实自行决定怎么收费、出账和扣余额——AgentOS 内没有价格表、套餐、余额或账期。
+
+两个端点都需要租户令牌（`Authorization: Bearer <token>`），租户固定取自已认证 Principal，不接受查询参数指定租户。
+
+### GET /v1/usage/summary — 租户用量汇总
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `since` | ISO 8601 | 否 | 窗口起点，缺省为最近 24 小时 |
+| `until` | ISO 8601 | 否 | 窗口终点（不含），缺省为当前时间 |
+| `model_limit` | int | 否 | 按模型明细最大条数，1–50，缺省 10 |
+
+**响应（200）**
+
+```json
+{
+  "tenant_id": "acme",
+  "since": "2026-10-30T00:00:00Z",
+  "until": null,
+  "input_tokens": 33911,
+  "output_tokens": 9808,
+  "total_tokens": 43719,
+  "tool_attempts": 12,
+  "tool_logical_calls": 10,
+  "cost_micro_usd": 3000,
+  "cost_usd": 0.003,
+  "cost_records": 8,
+  "unresolved_cost_records": 1,
+  "models": [
+    {
+      "model_id": "gpt-5.6-sol",
+      "input_tokens": 33911,
+      "output_tokens": 9808,
+      "total_tokens": 43719,
+      "cost_micro_usd": 3000,
+      "cost_usd": 0.003,
+      "unresolved_cost_records": 1
+    }
+  ],
+  "tools": [
+    {
+      "tool_name": "document.read",
+      "attempts": 3,
+      "logical_calls": 2,
+      "success": 2,
+      "failed": 0,
+      "unknown": 1
+    }
+  ]
+}
+```
+
+口径：
+
+- **模型费用**只累加已由成本对账确认的 `llm_cost` 行；`unresolved_cost_records` > 0 表示窗口内仍有调用未取到费用，金额可能偏低。接口不会把未知费用当作 0。
+- **工具次数**：每次执行（尝试）写一条 `tool_call` 记录。`attempts` 是尝试次数，`logical_calls` 是按模型给出的 `tool_call.id` 去重后的逻辑调用次数，`success` / `failed` / `unknown` 是最终判定状态。重试或 Recovery 会让 `attempts` 大于 `logical_calls`——**业务侧自行选择按哪个口径计费**。
+
+### GET /v1/usage/records — 租户用量明细
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `since` | ISO 8601 | 否 | 窗口起点，缺省为最近 24 小时 |
+| `until` | ISO 8601 | 否 | 窗口终点（不含） |
+| `category` | string | 否 | 用量类别过滤：`llm_input_tokens` / `llm_output_tokens` / `llm_cost` / `llm_cost_unresolved` / `tool_call` / `capability_unit` / `storage_bytes`；非法值 400 |
+| `tool_name` | string | 否 | 工具名过滤（仅 `tool_call` 记录） |
+| `limit` | int | 否 | 本页最大条数，1–200，缺省 50 |
+| `offset` | int | 否 | 偏移量，缺省 0 |
+
+**响应（200）**：按 `occurred_at` 倒序。
+
+```json
+{
+  "items": [
+    {
+      "id": "...",
+      "category": "tool_call",
+      "quantity": 1,
+      "model_id": null,
+      "unit_cost_micro_usd": 0,
+      "cost_micro_usd": 0,
+      "correlation_id": "tool:0f0c...",
+      "session_id": "...",
+      "task_id": "...",
+      "run_id": "...",
+      "occurred_at": "2026-10-31T09:12:00Z",
+      "metadata": {
+        "tool_name": "document.read",
+        "logical_call_id": "call-1",
+        "operation_id": "0f0c...",
+        "status": "success",
+        "step_index": 0
+      }
+    }
+  ],
+  "total": 122,
+  "limit": 50,
+  "offset": 0
+}
+```
+
+记录是 append-only 事实，业务侧可据此做增量同步或对账。`correlation_id` 对工具记录形如 `tool:<operation_id>`，任务重试不会把同一次执行重复计入。
+
+---
+
 ## 接口变更记录
 
 | 版本 | 日期 | 变更说明 |
@@ -1077,3 +1183,4 @@ AgentOS 自己的权限管理，与 chat-auth 的业务授权无关：chat-auth 
 | 0.26.0 | 2026-10-28 | **OS 基座权限**（AgentOS 自己的工具授权，与 chat-auth 业务授权无关）。工具新增 `visibility`（`public` / `internal`，迁移 0013）；`internal` 工具默认拒绝，需 `os_tool_grants` 中存在 `(tenant_id, user_id, tool_name)` 授权行。判定唯一实现为 `grant_authorized_names.sql`，两道闸门共用：会话创建/更新配置超额**整体 403** 并列出未授权工具名；Worker 每轮加载工具定义时**只过滤不报错**，撤销后下一轮即失效。新增管理端点 `GET/POST/DELETE /v1/os/tool-grants` 与 `PUT /v1/os/tools/{tool_name}/visibility`（仅平台管理员 + `X-AgentOS-Tenant`，变更写 `os_tool_grant_audit`）。分库部署须 `migrate.py upgrade --all-tenants` 逐租户库应用迁移 |
 | 0.27.0 | 2026-10-31 | **文档清理**（无代码变更）：删除已废弃的 `/v1/agents` 整组章节（Agent 创建/列表/查询/状态、AgentVersion 创建与发布、`AgentResponse` / `AgentVersionResponse`）。AgentOS 的产品模型是**单一通用 Agent 能力**——Session 直接承载 `instructions` / `model_config` / `tool_names` / `runtime_policy`，不设 Agent 与版本发布层。`POST /v1/sessions` 请求体示例同步移除 `agent_id` / `agent_version_id`，并补上真实的 `model_config` / `tool_names` / `runtime_policy` 字段 |
 | 0.28.0 | 2026-10-31 | **安全与一致性修复**。① 工具执行边界新增授权复核（闸门 3）：`RuntimeToolExecutor` 执行前校验工具仍在会话 `tool_names` 内且仍获授权，未授权即记 FAILED、不产生外部副作用——注入过滤只决定"模型看不看得见"，不能当作执行许可。② 租户 `suspended`/`deleted` 现在真正拦截业务接口（会话/任务/运行/产物/设置/审批一律 403），平台管理接口不受影响以便恢复租户；注册表缺行按可用处理。③ 路由层 `HTTPException` 与 DTO 校验失败统一为 `{code,message,request_id}`，此前返回 `{"detail":...}`。④ `runtime_policy.max_tokens_per_step` 真正下发为请求 `max_tokens`（`model_config.max_tokens` 显式值优先）；`context_compression_target_ratio` 生效（保留的最近窗口不得超过摘要目标体积）。⑤ PolicyEngine 与 QuotaService 接入执行链：工具不可用或租户配额耗尽时拒绝执行。`risk_level` **不参与准入判定**——工具能否调用只由可见范围与用户授权决定。新增 `GET /v1/approvals`、`GET /v1/approvals/{id}`、`POST /v1/approvals/{id}/decision` 与 `approvals` 表，但当前**没有生产者**（保留给后续交互式确认流程，查询恒为空）。⑥ 新增 `GET /v1/tenants/{id}/export`（只读导出）与 `DELETE /v1/tenants/{id}/purge`（永久删除，需先软删除且 confirm 匹配 slug） |
+| 0.29.0 | 2026-10-31 | **用量计量接口**。新增 `GET /v1/usage/summary`（token 合计 + New API 权威费用 + 按模型明细 + 按工具次数）与 `GET /v1/usage/records`（用量明细分页，支持 `category` / `tool_name` 过滤）。基座只计量不定价：模型费用透传 New API 结算结果，工具只返回 `attempts` / `logical_calls` / `success` / `failed` / `unknown`，不含任何金额。工具调用现在真正写入执行链：每次执行（尝试）在工具结果事件的同一事务内写一条 `tool_call` 用量记录，`correlation_id=tool:<operation_id>` 保证重试不重复计数，`metadata.logical_call_id` 保留模型给出的 `tool_call.id` 以便业务侧去重。`summarize_usage` 增加 `until` 上界 |

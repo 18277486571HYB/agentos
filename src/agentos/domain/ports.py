@@ -33,7 +33,14 @@ from agentos.domain.task import RecoveryClaim, Task, TaskStatus
 from agentos.domain.tenant import Tenant
 from agentos.domain.tool import Tool, ToolOrigin, ToolStatus, ToolVisibility
 from agentos.domain.tool_authorization import ToolGrant, ToolGrantAction
-from agentos.domain.usage import CostReconciliationItem, UsageRecord, UsageSummary
+from agentos.domain.usage import (
+    CostReconciliationItem,
+    ToolUsageSummary,
+    UsageCategory,
+    UsageRecord,
+    UsageRecordPage,
+    UsageSummary,
+)
 
 # ──────────────────────────────────────────────
 # 基础工具 Port
@@ -350,9 +357,34 @@ class UsageRepository(Protocol):
         tenant_id: str,
         *,
         since: datetime,
+        until: datetime | None = None,
         model_limit: int = 10,
     ) -> UsageSummary:
         """聚合租户在时间窗口内的 token / 工具调用 / 费用，并给出按模型明细。"""
+        ...
+
+    async def summarize_tools(
+        self,
+        tenant_id: str,
+        *,
+        since: datetime,
+        until: datetime | None = None,
+    ) -> list[ToolUsageSummary]:
+        """按工具聚合调用次数（尝试/逻辑调用/成功/失败/未知），不含任何定价。"""
+        ...
+
+    async def list_records(
+        self,
+        tenant_id: str,
+        *,
+        since: datetime,
+        until: datetime | None = None,
+        category: UsageCategory | None = None,
+        tool_name: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> UsageRecordPage:
+        """按时间倒序返回用量明细分页。"""
         ...
 
 

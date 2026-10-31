@@ -92,6 +92,8 @@ def test_openapi_lists_session_and_os_routes(client: TestClient) -> None:
     assert "/v1/sessions/{session_id}/tasks" in paths
     assert "/v1/os/tool-grants" in paths
     assert "/v1/tools" in paths
+    assert "/v1/usage/summary" in paths
+    assert "/v1/usage/records" in paths
 
 
 # ---------------------------------------------------------------------------
@@ -121,6 +123,31 @@ def test_os_permissions_requires_platform_admin(client: TestClient) -> None:
 def test_os_permissions_requires_tenant_header_for_admin(client: TestClient) -> None:
     """平台管理员缺租户头 → 400 VALIDATION_ERROR（授权行按租户隔离）。"""
     response = client.get("/v1/os/tool-grants", headers=_auth("admin-token"))
+    assert response.status_code == 400
+    assert _assert_unified(response)["code"] == "VALIDATION_ERROR"
+
+
+# ---------------------------------------------------------------------------
+# 用量计量接口
+# ---------------------------------------------------------------------------
+
+
+def test_usage_summary_requires_token(client: TestClient) -> None:
+    response = client.get("/v1/usage/summary")
+    assert response.status_code == 401
+    assert _assert_unified(response)["code"] == "UNAUTHENTICATED"
+
+
+def test_usage_summary_returns_503_without_database(client: TestClient) -> None:
+    """未配置数据库时用量服务为 None：503 而不是 500。"""
+    response = client.get("/v1/usage/summary", headers=_auth())
+    assert response.status_code == 503
+    assert _assert_unified(response)["code"] == "SERVICE_UNAVAILABLE"
+
+
+def test_usage_records_rejects_unknown_category(client: TestClient) -> None:
+    """非法 category 必须 400，而不是交给数据库后变成 500。"""
+    response = client.get("/v1/usage/records", headers=_auth(), params={"category": "nope"})
     assert response.status_code == 400
     assert _assert_unified(response)["code"] == "VALIDATION_ERROR"
 
