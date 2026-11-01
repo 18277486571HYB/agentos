@@ -32,6 +32,7 @@ _SQL_CLAIM_STALE_RECOVERY = _load_sql("task_claim_stale_recovery.sql")
 _SQL_RECOVER_CLAIMED = _load_sql("task_recover_claimed.sql")
 _SQL_LIST_PENDING = _load_sql("task_list_pending.sql")
 _SQL_LIST_BY_SESSION = _load_sql("task_list_by_session.sql")
+_SQL_COUNT_ACTIVE = _load_sql("task_count_active.sql")
 
 
 def _utc(dt: datetime | None) -> datetime | None:
@@ -157,6 +158,10 @@ class PostgresTaskRepository:
         """返回 PENDING 状态的 Task 列表，Worker 拾取用（跨租户）。"""
         rows = await self._conn.fetch(_SQL_LIST_PENDING, limit)
         return [_row_to_task(r) for r in rows]
+
+    async def count_active(self, tenant_id: str) -> int:
+        """统计租户未结束的 Task 数（套餐在途任务上限判断用）。"""
+        return int(await self._conn.fetchval(_SQL_COUNT_ACTIVE, tenant_id) or 0)
 
     async def list_by_session(
         self,

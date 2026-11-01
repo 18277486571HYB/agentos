@@ -1,9 +1,17 @@
 """PluginService：插件上传、安装、卸载和内置插件管理。
 
-流程（无审核模式）：
-  1. 上传插件 manifest → 直接创建 Plugin（状态 ACTIVE，跳过 PENDING_REVIEW）
+流程（默认，无审核模式）：
+  1. 上传插件 manifest → 创建 Plugin（状态 ACTIVE）
   2. 点击安装 → Plugin.install() → 状态 INSTALLED，把 manifest.tools 写入 tool_registry
   3. 卸载 → Plugin.uninstall() → 状态回到 ACTIVE，tool_registry 条目标记 DISABLED
+
+启用 ``require_review`` 时改为四眼流程：
+  1. 上传 → PENDING_REVIEW（不写工具）
+  2. POST /v1/plugins/{id}/approve → ACTIVE
+  3. 之后与默认流程相同
+
+所有上传都会先过 ``plugin_governance``：端点 scheme/内网准入、声明上限、
+manifest_hash；安装前重算摘要，声明被改动则拒绝。
 
 规则：
 - 只依赖 domain 实体和 UnitOfWork Port。
@@ -14,12 +22,15 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from typing import TYPE_CHECKING, Any
 
+from agentos.application.plugin_governance import (
+    compute_manifest_hash,
+    validate_plugin_declaration,
+    verify_manifest_integrity,
+)
 from agentos.domain.errors import ConflictError, NotFoundError
 from agentos.domain.plugin import Plugin, PluginManifest, PluginStatus, PluginStatusError
 from agentos.domain.tool import RiskLevel, Tool, ToolOrigin, ToolSchema, ToolStatus
@@ -29,10 +40,25 @@ if TYPE_CHECKING:
 
 
 class PluginService:
-    """插件生命周期管理：上传、安装、卸载、列表。"""
+    """插件生命周期管理：上传、安装、卸载、列表。
 
-    def __init__(self, uow_factory: Callable[[], UnitOfWork]) -> None:
+    ``endpoint_allowlist`` 与 ``require_review`` 是生产级治理开关：
+
+    - allowlist 中的主机（或 ``*.domain`` / ``*``）可以绕过「禁止私网端点」规则；
+    - ``require_review`` 为真时，上传先进入 ``PENDING_REVIEW``，必须显式审批
+      才能安装（四眼原则）；平台管理员上传内置插件仍走同一流程。
+    """
+
+    def __init__(
+        self,
+        uow_factory: Callable[[], UnitOfWork],
+        *,
+        endpoint_allowlist: Collection[str] = (),
+        require_review: bool = False,
+    ) -> None:
         self._uow_factory = uow_factory
+        self._endpoint_allowlist = tuple(endpoint_allowlist)
+        self._require_review = require_review
 
     async def upload_plugin(
         self,
@@ -46,25 +72,30 @@ class PluginService:
         required_scopes: list[str],
         entry_endpoint: str,
         metadata: dict[str, Any] | None = None,
+        actor: str | None = None,
     ) -> Plugin:
-        """上传插件 manifest，直接进入 ACTIVE 状态（无审核流程）。
+        """上传插件 manifest。
 
-        tools 格式：[{"name", "description", "input_schema", "risk_level"}]。
-        完整定义随 manifest 落库（``tool_definitions``），安装时才能还原出
-        带参数 schema 的 Tool；只存工具名会让模型拿不到参数定义。
+        默认直接进入 ACTIVE（平台管理员受信路径）；配置 ``require_review`` 后
+        进入 PENDING_REVIEW，需调用 ``approve_plugin`` 才能安装。
+
+        ``actor`` 记入 ``signed_by`` 与 metadata，便于审计「谁上传了这个插件」。
         """
         tool_definitions = [_normalize_tool_definition(item) for item in tools]
-        # 计算 manifest_hash：包含完整工具定义，工具 schema 变更必须换版本
-        manifest_data = json.dumps(
-            {
-                "name": manifest_name,
-                "version": version,
-                "tools": tool_definitions,
-                "entry_endpoint": entry_endpoint,
-            },
-            sort_keys=True,
-        ).encode()
-        manifest_hash = hashlib.sha256(manifest_data).hexdigest()
+        validate_plugin_declaration(
+            tenant_id=tenant_id,
+            manifest_name=manifest_name,
+            entry_endpoint=entry_endpoint,
+            tool_definitions=tool_definitions,
+            required_scopes=required_scopes,
+            endpoint_allowlist=self._endpoint_allowlist,
+        )
+        manifest_hash = compute_manifest_hash(
+            manifest_name=manifest_name,
+            version=version,
+            tool_definitions=tool_definitions,
+            entry_endpoint=entry_endpoint,
+        )
 
         manifest = PluginManifest(
             name=manifest_name,
@@ -78,12 +109,28 @@ class PluginService:
             tool_definitions=tuple(tool_definitions),
         )
 
-        # 直接 ACTIVE，跳过审核，使用专用工厂方法
-        plugin = Plugin.create_active(
-            tenant_id=tenant_id,
-            manifest=manifest,
-            metadata=metadata or {},
+        enriched_metadata: dict[str, Any] = dict(metadata or {})
+        if actor:
+            enriched_metadata.setdefault("uploaded_by", actor)
+
+        plugin = (
+            Plugin.create(tenant_id=tenant_id, manifest=manifest, metadata=enriched_metadata)
+            if self._require_review
+            else Plugin.create_active(
+                tenant_id=tenant_id, manifest=manifest, metadata=enriched_metadata
+            )
         )
+        if actor:
+            plugin = Plugin(
+                id=plugin.id,
+                tenant_id=plugin.tenant_id,
+                manifest=plugin.manifest,
+                status=plugin.status,
+                signed_by=actor,
+                metadata=plugin.metadata,
+                created_at=plugin.created_at,
+                updated_at=plugin.updated_at,
+            )
 
         async with self._uow_factory() as uow:
             existing = await uow.plugins.get_by_name_version(manifest_name, version, tenant_id)
@@ -94,12 +141,30 @@ class PluginService:
 
         return plugin
 
+    async def approve_plugin(self, *, plugin_id: uuid.UUID, tenant_id: str) -> Plugin:
+        """审批插件（PENDING_REVIEW → ACTIVE），审批后才能安装。"""
+        async with self._uow_factory() as uow:
+            plugin = await uow.plugins.get(plugin_id, tenant_id)
+            if plugin is None:
+                raise NotFoundError("Plugin", str(plugin_id))
+            try:
+                approved = plugin.approve()
+            except PluginStatusError as exc:
+                raise ConflictError(str(exc)) from exc
+            await uow.plugins.save(approved)
+            await uow.commit()
+        return approved
+
     async def install_plugin(self, *, plugin_id: uuid.UUID, tenant_id: str) -> Plugin:
         """安装插件：ACTIVE → INSTALLED，将 manifest 里的工具写入 tool_registry。"""
         async with self._uow_factory() as uow:
             plugin = await uow.plugins.get(plugin_id, tenant_id)
             if plugin is None:
                 raise NotFoundError("Plugin", str(plugin_id))
+
+            # 安装前重算清单摘要：上传后若声明被改动（手工 SQL、旧数据迁移），
+            # 安装的就是未经校验的内容，这里直接拒绝。
+            verify_manifest_integrity(plugin)
 
             try:
                 installed = plugin.install()

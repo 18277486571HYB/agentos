@@ -15,7 +15,7 @@ import uuid
 from collections.abc import AsyncIterator
 from typing import Annotated, Any, cast
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
 
 from agentos.capability.attachment_catalog import DEFAULT_CATALOG
@@ -94,6 +94,27 @@ def _get_task_svc(request: Request):  # type: ignore[return]
     if uow_factory is None:
         raise HTTPException(status_code=503, detail="数据库连接尚未就绪，请稍后重试")
     return TaskApplicationService(uow_factory())
+
+
+async def _ensure_quota(request: Request, tenant_id: str) -> None:
+    """提交任务前检查租户配额（token / 工具调用 / 在途任务）。
+
+    配额未配置（0）时不限制；超限时返回 429 + Retry-After，而不是让任务
+    进入队列后才在 Worker 侧失败——那样用户已经等了一轮。
+    """
+    from agentos.application.quota_service import QuotaExceededError
+
+    quota_service = getattr(request.app.state.container, "quota_service", None)
+    if quota_service is None:
+        return
+    try:
+        await quota_service.ensure_within_quota(tenant_id=tenant_id)
+    except QuotaExceededError as exc:
+        raise HTTPException(
+            status_code=429,
+            detail=exc.reason,
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+        ) from exc
 
 
 # 附件随任务内联传递，不落盘；是否接受某类型/大小由本租户的 Settings 决定，
@@ -327,6 +348,7 @@ async def submit_task(
 ) -> TaskResponse:
     svc = _get_task_svc(request)
     text = (input_message or "").strip()
+    await _ensure_quota(request, principal.tenant_id)
     try:
         attachments = await _build_inline_attachments(request, principal.tenant_id, files)
         if not text and not attachments:
@@ -357,8 +379,8 @@ async def list_tasks(
     session_id: uuid.UUID,
     principal: PrincipalDep,
     request: Request,
-    limit: int = 50,
-    offset: int = 0,
+    limit: Annotated[int, Query(ge=1, le=200, description="每页条数，上限 200")] = 50,
+    offset: Annotated[int, Query(ge=0, description="偏移量")] = 0,
 ) -> list[TaskResponse]:
     svc = _get_task_svc(request)
     try:

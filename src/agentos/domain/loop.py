@@ -15,6 +15,23 @@ from typing import Any, Literal
 DeltaKind = Literal["content", "reasoning"]
 DeltaCallback = Callable[[DeltaKind, str], Awaitable[None]]
 
+# ── 商业级运行参数上限 ──────────────────────────────────────────────────
+# Session 的 runtime_policy 由调用方提交；这些上限保证单租户无法通过
+# 极端配置放大模型与 Worker 成本。取值为「足够覆盖真实业务、明显低于
+# 可造成成本事故」的保守值，需要更大时改代码而不是开放给租户。
+MAX_STEPS_LIMIT = 200
+MAX_TOKENS_PER_STEP_LIMIT = 32_000
+MAX_TOOL_TIMEOUT_SECONDS = 600.0
+MAX_CONTEXT_WINDOW_TOKENS = 2_000_000
+MAX_CONTEXT_OUTPUT_RESERVE_TOKENS = 128_000
+MAX_CONTEXT_SAFETY_MARGIN_TOKENS = 128_000
+MAX_CONTEXT_SUMMARY_CHARS = 200_000
+MAX_CONTEXT_SUMMARY_TOKENS = 32_000
+MAX_CONTEXT_SUMMARY_INPUT_TOKENS = 2_000_000
+MAX_CONTEXT_RETRIEVAL_TOP_K = 50
+MAX_CONTEXT_RECENT_WINDOW = 200
+MAX_REPEAT_TOOL_CALL_THRESHOLD = 50
+
 
 class MessageRole(StrEnum):
     """消息角色。"""
@@ -232,6 +249,11 @@ class LoopConfig:
     近似 token：``context_window_tokens`` 是模型真实窗口，输出预留与安全
     余量从中扣除后得到输入预算。超过软阈值只允许一种压缩手段——大模型
     语义摘要；没有可退的有损降级。
+
+    所有参数都有**商业级上限**（见下方 ``*_LIMIT`` 常量）：Session 配置由
+    调用方提交，若只校验下限，一个百万步、32 万 tokens/步、整小时工具超时
+    的配置就能把单租户成本放大到不可控。上限在领域层强制，任何绕过 API
+    的写入路径（Console、迁移脚本、内部调用）同样受限。
     """
 
     max_steps: int = 20
@@ -272,21 +294,43 @@ class LoopConfig:
         return int(self.context_input_budget_tokens * self.context_compression_target_ratio)
 
     def __post_init__(self) -> None:
-        """校验配置合法性。"""
+        """校验配置合法性（下限 + 商业级上限）。"""
         if self.max_steps < 1:
             raise ValueError(f"max_steps 必须 >= 1，当前值：{self.max_steps}")
+        if self.max_steps > MAX_STEPS_LIMIT:
+            raise ValueError(f"max_steps 不能超过 {MAX_STEPS_LIMIT}，当前值：{self.max_steps}")
         if self.max_tokens_per_step < 1:
             raise ValueError(f"max_tokens_per_step 必须 >= 1，当前值：{self.max_tokens_per_step}")
+        if self.max_tokens_per_step > MAX_TOKENS_PER_STEP_LIMIT:
+            raise ValueError(
+                f"max_tokens_per_step 不能超过 {MAX_TOKENS_PER_STEP_LIMIT}，"
+                f"当前值：{self.max_tokens_per_step}"
+            )
         if self.tool_timeout_seconds <= 0:
             raise ValueError(f"tool_timeout_seconds 必须 > 0，当前值：{self.tool_timeout_seconds}")
+        if self.tool_timeout_seconds > MAX_TOOL_TIMEOUT_SECONDS:
+            raise ValueError(
+                f"tool_timeout_seconds 不能超过 {MAX_TOOL_TIMEOUT_SECONDS} 秒，"
+                f"当前值：{self.tool_timeout_seconds}"
+            )
         if self.context_window_tokens < 4096:
             raise ValueError(
                 f"context_window_tokens 必须 >= 4096，当前值：{self.context_window_tokens}"
+            )
+        if self.context_window_tokens > MAX_CONTEXT_WINDOW_TOKENS:
+            raise ValueError(
+                f"context_window_tokens 不能超过 {MAX_CONTEXT_WINDOW_TOKENS}，"
+                f"当前值：{self.context_window_tokens}"
             )
         if self.context_output_reserve_tokens < 1:
             raise ValueError(
                 "context_output_reserve_tokens 必须 >= 1，"
                 f"当前值：{self.context_output_reserve_tokens}"
+            )
+        if self.context_output_reserve_tokens > MAX_CONTEXT_OUTPUT_RESERVE_TOKENS:
+            raise ValueError(
+                "context_output_reserve_tokens 不能超过 "
+                f"{MAX_CONTEXT_OUTPUT_RESERVE_TOKENS}，当前值：{self.context_output_reserve_tokens}"
             )
         if self.context_output_reserve_tokens < self.max_tokens_per_step:
             raise ValueError(
@@ -297,6 +341,11 @@ class LoopConfig:
             raise ValueError(
                 "context_safety_margin_tokens 必须 >= 0，"
                 f"当前值：{self.context_safety_margin_tokens}"
+            )
+        if self.context_safety_margin_tokens > MAX_CONTEXT_SAFETY_MARGIN_TOKENS:
+            raise ValueError(
+                "context_safety_margin_tokens 不能超过 "
+                f"{MAX_CONTEXT_SAFETY_MARGIN_TOKENS}，当前值：{self.context_safety_margin_tokens}"
             )
         if self.context_input_budget_tokens < 1000:
             raise ValueError(
@@ -322,14 +371,29 @@ class LoopConfig:
             raise ValueError(
                 f"context_summary_max_chars 必须 >= 200，当前值：{self.context_summary_max_chars}"
             )
+        if self.context_summary_max_chars > MAX_CONTEXT_SUMMARY_CHARS:
+            raise ValueError(
+                "context_summary_max_chars 不能超过 "
+                f"{MAX_CONTEXT_SUMMARY_CHARS}，当前值：{self.context_summary_max_chars}"
+            )
         if self.context_summary_max_tokens < 128:
             raise ValueError(
                 f"context_summary_max_tokens 必须 >= 128，当前值：{self.context_summary_max_tokens}"
+            )
+        if self.context_summary_max_tokens > MAX_CONTEXT_SUMMARY_TOKENS:
+            raise ValueError(
+                "context_summary_max_tokens 不能超过 "
+                f"{MAX_CONTEXT_SUMMARY_TOKENS}，当前值：{self.context_summary_max_tokens}"
             )
         if self.context_summary_input_tokens < 1000:
             raise ValueError(
                 "context_summary_input_tokens 必须 >= 1000，"
                 f"当前值：{self.context_summary_input_tokens}"
+            )
+        if self.context_summary_input_tokens > MAX_CONTEXT_SUMMARY_INPUT_TOKENS:
+            raise ValueError(
+                "context_summary_input_tokens 不能超过 "
+                f"{MAX_CONTEXT_SUMMARY_INPUT_TOKENS}，当前值：{self.context_summary_input_tokens}"
             )
         if not 1 <= self.context_compression_max_attempts <= 10:
             raise ValueError(
@@ -340,11 +404,26 @@ class LoopConfig:
             raise ValueError(
                 f"context_retrieval_top_k 必须 >= 1，当前值：{self.context_retrieval_top_k}"
             )
+        if self.context_retrieval_top_k > MAX_CONTEXT_RETRIEVAL_TOP_K:
+            raise ValueError(
+                "context_retrieval_top_k 不能超过 "
+                f"{MAX_CONTEXT_RETRIEVAL_TOP_K}，当前值：{self.context_retrieval_top_k}"
+            )
         if self.context_recent_window < 1:
             raise ValueError(
                 f"context_recent_window 必须 >= 1，当前值：{self.context_recent_window}"
             )
+        if self.context_recent_window > MAX_CONTEXT_RECENT_WINDOW:
+            raise ValueError(
+                "context_recent_window 不能超过 "
+                f"{MAX_CONTEXT_RECENT_WINDOW}，当前值：{self.context_recent_window}"
+            )
         if self.repeat_tool_call_threshold < 1:
             raise ValueError(
                 f"repeat_tool_call_threshold 必须 >= 1，当前值：{self.repeat_tool_call_threshold}"
+            )
+        if self.repeat_tool_call_threshold > MAX_REPEAT_TOOL_CALL_THRESHOLD:
+            raise ValueError(
+                "repeat_tool_call_threshold 不能超过 "
+                f"{MAX_REPEAT_TOOL_CALL_THRESHOLD}，当前值：{self.repeat_tool_call_threshold}"
             )

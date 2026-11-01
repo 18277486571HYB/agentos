@@ -224,13 +224,15 @@ async def run_worker(config: AppConfig) -> None:
 
         from agentos.capability.attachment_catalog import DEFAULT_CATALOG
 
+        settings_defaults = SettingsDefaults.from_config(config)
+        settings_resolver = _build_settings_resolver(pool, settings_defaults)
+
         tool_executor = _build_tool_executor(
             uow_factory=typed_uow_factory,
             artifact_storage_dir=config.artifact_storage_dir,
             capability_signing_secret=config.effective_capability_signing_secret,
+            quota_limits_resolver=_quota_limits_resolver(settings_resolver),
         )
-        settings_defaults = SettingsDefaults.from_config(config)
-        settings_resolver = _build_settings_resolver(pool, settings_defaults)
         # Worker 与 API 是不同进程，各自持有设置解析器缓存：必须同样订阅 Redis 失效广播，
         # 否则 PUT /v1/settings 后本进程最长要等 TTL（默认 60s）才收敛。Redis 不可用时静默
         # 降级，仍由 TTL 兜底。
@@ -524,11 +526,32 @@ def _build_settings_resolver(pool: asyncpg.Pool, defaults: SettingsDefaults) -> 
     )
 
 
+def _quota_limits_resolver(
+    settings_resolver: Any,
+) -> Callable[[str], Awaitable[Any]] | None:
+    """把租户设置解析成 QuotaLimits；设置系统不可用时由 QuotaService 回落默认。"""
+    if settings_resolver is None:
+        return None
+
+    from agentos.application.quota_service import QuotaLimits
+
+    async def resolve(tenant_id: str) -> QuotaLimits:
+        snapshot = await settings_resolver.resolve(tenant_id)
+        return QuotaLimits(
+            token_limit_per_hour=snapshot.quota_token_limit_per_hour,
+            tool_calls_limit_per_hour=snapshot.quota_tool_calls_limit_per_hour,
+            max_inflight_tasks=snapshot.quota_max_inflight_tasks,
+        )
+
+    return resolve
+
+
 def _build_tool_executor(
     *,
     uow_factory: Callable[[], UnitOfWork],
     artifact_storage_dir: str,
     capability_signing_secret: str,
+    quota_limits_resolver: Callable[[str], Awaitable[Any]] | None = None,
 ) -> RuntimeToolExecutor:
     """装配工具执行链路：注册表路由 → inprocess:// 或 grpc://。
 
@@ -586,8 +609,8 @@ def _build_tool_executor(
         ),
         inprocess_executor=inprocess_executor,
     )
-    # 策略检查与配额：策略引擎判定工具可用性 / 配额 / 高风险审批；
-    # 配额默认值为 0（不限制），配置后才真正生效。
+    # 策略检查与配额：策略引擎判定工具可用性 / 配额；配额限额来自租户设置，
+    # 未配置时为 0（不限制）。配置后才真正阻断超额调用。
     from agentos.application.policy_engine import PolicyEngine
     from agentos.application.quota_service import QuotaService
 
@@ -595,7 +618,10 @@ def _build_tool_executor(
         uow_factory=uow_factory,
         endpoint_executor=endpoint_executor,
         policy_engine=PolicyEngine(),
-        quota_service=QuotaService(uow_factory),
+        quota_service=QuotaService(
+            uow_factory,
+            limits_resolver=quota_limits_resolver,
+        ),
     )
 
 

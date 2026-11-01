@@ -174,7 +174,12 @@ def _get_service(request: Request) -> PluginService:
     uow_factory = request.app.state.container.uow_factory
     if uow_factory is None:
         raise HTTPException(status_code=503, detail="服务未就绪")
-    return PluginService(uow_factory=uow_factory)
+    config = request.app.state.config
+    return PluginService(
+        uow_factory=uow_factory,
+        endpoint_allowlist=config.plugin_endpoint_allowlist,
+        require_review=config.plugin_require_review,
+    )
 
 
 async def _propagate_to_tenant_databases(request: Request, tenant_id: str) -> None:
@@ -244,7 +249,7 @@ def _preview_response(package: PluginPackage) -> PluginPackagePreview:
 async def upload_plugin(
     body: UploadPluginRequest, request: Request, principal: PlatformPrincipalDep
 ) -> PluginResponse:
-    """上传插件 manifest，直接进入 ACTIVE 状态，无需审核。"""
+    """上传插件 manifest；默认直接进入 ACTIVE，启用审核时进入 PENDING_REVIEW。"""
     service = _get_service(request)
     tenant_id = _tenant_id(request)
     try:
@@ -258,6 +263,7 @@ async def upload_plugin(
             required_scopes=body.required_scopes,
             entry_endpoint=body.entry_endpoint,
             metadata=body.metadata,
+            actor=principal.user_id,
         )
     except ConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -304,6 +310,7 @@ async def upload_plugin_package(
                 "package_manifest": package.manifest_file,
                 "package_ignored_files": package.ignored_files,
             },
+            actor=principal.user_id,
         )
         if install:
             plugin = await service.install_plugin(plugin_id=plugin.id, tenant_id=tenant_id)
@@ -340,6 +347,31 @@ async def get_plugin(
         plugin = await service.get_plugin(plugin_id=uuid.UUID(plugin_id), tenant_id=tenant_id)
     except (NotFoundError, ValueError) as exc:
         raise HTTPException(status_code=404, detail="插件不存在") from exc
+    return _to_response(plugin)
+
+
+@router.post("/{plugin_id}/approve", response_model=PluginResponse)
+async def approve_plugin(
+    plugin_id: str, request: Request, principal: PlatformPrincipalDep
+) -> PluginResponse:
+    """审批插件（PENDING_REVIEW → ACTIVE）。
+
+    仅在 ``AGENTOS_PLUGIN_REQUIRE_REVIEW=true`` 时插件会进入待审批状态；
+    审批人身份取自令牌，便于审计「谁批准了这个插件」。
+    """
+    service = _get_service(request)
+    tenant_id = _tenant_id(request)
+    try:
+        plugin = await service.approve_plugin(plugin_id=uuid.UUID(plugin_id), tenant_id=tenant_id)
+    except NotFoundError as exc:
+        raise HTTPException(status_code=404, detail="插件不存在") from exc
+    except ConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    LOGGER.info(
+        "插件已审批",
+        extra={"plugin_id": str(plugin.id), "tenant_id": tenant_id, "actor": principal.user_id},
+    )
+    await _propagate_to_tenant_databases(request, tenant_id)
     return _to_response(plugin)
 
 

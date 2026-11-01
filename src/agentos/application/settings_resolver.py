@@ -90,6 +90,15 @@ class CachedSettingsResolver:
         native_images = bool(
             self._pick(SettingsKey.ATTACHMENT_NATIVE_IMAGES_ENABLED, override_map, global_map)
         )
+        quota_tokens = int(
+            self._pick(SettingsKey.QUOTA_TOKEN_LIMIT_PER_HOUR, override_map, global_map)
+        )
+        quota_tool_calls = int(
+            self._pick(SettingsKey.QUOTA_TOOL_CALLS_LIMIT_PER_HOUR, override_map, global_map)
+        )
+        quota_inflight = int(
+            self._pick(SettingsKey.QUOTA_MAX_INFLIGHT_TASKS, override_map, global_map)
+        )
 
         configured = self._pick(SettingsKey.ATTACHMENT_ALLOWED_EXTENSIONS, override_map, global_map)
         if configured is None:
@@ -107,6 +116,9 @@ class CachedSettingsResolver:
             max_bytes=max_bytes,
             allowed_extensions=allowed,
             native_images_enabled=native_images,
+            quota_token_limit_per_hour=quota_tokens,
+            quota_tool_calls_limit_per_hour=quota_tool_calls,
+            quota_max_inflight_tasks=quota_inflight,
         )
 
     def _pick(

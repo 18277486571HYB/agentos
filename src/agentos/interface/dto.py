@@ -26,6 +26,14 @@ class _BaseDTO(BaseModel):
     model_config = ConfigDict(frozen=True, populate_by_name=True)
 
 
+# ── 商业级输入上限 ──────────────────────────────────────────────────────
+# 这些是接口层的第一道上限：在解析请求体时就把明显异常的输入拒掉，
+# 避免超长内容或超量工具名进入后续校验与存储。
+MAX_INSTRUCTIONS_CHARS = 32_000
+MAX_SESSION_TITLE_CHARS = 200
+MAX_SESSION_TOOL_NAMES = 128
+
+
 # ---------------------------------------------------------------------------
 # 创建 Run 请求
 # ---------------------------------------------------------------------------
@@ -163,29 +171,47 @@ class ErrorResponse(_BaseDTO):
 class CreateSessionRequest(_BaseDTO):
     """创建 Session 的请求体。"""
 
-    instructions: str = Field(default="", description="通用 Agent 系统指令")
+    instructions: str = Field(
+        default="",
+        max_length=MAX_INSTRUCTIONS_CHARS,
+        description="通用 Agent 系统指令",
+    )
     model_config_data: dict[str, Any] = Field(
         default_factory=dict,
         alias="model_config",
         description="模型配置，必须包含 provider 和 model",
     )
-    tool_names: list[str] = Field(default_factory=list, description="本次会话允许使用的工具名称")
+    tool_names: list[str] = Field(
+        default_factory=list,
+        max_length=MAX_SESSION_TOOL_NAMES,
+        description="本次会话允许使用的工具名称",
+    )
     runtime_policy: dict[str, Any] = Field(
         default_factory=dict, description="运行限制，例如 max_steps"
     )
-    title: str = Field(default="", description="会话标题，可为空")
+    title: str = Field(
+        default="", max_length=MAX_SESSION_TITLE_CHARS, description="会话标题，可为空"
+    )
 
 
 class UpdateSessionConfigRequest(_BaseDTO):
     """更新 Session 运行配置的请求体，字段与创建时一致（title 不变）。"""
 
-    instructions: str = Field(default="", description="通用 Agent 系统指令")
+    instructions: str = Field(
+        default="",
+        max_length=MAX_INSTRUCTIONS_CHARS,
+        description="通用 Agent 系统指令",
+    )
     model_config_data: dict[str, Any] = Field(
         default_factory=dict,
         alias="model_config",
         description="模型配置，必须包含 provider 和 model",
     )
-    tool_names: list[str] = Field(default_factory=list, description="本次会话允许使用的工具名称")
+    tool_names: list[str] = Field(
+        default_factory=list,
+        max_length=MAX_SESSION_TOOL_NAMES,
+        description="本次会话允许使用的工具名称",
+    )
     runtime_policy: dict[str, Any] = Field(
         default_factory=dict, description="运行限制，例如 max_steps"
     )

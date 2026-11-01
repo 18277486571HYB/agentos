@@ -309,6 +309,8 @@ AgentOS 只提供**一个通用 Agent 能力**：会话的全部行为由 `instr
 
 **响应（202）**：`TaskResponse`，`status` 为 `pending`，`id` 供后续 SSE 订阅使用。
 
+提交前检查本租户配额（token / 工具调用 / 在途任务）。任一项已用尽时返回 **429**，`detail` 给出原因，`Retry-After` 给出建议等待秒数；不会先把任务塞进队列再在 Worker 侧失败。当前用量与上限见 [`GET /v1/usage/quota`](#get-v1usagequota--租户配额状态)。
+
 `TASK_CREATED` 事件的 `payload.attachments` 仅为展示用的清单（`[{"name", "size"}]`），不含内容，也不对外暴露附件 ID。每个附件在执行消息中获得独立 ID，并在**每一轮**推理时以 `system` 消息形式（插在最后一条用户消息之后）随上下文注入，模型据此调用 `document.read_attachment`；一次提交多个文件时清单列出全部 ID，模型可在多步工具调用中逐个读取。清单不落库，任务结束即失效。
 
 ---
@@ -323,7 +325,7 @@ AgentOS 只提供**一个通用 Agent 能力**：会话的全部行为由 `instr
 
 运行期可变的平台设置，按租户存储。值域上界是代码内 Catalog（随代码发布、只读）：设置只能取 Catalog 的子集收紧，**不可能借配置扩大平台能力**。解析顺序为 **租户覆盖 → 全局默认（`tenant_id='*'`）→ 文件默认（`.env`）**。`tenant_id` 取自 JWT，与其余接口一致；写入无独立权限码，授权按令牌认证 + 租户范围，且每次写入在同一事务内追加审计记录。
 
-文件默认来自 `.env`（`AGENTOS_ATTACHMENT_MAX_BYTES` / `AGENTOS_ATTACHMENT_ALLOWED_EXTENSIONS` / `AGENTOS_ATTACHMENT_NATIVE_IMAGES_ENABLED`），是数据库数据丢失或全新环境时的兜底层；`.env` 中若出现 Catalog 之外的扩展名，进程启动即失败。
+文件默认来自 `.env`（`AGENTOS_ATTACHMENT_MAX_BYTES` / `AGENTOS_ATTACHMENT_ALLOWED_EXTENSIONS` / `AGENTOS_ATTACHMENT_NATIVE_IMAGES_ENABLED` / `AGENTOS_QUOTA_TOKEN_LIMIT_PER_HOUR` / `AGENTOS_QUOTA_TOOL_CALLS_LIMIT_PER_HOUR` / `AGENTOS_QUOTA_MAX_INFLIGHT_TASKS`），是数据库数据丢失或全新环境时的兜底层；`.env` 中若出现 Catalog 之外的扩展名，进程启动即失败。
 
 当前可修改的键：
 
@@ -332,6 +334,11 @@ AgentOS 只提供**一个通用 Agent 能力**：会话的全部行为由 `instr
 | `attachment.max_bytes` | 整数 | 单附件最大字节数，区间 1 KiB–512 MiB |
 | `attachment.allowed_extensions` | 字符串数组 | 允许的扩展名，须为 Catalog 的非空子集（拒绝时提示不在 Catalog 中的项） |
 | `attachment.native_images_enabled` | 布尔 | 是否允许图片走原生多模态通道 |
+| `quota.token_limit_per_hour` | 整数 | 每租户每小时 token 上限，0–1,000,000,000；`0` 表示不限制 |
+| `quota.tool_calls_limit_per_hour` | 整数 | 每租户每小时工具调用次数上限，0–1,000,000,000；`0` 表示不限制 |
+| `quota.max_inflight_tasks` | 整数 | 每租户同时未结束的任务数上限（跨副本，`tasks` 表口径），0–10,000；`0` 表示不限制 |
+
+配额键修改后，本进程的配额缓存立即失效（不必等 60 秒 TTL），新上限在下一个请求生效。超限表现见 [`GET /v1/usage/quota`](#get-v1usagequota--租户配额状态)。
 
 ### GET /v1/settings — 列出全部设置
 
@@ -831,11 +838,12 @@ tenants 注册表在控制库；分库部署下这些端点始终作用于控制
 
 | 方法与路径 | 说明 |
 |---|---|
-| `POST /v1/plugins` | 上传 manifest，直接进入 `active`（无审核） |
+| `POST /v1/plugins` | 上传 manifest；默认直接进入 `active`，`AGENTOS_PLUGIN_REQUIRE_REVIEW=true` 时进入 `pending_review` |
 | `POST /v1/plugins/package/preview` | 解析 zip 插件包并返回清单与工具预览，**不入库**（0.20.0 新增） |
 | `POST /v1/plugins/package` | 上传 zip 插件包：解析 → 入库 → 按 `install`（默认 `true`）直接安装（0.20.0 新增） |
 | `GET /v1/plugins` | 列出插件，可按 `status` 过滤 |
 | `GET /v1/plugins/{id}` | 查询单个插件 |
+| `POST /v1/plugins/{id}/approve` | 审批：`pending_review` → `active`；非待审批状态返回 409（0.34.0 新增） |
 | `POST /v1/plugins/{id}/install` | 安装：`active` → `installed`，工具写入注册表 |
 | `POST /v1/plugins/{id}/uninstall` | 卸载：回到 `active`，工具置 `disabled`；内置插件不可卸载（409） |
 
@@ -875,6 +883,22 @@ my-plugin.zip
 上限：整个包 ≤ 5 MB、条目数 ≤ 256、单条目 ≤ 1 MB。拒绝符号链接、绝对路径与 `..` 穿越。`/package/preview` 只解析并返回 `manifest_name` / `display_name` / `version` / `entry_endpoint` / `required_scopes` / `tools` / `manifest_file` / `ignored_files`，供上传前确认。
 
 **内置插件判定**（同时影响 `GET /v1/plugins` 的 `builtin` 字段与卸载保护）：`tenant_id == "__platform__"` **且** 清单 `name` 以 `com.chatmov.builtin.` 开头。平台租户里管理员上传的第三方插件不再被误判为内置，可以正常卸载。
+
+### 插件生产级治理（0.34.0 新增）
+
+`entry_endpoint` 由上传方声明，不加约束时它就是一个让 Worker 连接任意地址的通道。上传与安装现在统一过一组可测试的规则，违反即返回 422（安装时违反清单完整性返回 409）：
+
+| 治理项 | 规则 |
+|---|---|
+| scheme 白名单 | 只接受 `inprocess://`、`grpc://`、`grpcs://`；其它 scheme 与非绝对 URL 拒绝 |
+| `inprocess://` 仅限平台 | 外部租户声明 `inprocess://` 一律拒绝——否则外部插件能和内置工具撞名、借道基座能力 |
+| 外部端点不得指向内网 | 回环、私网、链路本地（含云元数据地址）、保留、组播、未指定地址与 `localhost` 系列主机名一律拒绝；例外是显式配置在 `AGENTOS_PLUGIN_ENDPOINT_ALLOWLIST` 中的主机 |
+| 声明上限 | 工具数 ≤ 64、工具名 ≤ 128 字符、描述 ≤ 2000 字符、单个 `input_schema` ≤ 32 KiB、`required_scopes` ≤ 64 项且单项 ≤ 200 字符、清单名 ≤ 200 字符、端点 ≤ 512 字符；重名工具拒绝 |
+| 清单完整性 | 上传时按 `name + version + tools + entry_endpoint` 计算 `manifest_hash`；安装前重算并比对，声明被改动（手工 SQL、旧数据迁移）则拒绝安装 |
+
+`AGENTOS_PLUGIN_ENDPOINT_ALLOWLIST` 是逗号分隔的主机白名单，支持三种写法：精确主机（`plugin.internal`）、后缀通配（`*.internal.example.com`，只匹配子域，不匹配裸域）和 `*`（不限制）。默认为空，即不允许任何内网端点。
+
+`AGENTOS_PLUGIN_REQUIRE_REVIEW=true` 时走四眼原则：上传只写 `pending_review`，必须由管理员调用 `POST /v1/plugins/{id}/approve` 才能安装。上传者身份记入 `signed_by` 与 metadata 的 `uploaded_by`，审批人记入服务日志，便于审计「谁上传、谁批准」。
 
 ### 内置只读插件 `com.chatmov.builtin.admin`（0.19.0 新增）
 
@@ -1219,6 +1243,42 @@ AgentOS 自己的权限管理，与 chat-auth 的业务授权无关：chat-auth 
 
 记录是 append-only 事实，业务侧可据此做增量同步或对账。`correlation_id` 对工具记录形如 `tool:<operation_id>`，任务重试不会把同一次执行重复计入。`summarize_usage` 支持按 `session_id` 收窄（管理面端点使用）。
 
+### GET /v1/usage/quota — 租户配额状态
+
+返回当前租户的配额上限、已用量与剩余量。配额是**套餐能力的执行侧**：AgentOS 只负责按配置拦截，不定价、不扣费。
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `window_hours` | int | 否 | 用量统计窗口，1–24，缺省 1 |
+
+**响应（200）**
+
+```json
+{
+  "tenant_id": "acme",
+  "window_hours": 1,
+  "token_used": 43719,
+  "token_limit": 2000000,
+  "token_remaining": 1956281,
+  "tool_calls_used": 12,
+  "tool_calls_limit": 500,
+  "tool_calls_remaining": 488,
+  "inflight_tasks": 3,
+  "inflight_tasks_limit": 10,
+  "inflight_tasks_remaining": 7,
+  "exceeded": false,
+  "exceeded_reason": "",
+  "checked_at": "2026-11-01T10:00:00Z"
+}
+```
+
+口径：
+
+- `token_limit` / `tool_calls_limit` / `inflight_tasks_limit` 为 `0` 表示该项不限制，此时对应的 `*_remaining` 为 `null`。
+- token 与工具调用按小时窗口从 `usage_records` 聚合，有 60 秒缓存；`inflight_tasks` 直接统计 `tasks` 表未结束的任务（`pending` / `running` / `waiting` / `paused`），跨副本一致。
+- `exceeded` 为 `true` 时，`POST /v1/sessions/{id}/tasks` 会返回 429 并带 `Retry-After`；已提交的任务不受影响。
+- 本接口只读，不含余额、账单、发票或支付口径。
+
 ---
 
 ## 接口变更记录
@@ -1263,3 +1323,4 @@ AgentOS 自己的权限管理，与 chat-auth 的业务授权无关：chat-auth 
 | 0.31.0 | 2026-11-01 | **日志可读性**。`GET /v1/admin/events` 每项新增 `task_id` / `task_status` / `task_error`（LEFT JOIN `tasks`，直接回答「这个请求成功了吗」）与 `tool`（`model_response` 列出工具调用及参数，`tool_result` 给出工具名+返回内容，`tool_error` 给出错误；`tool_result` 的 `status` 明确为 `success`）。`GET /v1/admin/events/{id}` 同步返回这三组字段。列表仍不返回 payload 正文：工具参数与输出在库端截断（输出 800 / 错误 300 字符） |
 | 0.32.0 | 2026-11-01 | **每工具调用序号**。`GET /v1/admin/events` 的 `tool.call_ordinal` 给出该工具在本次请求内的第几次调用（窗口函数按 `task_id, tool_name` 编号，从 1 开始，跨分页一致）；`GET /v1/admin/events/{id}` 在会话事件上复算同一序号。`GET /v1/admin/usage-summary` 与 `GET /v1/usage/summary` 的 `tools` 已按工具给出 `attempts` / `logical_calls` / `success` / `failed` / `unknown`，可直接回答「每个工具各被调用了多少次」 |
 | 0.33.0 | 2026-11-01 | **详情页按请求统计工具**。`GET /v1/admin/events/{id}` 新增 `task_tools`（本次请求里每个工具各被调用的次数、成功/失败/未知）与 `task_tool_total`，数据来自同一会话事件，不额外查库；顶部聚合面板与控制台页面同时收敛，工具统计改为「点开某条日志看本次请求」 |
+| 0.34.0 | 2026-11-01 | **商业化三项补齐**。① 插件生产级治理：上传/安装校验 `entry_endpoint` scheme 白名单（`inprocess` 仅平台租户）、拒绝本机/私网/元数据地址（可用 `AGENTOS_PLUGIN_ENDPOINT_ALLOWLIST` 放行）、声明上限（工具 64 / schema 32 KiB / scopes 64 等）、安装前重算 `manifest_hash` 防篡改；新增 `POST /v1/plugins/{id}/approve` 与 `AGENTOS_PLUGIN_REQUIRE_REVIEW` 审核流，上传者写入 `signed_by` / `uploaded_by`。② 运行参数与批量输入商业级上限：`runtime_policy` 的步数、单步 tokens、工具超时、上下文窗口/摘要/检索参数都有领域层上限（越界 422），Session 的 `instructions` / `title` / `tool_names` 与任务分页参数同样受限。③ 套餐配额闭环：新增 `GET /v1/usage/quota`；`quota.token_limit_per_hour` / `quota.tool_calls_limit_per_hour` / `quota.max_inflight_tasks` 三个租户设置键（0 表示不限制），超限提交返回 429 + `Retry-After`；在途任务数直接统计 `tasks` 表未结束任务，跨副本一致，不使用进程内信号量 |

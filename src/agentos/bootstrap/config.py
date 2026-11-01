@@ -52,6 +52,17 @@ _DEFAULT_ARTIFACT_STORAGE_DIR = ""
 _DEFAULT_CAPABILITY_SIGNING_SECRET = ""
 # 本地/测试环境的开发密钥：仅供本机插件进程对齐用，非生产配置。
 _LOCAL_CAPABILITY_SIGNING_SECRET = "agentos-local-capability-signing-secret"
+# 插件端点白名单：逗号分隔的主机名 / *.domain / *。留空时只允许公网主机，
+# 本机与私网地址一律拒绝（防 SSRF / 内网横向）。
+_DEFAULT_PLUGIN_ENDPOINT_ALLOWLIST = ""
+# 插件上传是否必须经过显式审批（PENDING_REVIEW → ACTIVE）。默认关闭，
+# 保持平台管理员上传即用的行为；对外部来源开放的部署应开启。
+_DEFAULT_PLUGIN_REQUIRE_REVIEW = False
+# 租户配额：每小时 token / 工具调用上限，0 表示不限制。可被租户级设置覆盖。
+_DEFAULT_QUOTA_TOKEN_LIMIT_PER_HOUR = 0
+_DEFAULT_QUOTA_TOOL_CALLS_LIMIT_PER_HOUR = 0
+# 每租户并发上限（进程内准入；0 表示不限制）。
+_DEFAULT_QUOTA_MAX_INFLIGHT_TASKS = 0
 
 
 class ConfigurationError(ValueError):
@@ -141,6 +152,14 @@ class AppConfig:
     artifact_storage_dir: str = _DEFAULT_ARTIFACT_STORAGE_DIR
     # 外部 gRPC 工具插件的 ExecutionCapability 签名密钥。
     capability_signing_secret: str = _DEFAULT_CAPABILITY_SIGNING_SECRET
+    # 插件端点白名单（逗号分隔的主机名 / *.domain / *）；空表示只允许公网主机。
+    plugin_endpoint_allowlist: tuple[str, ...] = ()
+    # 插件上传后是否需要显式审批才能安装。
+    plugin_require_review: bool = _DEFAULT_PLUGIN_REQUIRE_REVIEW
+    # 租户配额（每小时）；0 表示不限制，可被租户级设置覆盖。
+    quota_token_limit_per_hour: int = _DEFAULT_QUOTA_TOKEN_LIMIT_PER_HOUR
+    quota_tool_calls_limit_per_hour: int = _DEFAULT_QUOTA_TOOL_CALLS_LIMIT_PER_HOUR
+    quota_max_inflight_tasks: int = _DEFAULT_QUOTA_MAX_INFLIGHT_TASKS
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> AppConfig:
@@ -323,6 +342,35 @@ class AppConfig:
             capability_signing_secret=source.get(
                 "AGENTOS_CAPABILITY_SIGNING_SECRET", _DEFAULT_CAPABILITY_SIGNING_SECRET
             ),
+            plugin_endpoint_allowlist=_read_csv(
+                source,
+                "AGENTOS_PLUGIN_ENDPOINT_ALLOWLIST",
+                _DEFAULT_PLUGIN_ENDPOINT_ALLOWLIST,
+            ),
+            plugin_require_review=_read_bool(
+                source, "AGENTOS_PLUGIN_REQUIRE_REVIEW", _DEFAULT_PLUGIN_REQUIRE_REVIEW
+            ),
+            quota_token_limit_per_hour=_read_int(
+                source,
+                "AGENTOS_QUOTA_TOKEN_LIMIT_PER_HOUR",
+                _DEFAULT_QUOTA_TOKEN_LIMIT_PER_HOUR,
+                minimum=0,
+                maximum=1_000_000_000,
+            ),
+            quota_tool_calls_limit_per_hour=_read_int(
+                source,
+                "AGENTOS_QUOTA_TOOL_CALLS_LIMIT_PER_HOUR",
+                _DEFAULT_QUOTA_TOOL_CALLS_LIMIT_PER_HOUR,
+                minimum=0,
+                maximum=1_000_000_000,
+            ),
+            quota_max_inflight_tasks=_read_int(
+                source,
+                "AGENTOS_QUOTA_MAX_INFLIGHT_TASKS",
+                _DEFAULT_QUOTA_MAX_INFLIGHT_TASKS,
+                minimum=0,
+                maximum=10_000,
+            ),
         )
         config.validate()
         return config
@@ -429,6 +477,15 @@ def _read_string_set(source: Mapping[str, str], name: str) -> tuple[str, ...]:
     if value is None:
         return ()
     parts = (item.strip().lstrip(".").lower() for item in value.split(","))
+    return tuple(sorted({item for item in parts if item}))
+
+
+def _read_csv(source: Mapping[str, str], name: str, default: str) -> tuple[str, ...]:
+    """解析逗号分隔的普通字符串列表（保留大小写与 ``*.`` 通配），去重排序。"""
+    value = source.get(name, default)
+    if value is None:
+        return ()
+    parts = (item.strip() for item in str(value).split(","))
     return tuple(sorted({item for item in parts if item}))
 
 

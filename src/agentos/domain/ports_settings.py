@@ -16,11 +16,18 @@ from agentos.domain.setting import SettingRecord
 
 @dataclass(frozen=True, slots=True)
 class SettingsSnapshot:
-    """某租户在当前时刻解析后的全部附件设置；创建后不可变。"""
+    """某租户在当前时刻解析后的全部设置；创建后不可变。
+
+    配额三项（每小时 token / 工具调用、在途任务上限）为 0 表示不限制；
+    它们由租户级设置覆盖，用于套餐能力的可运营闭环。
+    """
 
     max_bytes: int
     allowed_extensions: frozenset[str]
     native_images_enabled: bool
+    quota_token_limit_per_hour: int = 0
+    quota_tool_calls_limit_per_hour: int = 0
+    quota_max_inflight_tasks: int = 0
 
 
 @runtime_checkable

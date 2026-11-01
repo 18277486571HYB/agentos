@@ -40,6 +40,10 @@ class SettingsKey(StrEnum):
     ATTACHMENT_MAX_BYTES = "attachment.max_bytes"
     ATTACHMENT_ALLOWED_EXTENSIONS = "attachment.allowed_extensions"
     ATTACHMENT_NATIVE_IMAGES_ENABLED = "attachment.native_images_enabled"
+    # 租户配额（套餐能力的执行侧）：0 表示不限制。
+    QUOTA_TOKEN_LIMIT_PER_HOUR = "quota.token_limit_per_hour"
+    QUOTA_TOOL_CALLS_LIMIT_PER_HOUR = "quota.tool_calls_limit_per_hour"
+    QUOTA_MAX_INFLIGHT_TASKS = "quota.max_inflight_tasks"
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +73,9 @@ class SettingsDefaults:
     # None 表示「未配置」，有效值回落 Catalog 全集。
     allowed_extensions: tuple[str, ...] | None
     native_images_enabled: bool
+    quota_token_limit_per_hour: int = 0
+    quota_tool_calls_limit_per_hour: int = 0
+    quota_max_inflight_tasks: int = 0
 
     @classmethod
     def from_config(cls, config: AppConfig) -> SettingsDefaults:
@@ -78,6 +85,9 @@ class SettingsDefaults:
             max_bytes=config.attachment_max_bytes,
             allowed_extensions=allowed,
             native_images_enabled=config.attachment_native_images_enabled,
+            quota_token_limit_per_hour=config.quota_token_limit_per_hour,
+            quota_tool_calls_limit_per_hour=config.quota_tool_calls_limit_per_hour,
+            quota_max_inflight_tasks=config.quota_max_inflight_tasks,
         )
 
     def descriptors(self) -> dict[str, SettingDescriptor]:
@@ -101,6 +111,24 @@ class SettingsDefaults:
                 description="是否允许图片随消息原生发送（关闭后仅能走 document 工具）",
                 default=self.native_images_enabled,
             ),
+            SettingsKey.QUOTA_TOKEN_LIMIT_PER_HOUR: SettingDescriptor(
+                key=SettingsKey.QUOTA_TOKEN_LIMIT_PER_HOUR,
+                kind=SettingKind.INT,
+                description="每租户每小时 token 上限；0 表示不限制",
+                default=self.quota_token_limit_per_hour,
+            ),
+            SettingsKey.QUOTA_TOOL_CALLS_LIMIT_PER_HOUR: SettingDescriptor(
+                key=SettingsKey.QUOTA_TOOL_CALLS_LIMIT_PER_HOUR,
+                kind=SettingKind.INT,
+                description="每租户每小时工具调用次数上限；0 表示不限制",
+                default=self.quota_tool_calls_limit_per_hour,
+            ),
+            SettingsKey.QUOTA_MAX_INFLIGHT_TASKS: SettingDescriptor(
+                key=SettingsKey.QUOTA_MAX_INFLIGHT_TASKS,
+                kind=SettingKind.INT,
+                description="每租户同时未结束的任务数上限（跨副本，数据库口径）；0 表示不限制",
+                default=self.quota_max_inflight_tasks,
+            ),
         }
 
     def snapshot(self, catalog: AttachmentCatalog) -> SettingsSnapshot:
@@ -113,6 +141,9 @@ class SettingsDefaults:
             max_bytes=self.max_bytes,
             allowed_extensions=allowed,
             native_images_enabled=self.native_images_enabled,
+            quota_token_limit_per_hour=self.quota_token_limit_per_hour,
+            quota_tool_calls_limit_per_hour=self.quota_tool_calls_limit_per_hour,
+            quota_max_inflight_tasks=self.quota_max_inflight_tasks,
         )
 
 
@@ -176,5 +207,20 @@ def validate_value(key: str, value: Any, catalog: AttachmentCatalog) -> None:
     if key == SettingsKey.ATTACHMENT_NATIVE_IMAGES_ENABLED:
         if not isinstance(value, bool):
             raise SettingValidationError("attachment.native_images_enabled 必须是布尔值")
+        return
+    if key in (
+        SettingsKey.QUOTA_TOKEN_LIMIT_PER_HOUR,
+        SettingsKey.QUOTA_TOOL_CALLS_LIMIT_PER_HOUR,
+    ):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise SettingValidationError(f"{key} 必须是整数")
+        if not 0 <= value <= 1_000_000_000:
+            raise SettingValidationError(f"{key} 必须在 0 与 1000000000 之间")
+        return
+    if key == SettingsKey.QUOTA_MAX_INFLIGHT_TASKS:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise SettingValidationError("quota.max_inflight_tasks 必须是整数")
+        if not 0 <= value <= 10_000:
+            raise SettingValidationError("quota.max_inflight_tasks 必须在 0 与 10000 之间")
         return
     raise SettingValidationError(f"未知设置键：{key}")

@@ -223,4 +223,10 @@ async def update_setting(
             status_code=409,
             detail="设置已被其他请求修改，请重新读取后再提交",
         ) from exc
+
+    # 配额限额也来自设置：立即失效配额缓存，让新上限在下一个请求就生效，
+    # 而不是等 60s TTL 到期。
+    quota_service = getattr(request.app.state.container, "quota_service", None)
+    if quota_service is not None:
+        quota_service.invalidate_cache(_bound_tenant_id(principal))
     return _to_response(resolved)

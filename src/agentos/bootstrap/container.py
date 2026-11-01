@@ -7,7 +7,7 @@ ApplicationContainer 是本项目唯一的组合根，由 api_factory（bootstra
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from agentos.application.health import HealthService
 from agentos.bootstrap.config import AppConfig
@@ -81,6 +81,8 @@ class ApplicationContainer:
     tenant_status_guard: TenantStatusGuard | None = None
     # 用量计量查询（只读）：token/费用透传 New API，工具只给次数，不做定价。
     usage_service: UsageQueryService | None = None
+    # 配额检查（token / 工具调用 / 进程内并发）：限额来自租户设置，套餐的执行侧。
+    quota_service: Any | None = None
 
 
 def build_container(config: AppConfig) -> ApplicationContainer:

@@ -30,6 +30,7 @@ from agentos.application.use_cases.create_step import RunNotActiveError
 from agentos.application.use_cases.update_run_status import RunAlreadyTerminalError
 from agentos.bootstrap.config import AppConfig
 from agentos.bootstrap.container import build_container
+from agentos.capability.attachment_catalog import DEFAULT_CATALOG
 from agentos.domain.event import AgentEvent
 from agentos.domain.ports import UnitOfWork
 from agentos.infrastructure.postgres.run_repository import PostgresRunRepository
@@ -148,6 +149,39 @@ async def _build_production_context_adapters(
             await es_client.close()
         await httpx_client.aclose()
         raise
+
+
+def _build_quota_service(
+    *,
+    uow_factory: Any,
+    settings_resolver: Any,
+    settings_defaults: Any,
+) -> Any:
+    """API 进程的配额服务：限额来自租户设置，缺省回落 .env 文件默认。
+
+    只有配额查询与进程内并发准入；计费、余额、套餐定价不在这里。
+    """
+    from agentos.application.quota_service import QuotaLimits, QuotaService
+
+    defaults = settings_defaults.snapshot(DEFAULT_CATALOG)
+
+    async def resolve(tenant_id: str) -> QuotaLimits:
+        snapshot = await settings_resolver.resolve(tenant_id)
+        return QuotaLimits(
+            token_limit_per_hour=snapshot.quota_token_limit_per_hour,
+            tool_calls_limit_per_hour=snapshot.quota_tool_calls_limit_per_hour,
+            max_inflight_tasks=snapshot.quota_max_inflight_tasks,
+        )
+
+    return QuotaService(
+        uow_factory,
+        limits=QuotaLimits(
+            token_limit_per_hour=defaults.quota_token_limit_per_hour,
+            tool_calls_limit_per_hour=defaults.quota_tool_calls_limit_per_hour,
+            max_inflight_tasks=defaults.quota_max_inflight_tasks,
+        ),
+        limits_resolver=resolve,
+    )
 
 
 @asynccontextmanager
@@ -317,6 +351,11 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             settings_invalidation_bus=settings_bus,
             settings_service=settings_service,
             settings_defaults=settings_defaults.snapshot(DEFAULT_CATALOG),
+            quota_service=_build_quota_service(
+                uow_factory=typed_uow_factory,
+                settings_resolver=settings_resolver,
+                settings_defaults=settings_defaults,
+            ),
         )
 
         # 订阅其他进程的设置失效广播（Redis 不可用时静默降级，由 TTL 兜底收敛）

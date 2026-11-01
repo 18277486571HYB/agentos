@@ -23,7 +23,7 @@ BUILTIN_MANIFEST_PREFIX = "com.chatmov.builtin."
 class PluginStatus(StrEnum):
     """Plugin 生命周期状态。"""
 
-    PENDING_REVIEW = "pending_review"  # 等待平台审核（保留兼容，新流程不使用）
+    PENDING_REVIEW = "pending_review"  # 等待平台审核（AGENTOS_PLUGIN_REQUIRE_REVIEW=true 时启用）
     ACTIVE = "active"  # 已上传，等待安装
     INSTALLED = "installed"  # 已安装，工具可被 Agent 调用
     DEPRECATED = "deprecated"  # 废弃中，新安装拒绝
@@ -122,6 +122,23 @@ class Plugin:
             metadata=metadata or {},
             created_at=now,
             updated_at=now,
+        )
+
+    def approve(self) -> Plugin:
+        """审批通过（PENDING_REVIEW → ACTIVE），审批后才能安装。"""
+        if self.status != PluginStatus.PENDING_REVIEW:
+            raise PluginStatusError(
+                f"Plugin {self.id} 当前状态为 {self.status}，只有 PENDING_REVIEW 状态的插件可以审批"
+            )
+        return Plugin(
+            id=self.id,
+            tenant_id=self.tenant_id,
+            manifest=self.manifest,
+            status=PluginStatus.ACTIVE,
+            signed_by=self.signed_by,
+            metadata=self.metadata,
+            created_at=self.created_at,
+            updated_at=datetime.now(UTC),
         )
 
     def install(self) -> Plugin:

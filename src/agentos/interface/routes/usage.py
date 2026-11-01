@@ -3,6 +3,7 @@
 路由：
   GET /v1/usage/summary    窗口内的 token/费用总账 + 按模型明细 + 按工具次数
   GET /v1/usage/records    窗口内的用量明细分页（时间倒序）
+  GET /v1/usage/quota      当前租户的配额上限、已用与剩余
 
 口径：
 
@@ -185,6 +186,25 @@ class UsageRecordPageResponse(BaseModel):
     offset: int = Field(..., description="本页偏移量")
 
 
+class QuotaResponse(BaseModel):
+    tenant_id: str = Field(..., description="租户标识")
+    window_hours: int = Field(..., description="用量统计窗口（小时），默认 1")
+    token_used: int = Field(..., description="窗口内 token 用量")
+    token_limit: int = Field(..., description="每小时 token 上限；0 表示不限制")
+    token_remaining: int | None = Field(None, description="剩余 token；null 表示不限制")
+    tool_calls_used: int = Field(..., description="窗口内工具调用次数")
+    tool_calls_limit: int = Field(..., description="每小时工具调用上限；0 表示不限制")
+    tool_calls_remaining: int | None = Field(None, description="剩余工具调用次数；null 表示不限制")
+    inflight_tasks: int = Field(..., description="当前未结束的任务数（排队/执行中/等待/暂停）")
+    inflight_tasks_limit: int = Field(..., description="在途任务上限；0 表示不限制")
+    inflight_tasks_remaining: int | None = Field(
+        None, description="剩余在途任务名额；null 表示不限制"
+    )
+    exceeded: bool = Field(..., description="是否已触发任一上限")
+    exceeded_reason: str = Field("", description="触发上限的原因，未触发时为空")
+    checked_at: datetime = Field(..., description="计算时间（UTC）")
+
+
 # ---------------------------------------------------------------------------
 # 路由
 # ---------------------------------------------------------------------------
@@ -264,4 +284,46 @@ async def list_usage_records(
         total=page.total,
         limit=limit,
         offset=offset,
+    )
+
+
+@router.get(
+    "/usage/quota",
+    summary="租户配额状态",
+    description=(
+        "返回当前租户的配额上限、已用量与剩余量。\n\n"
+        "- token / 工具调用按小时窗口统计，`limit` 为 0 表示不限制。\n"
+        "- `inflight_tasks` 是未结束的任务数（排队 + 执行中 + 等待 + 暂停），"
+        "用于「在途任务上限」判断，跨所有副本一致。\n"
+        "- `exceeded` 为 true 时，新的任务提交会被拒绝（HTTP 429）。\n"
+        "- 本接口只读，不提供任何计费、余额或扣费口径。"
+    ),
+    response_model=QuotaResponse,
+)
+async def get_quota_status(
+    request: Request,
+    principal: PrincipalDep,
+    window_hours: Annotated[int, Query(ge=1, le=24, description="用量统计窗口（小时）")] = 1,
+) -> QuotaResponse:
+    quota_service = getattr(request.app.state.container, "quota_service", None)
+    if quota_service is None:
+        raise HTTPException(status_code=503, detail="数据库连接尚未就绪，请稍后重试")
+    overview = await quota_service.get_quota_overview(
+        tenant_id=principal.tenant_id, window_hours=window_hours
+    )
+    return QuotaResponse(
+        tenant_id=overview.tenant_id,
+        window_hours=overview.window_hours,
+        token_used=overview.token_used,
+        token_limit=overview.token_limit,
+        token_remaining=overview.token_remaining,
+        tool_calls_used=overview.tool_calls_used,
+        tool_calls_limit=overview.tool_calls_limit,
+        tool_calls_remaining=overview.tool_calls_remaining,
+        inflight_tasks=overview.inflight_tasks,
+        inflight_tasks_limit=overview.inflight_tasks_limit,
+        inflight_tasks_remaining=overview.inflight_tasks_remaining,
+        exceeded=overview.exceeded,
+        exceeded_reason=overview.exceeded_reason,
+        checked_at=overview.checked_at,
     )

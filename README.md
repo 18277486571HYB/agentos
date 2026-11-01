@@ -12,7 +12,7 @@ AgentOS 是面向商业化 Agent 产品的 Python Agent 运行时与编排底座
 - 进程角色：`agentos-api` 和 `agentos-worker`
 - 身份与平台权限：`chat-auth`
 - 规范 Proto 与生成的 Python SDK：`chat-common`
-- API 版本：0.33.0（单一通用 Agent 能力：Session、Task、SSE 事件流、插件与工具、OS 基座权限、用量计量）
+- API 版本：0.34.0（单一通用 Agent 能力：Session、Task、SSE 事件流、插件与工具、OS 基座权限、用量计量、套餐配额）
 
 ### 已完成大步骤
 
@@ -112,6 +112,8 @@ uv run mypy src
 
 由此得到输入预算 = 窗口 − 输出预留 − 安全余量。没有显式声明窗口时使用环境级配置；不要靠模型名去猜窗口大小，1M 级模型必须由 Session 写明 `context_window_tokens`。这些字段统一由 `parse_runtime_policy()` 解析，Worker、Console 与 Session 创建/更新共用同一套校验，非法类型、未知键、比例越界、窗口装不下输出预留都会在写入时被拒绝。
 
+`runtime_policy` 由调用方提交，所以每个参数都有**商业级上限**，在领域层（`LoopConfig.__post_init__`）强制，任何绕过 API 的写入路径同样受限：`max_steps` ≤ 200、`max_tokens_per_step` ≤ 32000、`tool_timeout_seconds` ≤ 600、`context_window_tokens` ≤ 2,000,000、摘要与检索参数各有上限。没有这层，一个百万步、32 万 tokens/步的配置就能把单租户成本放大到不可控。Session 的 `instructions`（≤ 32000 字符）、`title`（≤ 200 字符）、`tool_names`（≤ 128 个）以及任务列表分页参数（`limit` ≤ 200）同样受限。
+
 组装的顺序是：
 
 1. 从 PostgreSQL 事件事实源读取完整事件，原始事件永不覆盖、删除或截断。
@@ -141,6 +143,9 @@ Settings 是**三层取值**：租户覆盖 → 全局默认（`tenant_id='*'`�
 | `AGENTOS_ATTACHMENT_MAX_BYTES` | `attachment.max_bytes` | 单附件最大字节数，缺省 20 MiB |
 | `AGENTOS_ATTACHMENT_ALLOWED_EXTENSIONS` | `attachment.allowed_extensions` | 逗号分隔的允许扩展名；留空表示不限制（回落 Catalog 全集）；越界（不在 Catalog）时启动失败 |
 | `AGENTOS_ATTACHMENT_NATIVE_IMAGES_ENABLED` | `attachment.native_images_enabled` | 是否允许图片走原生多模态通道，缺省开启 |
+| `AGENTOS_QUOTA_TOKEN_LIMIT_PER_HOUR` | `quota.token_limit_per_hour` | 每租户每小时 token 上限；`0`（缺省）= 不限制 |
+| `AGENTOS_QUOTA_TOOL_CALLS_LIMIT_PER_HOUR` | `quota.tool_calls_limit_per_hour` | 每租户每小时工具调用次数上限；`0`（缺省）= 不限制 |
+| `AGENTOS_QUOTA_MAX_INFLIGHT_TASKS` | `quota.max_inflight_tasks` | 每租户同时未结束的任务数上限；`0`（缺省）= 不限制 |
 
 关键区分：**「支持某类型」是写代码（改 Catalog 并发布），「对某租户放开/收紧」才是改配置（写 Settings 或改 `.env` 默认）**。Settings 永远只能取 Catalog 的子集，任何试图借配置引入新扩展名的写入都会被拒绝（422），`.env` 越界同理在启动即失败。当前可运行期修改的设置键：
 
@@ -173,7 +178,7 @@ SSE 的 `event: delta` 瞬时增量（reasoning / content token）经 **RabbitMQ
 
 ### 用量与计费上报
 
-基座**只上报用掉了多少钱，不关心计费策略与配额**（那是业务侧的事）。对**每次模型调用**，基座通过 SSE 的 `usage_recorded` 事件向客户端（如 console）下发：
+基座**只上报用掉了多少钱，不定价、不记账**（价格、套餐定价、余额与账期都是业务侧的事）。它另外承担**执行侧的准入**：按租户配置的上限拒绝超额请求（见下文「套餐配额」），但拦截不等于计费，基座里没有价格表。对**每次模型调用**，基座通过 SSE 的 `usage_recorded` 事件向客户端（如 console）下发：
 
 1. **token 计数**：推理返回时立即下发（`cost_status: "pending"`）。
 2. **权威费用**：由 Worker 的 `CostReconciler` 异步回查 New API 计费日志补齐（`cost_status: "final"`），单位为微美元。费用取自 New API 日志行 `quota`（已含分组折扣），按 `micro_usd = round(quota / quota_per_unit × 1_000_000)` 换算。
@@ -190,6 +195,7 @@ SSE 的 `event: delta` 瞬时增量（reasoning / content token）经 **RabbitMQ
 |---|---|
 | `GET /v1/usage/summary` | 窗口内 token 合计、New API 权威费用（微美元）、按模型明细，以及按工具次数明细 |
 | `GET /v1/usage/records` | 窗口内用量明细分页（时间倒序），可按 `category` / `tool_name` 过滤，响应含 `total` |
+| `GET /v1/usage/quota` | 当前租户的配额上限、已用量与剩余量（token / 工具调用 / 在途任务） |
 | `GET /v1/admin/usage-summary` | 同一口径的管理面版本（平台管理员 + `X-AgentOS-Tenant`），可再按 `session_id` 收窄 |
 | `GET /v1/admin/events` | 每条事件附带 `task_status`（所属请求成功/失败）、`usage`（token、New API 费用）与 `tool`（调用参数、返回内容、错误、operation_id） |
 
@@ -211,6 +217,25 @@ SSE 的 `event: delta` 瞬时增量（reasoning / content token）经 **RabbitMQ
 | `AGENTOS_COST_RECONCILIATION_WINDOW_SECONDS` | 对账窗口（秒），缺省 `1800`；窗口外仍无费用的调用标记为费用未知（`llm_cost_unresolved` 终态） |
 
 为什么需要 PAT：经典 `sk-` key 是**token 级**凭据，访问用户级日志 `GET /api/log/self` 会返回 401；只有 PAT（或后台登录会话）才能按 `request_id` 回查权威费用。PAT 需在 New API 后台创建，scope 至少包含 `usage:read`。
+
+### 套餐配额：执行侧闭环
+
+套餐能力落在三个租户设置键上，`0` 表示不限制（见上文「平台设置」）：
+
+| 设置键 | 口径 | 超限表现 |
+|---|---|---|
+| `quota.token_limit_per_hour` | 近 1 小时 `usage_records` 的 token 合计 | 提交新任务返回 429 |
+| `quota.tool_calls_limit_per_hour` | 近 1 小时工具调用次数 | 提交新任务返回 429；执行中的工具调用被 `PolicyEngine` 拒绝 |
+| `quota.max_inflight_tasks` | `tasks` 表中未结束的任务数（`pending` / `running` / `waiting` / `paused`） | 提交新任务返回 429 |
+
+闭环由四步组成，缺一不可：
+
+1. **配置**：平台管理员用 `PUT /v1/settings/{key}` 按租户设置上限（`If-Match` 乐观并发 + 审计）。
+2. **执行**：`POST /v1/sessions/{id}/tasks` 在入队前检查，超限直接 429 + `Retry-After`；工具调用另在 `RuntimeToolExecutor` 内逐次校验。
+3. **观测**：`GET /v1/usage/quota` 返回已用 / 上限 / 剩余与触发原因，运营和业务侧据此判断是否是套餐问题。
+4. **调整**：修改设置后本进程配额缓存立即失效，新上限在下一个请求生效。
+
+刻意没有做成进程内信号量：`quota.max_inflight_tasks` 数的是数据库里的未结束任务，多副本部署下各进程看到同一份事实。token / 工具调用用量有 60 秒缓存，属于**软上限**（窗口内可略微超出）；需要严格硬上限时应由业务侧做数据库原子预留或由外部网关限流。
 
 ### 可观测性：/metrics
 
@@ -406,6 +431,21 @@ my-plugin.zip
 清单至少要 `name`、`display_name`、`version`、`entry_endpoint`；`description`、`required_scopes`、`tools` 可选。`tools/*.json` 里可放单个工具或工具数组，工具名取 `name`/`tool_name`/`toolName`，同名时清单内联优先；非 `.json` 文件忽略并在预览的 `ignored_files` 里列出。上限是整包 5 MB、256 个条目、单条目 1 MB，符号链接与 `..` 穿越一律拒绝。
 
 **包只承载声明**：解析全程在内存中完成，不落盘、不执行包内任何代码。工具真正的执行位置由清单的 `entry_endpoint` 决定（`inprocess://` 走进程内实现，`grpc://` 走外部服务），和 Codex / Claude Code 的「插件包 = 声明 + 引用」是同一模型。
+
+#### 上传即治理：端点、声明与审核
+
+`entry_endpoint` 是唯一由上传方指定、却会让 Worker 主动发起连接的字段。没有约束时，一个 `grpc://127.0.0.1:6379` 或云元数据地址就能让基座去打内网服务（SSRF / 横向移动）。上传与安装现在统一过一组规则：
+
+- **scheme 白名单**：只接受 `inprocess://`、`grpc://`、`grpcs://`。
+- **`inprocess://` 仅限平台租户**：内置工具由代码发布；外部插件声明它等于借道基座能力。
+- **禁止本机/私网端点**：回环、私网、链路本地（含元数据地址）、保留、组播、未指定地址与 `localhost` 系列主机名一律拒绝。
+- **声明上限**：工具 ≤ 64、工具名 ≤ 128 字符、描述 ≤ 2000 字符、单个 `input_schema` ≤ 32 KiB、`required_scopes` ≤ 64 项；重名工具拒绝。
+- **清单完整性**：上传时记录 `manifest_hash`，安装前重算比对；被手工改过的声明拒绝安装（409）。
+
+| 环境变量 | 说明 |
+|---|---|
+| `AGENTOS_PLUGIN_ENDPOINT_ALLOWLIST` | 逗号分隔的主机白名单，允许绕过「禁止私网」规则。支持精确主机、`*.example.com`（仅子域）与 `*`；缺省为空，即不允许任何内网端点 |
+| `AGENTOS_PLUGIN_REQUIRE_REVIEW` | `true` 时上传只写 `pending_review`，必须由管理员 `POST /v1/plugins/{id}/approve` 后才能安装（四眼原则）。上传者写入 `signed_by` 与 `uploaded_by`，审批人记入服务日志 |
 
 **内置插件的判定**是「`tenant_id == __platform__` 且清单名以 `com.chatmov.builtin.` 开头」，`PluginResponse.builtin` 直接返回该结果。早期规则只看平台租户，导致管理员通过 zip 上传的第三方插件也被标成「内置」而无法卸载；0.20.0 起按前缀收敛，上传的插件可以正常安装、卸载。
 

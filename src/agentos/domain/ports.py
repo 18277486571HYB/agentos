@@ -172,6 +172,14 @@ class TaskRepository(Protocol):
         """返回等待 Worker 拾取的 PENDING Task 列表（跨租户，Worker 拾取用）。"""
         ...
 
+    async def count_active(self, tenant_id: str) -> int:
+        """统计租户未结束的 Task 数（PENDING/RUNNING/WAITING/PAUSED）。
+
+        用于套餐的在途任务上限判断：它是跨副本一致的数据库口径，不依赖
+        单个进程内的计数器。
+        """
+        ...
+
     async def list_by_session(
         self,
         session_id: uuid.UUID,
