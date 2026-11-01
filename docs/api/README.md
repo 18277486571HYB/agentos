@@ -699,7 +699,21 @@ tenants 注册表在控制库；分库部署下这些端点始终作用于控制
 
 #### GET /v1/admin/events/{id}
 
-**响应（200）**：`{id, session_id, task_id, sequence, type, occurred_at, payload, task_status, task_error, usage, tool}`，`payload` 为原始 JSON 原样返回，`task_status` / `usage` / `tool` 口径同列表。不存在（或不在目标租户）→ 404。
+**响应（200）**：`{id, session_id, task_id, sequence, type, occurred_at, payload, task_status, task_error, usage, tool, task_tools, task_tool_total}`，`payload` 为原始 JSON 原样返回，`task_status` / `usage` / `tool` 口径同列表。
+
+**`task_tools`（0.33.0 新增）**：本次请求（同一 `task_id`）里**每个工具各被调用了多少次**，供详情面板直接回答「这次请求调了什么、各几次」：
+
+```json
+{
+  "task_tools": [
+    { "name": "system.current_time", "calls": 2, "success": 2, "failed": 0, "unknown": 0 },
+    { "name": "system.generate_uuid", "calls": 1, "success": 1, "failed": 0, "unknown": 0 }
+  ],
+  "task_tool_total": 3
+}
+```
+
+口径与列表一致：只统计真正执行过的 `tool_result` / `tool_error`，按 `payload.tool_name` 归并；`task_tool_total` 是本次请求的工具调用总次数。事件不属于任何 Task 时为空数组。不存在（或不在目标租户）→ 404。
 
 ### 平台设置接口的租户覆盖（0.11.0 增强）
 
@@ -1248,3 +1262,4 @@ AgentOS 自己的权限管理，与 chat-auth 的业务授权无关：chat-auth 
 | 0.30.0 | 2026-11-01 | **日志监控用量字段**。`GET /v1/admin/events` 每项新增 `usage`（`cost_micro_usd` / `cost_status` / 输入输出 token / `model_id` / `tool_name` / `tool_status` / `operation_id` / `request_id`），由列表 SQL 从 payload 的既有字段安全提取（非法数字按 NULL 处理，任务失败事件的 `error` 不会被当成工具状态）；`GET /v1/admin/events/{id}` 同样返回 `usage`。新增 `GET /v1/admin/usage-summary`（平台管理员 + `X-AgentOS-Tenant`，可按 `session_id` 收窄），供控制台日志监控页显示当前会话/窗口的 token、New API 权威费用与工具调用次数。`summarize_usage` / `summarize_tools` 支持 `session_id` 过滤 |
 | 0.31.0 | 2026-11-01 | **日志可读性**。`GET /v1/admin/events` 每项新增 `task_id` / `task_status` / `task_error`（LEFT JOIN `tasks`，直接回答「这个请求成功了吗」）与 `tool`（`model_response` 列出工具调用及参数，`tool_result` 给出工具名+返回内容，`tool_error` 给出错误；`tool_result` 的 `status` 明确为 `success`）。`GET /v1/admin/events/{id}` 同步返回这三组字段。列表仍不返回 payload 正文：工具参数与输出在库端截断（输出 800 / 错误 300 字符） |
 | 0.32.0 | 2026-11-01 | **每工具调用序号**。`GET /v1/admin/events` 的 `tool.call_ordinal` 给出该工具在本次请求内的第几次调用（窗口函数按 `task_id, tool_name` 编号，从 1 开始，跨分页一致）；`GET /v1/admin/events/{id}` 在会话事件上复算同一序号。`GET /v1/admin/usage-summary` 与 `GET /v1/usage/summary` 的 `tools` 已按工具给出 `attempts` / `logical_calls` / `success` / `failed` / `unknown`，可直接回答「每个工具各被调用了多少次」 |
+| 0.33.0 | 2026-11-01 | **详情页按请求统计工具**。`GET /v1/admin/events/{id}` 新增 `task_tools`（本次请求里每个工具各被调用的次数、成功/失败/未知）与 `task_tool_total`，数据来自同一会话事件，不额外查库；顶部聚合面板与控制台页面同时收敛，工具统计改为「点开某条日志看本次请求」 |

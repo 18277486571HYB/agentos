@@ -127,6 +127,16 @@ class _EventTool(BaseModel):
     status: str | None = Field(None, description="执行状态：success / error / unknown")
 
 
+class _EventToolStat(BaseModel):
+    """本次请求里某个工具被调用了多少次。"""
+
+    name: str = Field(..., description="工具名")
+    calls: int = Field(..., description="调用次数")
+    success: int = Field(0, description="成功次数")
+    failed: int = Field(0, description="失败次数")
+    unknown: int = Field(0, description="结果未知次数")
+
+
 class _AdminEventItem(BaseModel):
     id: uuid.UUID = Field(..., description="事件唯一标识")
     session_id: uuid.UUID = Field(..., description="所属 Session 标识")
@@ -156,6 +166,11 @@ class _AdminEventDetail(BaseModel):
     task_error: str | None = None
     usage: _EventUsage | None = Field(None, description="该事件的用量事实（无计量时为 null）")
     tool: _EventTool | None = Field(None, description="该事件的工具执行细节（无工具信息时为 null）")
+    task_tools: list[_EventToolStat] = Field(
+        default_factory=list,
+        description="本次请求（同一 task）里每个工具各被调用了多少次",
+    )
+    task_tool_total: int = Field(0, description="本次请求的工具调用总次数")
 
 
 class _SessionPage(BaseModel):
@@ -623,6 +638,7 @@ async def get_event(
     request: Request,
 ) -> _AdminEventDetail:
     uow_factory = _get_uow_factory(request)
+    session_events: list[Any] = []
     async with uow_factory() as uow:
         event = await uow.events.get_by_id(event_id, tenant)
         task = (
@@ -631,18 +647,21 @@ async def get_event(
             else None
         )
         ordinal = None
-        if (
-            event is not None
-            and event.task_id is not None
-            and event.event_type.value in ("tool_result", "tool_error")
-        ):
+        if event is not None:
+            # 详情需要两件上下文：该事件在本请求里的序号、本次请求的工具调用统计。
+            # 两者都来自同一份会话事件，一次加载、两次复用。
             session_events = await uow.events.load_session_events(event.session_id, tenant)
-            ordinal = _tool_call_ordinal(event, session_events)
+            if event.task_id is not None and event.event_type.value in (
+                "tool_result",
+                "tool_error",
+            ):
+                ordinal = _tool_call_ordinal(event, session_events)
     if event is None:
         raise HTTPException(status_code=404, detail="事件不存在")
     tool = _tool_from_payload(event.payload, event.event_type.value)
     if tool is not None and ordinal is not None:
         tool = tool.model_copy(update={"call_ordinal": ordinal})
+    task_tools = _task_tool_stats(event.task_id, event.session_id, session_events)
     return _AdminEventDetail(
         id=event.id,
         session_id=event.session_id,
@@ -655,7 +674,45 @@ async def get_event(
         task_error=task.error_message if task is not None else None,
         usage=_usage_from_payload(event.payload, event.event_type.value),
         tool=tool,
+        task_tools=task_tools,
+        task_tool_total=sum(item.calls for item in task_tools),
     )
+
+
+def _task_tool_stats(
+    task_id: uuid.UUID | None,
+    session_id: uuid.UUID,
+    session_events: list[Any],
+) -> list[_EventToolStat]:
+    """本次请求（同一 task）里每个工具各被调用了多少次。
+
+    口径与列表一致：只数 tool_result / tool_error（真正执行过的事件），
+    按 payload.tool_name 归并。列表端点已经按 session 加载，这里复用同一份
+    数据，不再多查一次库。
+    """
+    if task_id is None:
+        return []
+    tally: dict[str, _EventToolStat] = {}
+    for item in session_events:
+        if item.task_id != task_id or item.session_id != session_id:
+            continue
+        if item.event_type.value not in ("tool_result", "tool_error"):
+            continue
+        name = item.payload.get("tool_name")
+        if not isinstance(name, str) or not name:
+            continue
+        stat = tally.setdefault(name, _EventToolStat(name=name, calls=0))
+        stat.calls += 1
+        if item.event_type.value == "tool_result":
+            stat.success += 1
+        else:
+            error = item.payload.get("error")
+            # 与列表口径一致：tool_error 且错误为「结果未知」类，单独计 unknown。
+            if isinstance(error, str) and error in ("tool_cancelled", "ToolExecutorError"):
+                stat.unknown += 1
+            else:
+                stat.failed += 1
+    return sorted(tally.values(), key=lambda item: (-item.calls, item.name))
 
 
 def _tool_call_ordinal(event: Any, session_events: list[Any]) -> int:
