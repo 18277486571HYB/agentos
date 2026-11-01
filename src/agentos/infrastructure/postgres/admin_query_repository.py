@@ -122,6 +122,7 @@ def _event_tool(row: asyncpg.Record) -> EventToolDetail | None:
         name=_str("usage_tool_name"),
         call_id=_str("tool_call_id"),
         call_index=_int("tool_call_index"),
+        call_ordinal=_int("tool_call_ordinal"),
         output=_str("tool_output"),
         error=_str("tool_error"),
         operation_id=_str("usage_operation_id"),

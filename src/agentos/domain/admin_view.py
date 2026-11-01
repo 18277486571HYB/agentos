@@ -131,6 +131,8 @@ class EventToolDetail:
     name: str | None = None
     call_id: str | None = None
     call_index: int | None = None
+    #: 该工具在本次请求（同一 task）里的第几次调用，从 1 开始。
+    call_ordinal: int | None = None
     output: str | None = None
     error: str | None = None
     operation_id: str | None = None
@@ -143,6 +145,7 @@ class EventToolDetail:
             and self.name is None
             and self.call_id is None
             and self.call_index is None
+            and self.call_ordinal is None
             and self.output is None
             and self.error is None
             and self.operation_id is None

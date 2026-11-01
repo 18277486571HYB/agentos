@@ -671,6 +671,7 @@ tenants 注册表在控制库；分库部署下这些端点始终作用于控制
   "name": null,
   "call_id": null,
   "call_index": null,
+  "call_ordinal": null,
   "output": null,
   "error": null,
   "operation_id": null,
@@ -682,6 +683,7 @@ tenants 注册表在控制库；分库部署下这些端点始终作用于控制
 - `tool_result` 事件：`name` 为工具名，`output` 为返回内容（截断至 800 字符），`status = success`。
 - `tool_error` 事件：`error` 为错误类型或原因，`status` 取其值（缺失时为 `error`）。
 - `call_id` / `call_index` 把结果与 `model_response` 里的调用对应起来。
+- **`call_ordinal`（0.32.0 新增）**：该工具在本次请求（同一 task）里的第几次调用，从 1 开始。同一工具被反复调用时，日志里直接显示「第 2 次」。编号在库端用窗口函数按 `(task_id, tool_name)` 计算，跨分页一致；若给定了时间窗口，编号以窗口内的事件为范围。
 
 #### GET /v1/admin/usage-summary（0.30.0 新增）
 
@@ -1245,3 +1247,4 @@ AgentOS 自己的权限管理，与 chat-auth 的业务授权无关：chat-auth 
 | 0.29.0 | 2026-10-31 | **用量计量接口**。新增 `GET /v1/usage/summary`（token 合计 + New API 权威费用 + 按模型明细 + 按工具次数）与 `GET /v1/usage/records`（用量明细分页，支持 `category` / `tool_name` 过滤）。基座只计量不定价：模型费用透传 New API 结算结果，工具只返回 `attempts` / `logical_calls` / `success` / `failed` / `unknown`，不含任何金额。工具调用现在真正写入执行链：每次执行（尝试）在工具结果事件的同一事务内写一条 `tool_call` 用量记录，`correlation_id=tool:<operation_id>` 保证重试不重复计数，`metadata.logical_call_id` 保留模型给出的 `tool_call.id` 以便业务侧去重。`summarize_usage` 增加 `until` 上界 |
 | 0.30.0 | 2026-11-01 | **日志监控用量字段**。`GET /v1/admin/events` 每项新增 `usage`（`cost_micro_usd` / `cost_status` / 输入输出 token / `model_id` / `tool_name` / `tool_status` / `operation_id` / `request_id`），由列表 SQL 从 payload 的既有字段安全提取（非法数字按 NULL 处理，任务失败事件的 `error` 不会被当成工具状态）；`GET /v1/admin/events/{id}` 同样返回 `usage`。新增 `GET /v1/admin/usage-summary`（平台管理员 + `X-AgentOS-Tenant`，可按 `session_id` 收窄），供控制台日志监控页显示当前会话/窗口的 token、New API 权威费用与工具调用次数。`summarize_usage` / `summarize_tools` 支持 `session_id` 过滤 |
 | 0.31.0 | 2026-11-01 | **日志可读性**。`GET /v1/admin/events` 每项新增 `task_id` / `task_status` / `task_error`（LEFT JOIN `tasks`，直接回答「这个请求成功了吗」）与 `tool`（`model_response` 列出工具调用及参数，`tool_result` 给出工具名+返回内容，`tool_error` 给出错误；`tool_result` 的 `status` 明确为 `success`）。`GET /v1/admin/events/{id}` 同步返回这三组字段。列表仍不返回 payload 正文：工具参数与输出在库端截断（输出 800 / 错误 300 字符） |
+| 0.32.0 | 2026-11-01 | **每工具调用序号**。`GET /v1/admin/events` 的 `tool.call_ordinal` 给出该工具在本次请求内的第几次调用（窗口函数按 `task_id, tool_name` 编号，从 1 开始，跨分页一致）；`GET /v1/admin/events/{id}` 在会话事件上复算同一序号。`GET /v1/admin/usage-summary` 与 `GET /v1/usage/summary` 的 `tools` 已按工具给出 `attempts` / `logical_calls` / `success` / `failed` / `unknown`，可直接回答「每个工具各被调用了多少次」 |

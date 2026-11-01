@@ -118,6 +118,9 @@ class _EventTool(BaseModel):
     name: str | None = Field(None, description="工具名（tool_result / tool_error）")
     call_id: str | None = Field(None, description="对应的 tool_call.id")
     call_index: int | None = Field(None, description="同一轮内的调用序号")
+    call_ordinal: int | None = Field(
+        None, description="该工具在本次请求内的第几次调用（从 1 开始）"
+    )
     output: str | None = Field(None, description="工具返回内容（截断至 800 字符）")
     error: str | None = Field(None, description="工具错误类型或原因")
     operation_id: str | None = Field(None, description="工具执行的 operation_id")
@@ -213,6 +216,7 @@ def _event_tool_dto(detail: EventToolDetail | None) -> _EventTool | None:
         name=detail.name,
         call_id=detail.call_id,
         call_index=detail.call_index,
+        call_ordinal=detail.call_ordinal,
         output=detail.output,
         error=detail.error,
         operation_id=detail.operation_id,
@@ -626,8 +630,19 @@ async def get_event(
             if event is not None and event.task_id is not None
             else None
         )
+        ordinal = None
+        if (
+            event is not None
+            and event.task_id is not None
+            and event.event_type.value in ("tool_result", "tool_error")
+        ):
+            session_events = await uow.events.load_session_events(event.session_id, tenant)
+            ordinal = _tool_call_ordinal(event, session_events)
     if event is None:
         raise HTTPException(status_code=404, detail="事件不存在")
+    tool = _tool_from_payload(event.payload, event.event_type.value)
+    if tool is not None and ordinal is not None:
+        tool = tool.model_copy(update={"call_ordinal": ordinal})
     return _AdminEventDetail(
         id=event.id,
         session_id=event.session_id,
@@ -639,8 +654,31 @@ async def get_event(
         task_status=task.status.value if task is not None else None,
         task_error=task.error_message if task is not None else None,
         usage=_usage_from_payload(event.payload, event.event_type.value),
-        tool=_tool_from_payload(event.payload, event.event_type.value),
+        tool=tool,
     )
+
+
+def _tool_call_ordinal(event: Any, session_events: list[Any]) -> int:
+    """该工具在本次请求（同一 task）里的第几次调用，与列表 SQL 同口径。
+
+    列表用窗口函数按 (task_id, tool_name) 编号；详情端点在会话事件里按
+    sequence 顺序复算，保证两处显示一致。
+    """
+    tool_name = event.payload.get("tool_name")
+    if not isinstance(tool_name, str) or not tool_name:
+        return 0
+    ordinal = 0
+    for item in session_events:
+        if item.task_id != event.task_id:
+            continue
+        if (item.sequence or 0) > (event.sequence or 0):
+            continue
+        if item.event_type.value not in ("tool_result", "tool_error"):
+            continue
+        if item.payload.get("tool_name") != tool_name:
+            continue
+        ordinal += 1
+    return ordinal
 
 
 @router.get(

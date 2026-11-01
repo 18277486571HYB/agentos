@@ -66,6 +66,14 @@ SELECT
     ) END                                                          AS tool_calls,
     left(e.payload->>'output', 800)                                AS tool_output,
     left(e.payload->>'error', 300)                                 AS tool_error,
+    -- 该工具在本次请求（同一 task）里的第几次调用：1 表示第一次。
+    -- 非工具事件不参与编号；同一工具被反复调用时，列表能直接看出「第 2 次」。
+    CASE WHEN e.event_type IN ('tool_result', 'tool_error')
+         THEN row_number() OVER (
+                       PARTITION BY e.task_id, e.payload->>'tool_name'
+                       ORDER BY e.occurred_at, e.sequence
+                  )
+    END                                                            AS tool_call_ordinal,
     count(*) OVER ()::bigint                                       AS total_count
 FROM agent_events e
 LEFT JOIN tasks t

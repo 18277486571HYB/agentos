@@ -328,6 +328,41 @@ def test_admin_repo_maps_tool_detail_for_model_and_tool_events() -> None:
     assert result_tool.status == "success"
 
 
+def test_admin_repo_maps_tool_call_ordinal() -> None:
+    """同一工具被重复调用时，列表要能标出「本次请求第几次」。"""
+    from agentos.infrastructure.postgres.admin_query_repository import (
+        PostgresAdminQueryRepository,
+    )
+
+    now = datetime.now(UTC)
+    task_id = uuid.uuid4()
+    base = {
+        "session_id": uuid.uuid4(),
+        "task_id": task_id,
+        "event_type": "tool_result",
+        "occurred_at": now,
+        "payload_preview": "{}",
+        "payload_size": 2,
+        "task_status": "completed",
+        "usage_tool_name": "system.current_time",
+        "tool_status": "success",
+        "total_count": 2,
+    }
+    conn = _FakeConn(
+        [
+            {**base, "id": uuid.uuid4(), "sequence": 20, "tool_call_ordinal": 2},
+            {**base, "id": uuid.uuid4(), "sequence": 10, "tool_call_ordinal": 1},
+        ]
+    )
+    repo = PostgresAdminQueryRepository(conn)  # type: ignore[arg-type]
+    page = asyncio.run(repo.list_events(tenant_id="acme"))
+
+    assert page.items[0].tool is not None
+    assert page.items[0].tool.call_ordinal == 2
+    assert page.items[1].tool is not None
+    assert page.items[1].tool.call_ordinal == 1
+
+
 def test_event_detail_tool_matches_list_semantics() -> None:
     """详情端点按列表同一口径从 payload 组装工具细节。"""
     from agentos.interface.routes.admin import _tool_from_payload

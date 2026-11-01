@@ -12,7 +12,7 @@ AgentOS 是面向商业化 Agent 产品的 Python Agent 运行时与编排底座
 - 进程角色：`agentos-api` 和 `agentos-worker`
 - 身份与平台权限：`chat-auth`
 - 规范 Proto 与生成的 Python SDK：`chat-common`
-- API 版本：0.31.0（单一通用 Agent 能力：Session、Task、SSE 事件流、插件与工具、OS 基座权限、用量计量）
+- API 版本：0.32.0（单一通用 Agent 能力：Session、Task、SSE 事件流、插件与工具、OS 基座权限、用量计量）
 
 ### 已完成大步骤
 
