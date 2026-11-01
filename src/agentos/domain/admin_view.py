@@ -110,14 +110,57 @@ class EventUsageFacts:
 
 
 @dataclass(frozen=True, slots=True)
+class EventToolCall:
+    """model_response 里模型发起的一次工具调用（含参数）。"""
+
+    call_id: str | None = None
+    name: str | None = None
+    arguments: str | None = None  # JSON 文本原样，便于原样展示
+
+
+@dataclass(frozen=True, slots=True)
+class EventToolDetail:
+    """单条事件里的工具执行细节。
+
+    ``calls`` 是模型这一轮发起的调用（参数在 model_response 里）；
+    ``output`` / ``error`` 是工具真正执行后的结果（在 tool_result / tool_error 里）。
+    列表把两者按时间顺序排出来，就是一条可读的工具调用日志。
+    """
+
+    calls: tuple[EventToolCall, ...] = ()
+    name: str | None = None
+    call_id: str | None = None
+    call_index: int | None = None
+    output: str | None = None
+    error: str | None = None
+    operation_id: str | None = None
+    status: str | None = None
+
+    @property
+    def is_empty(self) -> bool:
+        return (
+            not self.calls
+            and self.name is None
+            and self.call_id is None
+            and self.call_index is None
+            and self.output is None
+            and self.error is None
+            and self.operation_id is None
+            and self.status is None
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class AdminEventSummary:
     """事件列表项：payload_preview 为 payload 文本的截断（≤512 字符）。
 
     payload_size 是 payload 全文的字符数，供调用方在不取正文的前提下判断
     是否需要 ops.get_event 细看——预览被截断时，长度差异是唯一的信号。
 
-    ``usage`` 把 payload 里已有的计量字段提出来，日志列表可以直接显示
-    「这条调用花了多少、执行了什么」，不必展开正文。
+    ``usage`` 是这条调用的计量事实（token / 费用 / 模型）；
+    ``tool`` 是工具执行细节（参数 / 输出 / 错误 / operation_id）；
+    ``task_status`` / ``task_error`` 来自 tasks 表，让每条日志都能回答
+    「这个请求最后成功了吗」。
     """
 
     id: uuid.UUID
@@ -128,3 +171,7 @@ class AdminEventSummary:
     payload_preview: str
     payload_size: int = 0
     usage: EventUsageFacts | None = None
+    task_id: uuid.UUID | None = None
+    task_status: str | None = None
+    task_error: str | None = None
+    tool: EventToolDetail | None = None

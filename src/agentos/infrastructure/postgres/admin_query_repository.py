@@ -23,6 +23,8 @@ from agentos.domain.admin_view import (
     AdminRunSummary,
     AdminSessionSummary,
     AdminTaskSummary,
+    EventToolCall,
+    EventToolDetail,
     EventUsageFacts,
 )
 
@@ -64,11 +66,68 @@ def _event_usage(row: asyncpg.Record) -> EventUsageFacts | None:
         total_tokens=_int("usage_total_tokens"),
         model_id=_str("usage_model_id"),
         tool_name=_str("usage_tool_name"),
-        tool_status=_str("usage_tool_status"),
+        tool_status=_str("tool_status"),
         operation_id=_str("usage_operation_id"),
         request_id=_str("usage_request_id"),
     )
     return None if facts.is_empty else facts
+
+
+def _parse_tool_calls(raw: Any) -> tuple[EventToolCall, ...]:
+    """jsonb 数组可能以 str 或 list 返回；逐项转成 EventToolCall。"""
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError:
+            return ()
+    if not isinstance(raw, list):
+        return ()
+    calls: list[EventToolCall] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        calls.append(
+            EventToolCall(
+                call_id=_as_str(item.get("id")),
+                name=_as_str(item.get("name")),
+                arguments=_as_str(item.get("arguments")),
+            )
+        )
+    return tuple(calls)
+
+
+def _as_str(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _optional_str(value: object) -> str | None:
+    return str(value) if value is not None else None
+
+
+def _event_tool(row: asyncpg.Record) -> EventToolDetail | None:
+    """把工具相关列组装成执行细节；没有任何工具信息时返回 None。"""
+
+    def _str(name: str) -> str | None:
+        value = row.get(name)
+        return str(value) if value is not None else None
+
+    def _int(name: str) -> int | None:
+        value = row.get(name)
+        return int(value) if value is not None else None
+
+    detail = EventToolDetail(
+        calls=_parse_tool_calls(row.get("tool_calls")),
+        name=_str("usage_tool_name"),
+        call_id=_str("tool_call_id"),
+        call_index=_int("tool_call_index"),
+        output=_str("tool_output"),
+        error=_str("tool_error"),
+        operation_id=_str("usage_operation_id"),
+        status=_str("tool_status"),
+    )
+    return None if detail.is_empty else detail
 
 
 def _total(rows: list[asyncpg.Record]) -> int:
@@ -188,6 +247,10 @@ class PostgresAdminQueryRepository:
                 payload_preview=str(row["payload_preview"] or ""),
                 payload_size=int(row["payload_size"] or 0),
                 usage=_event_usage(row),
+                task_id=uuid.UUID(str(row["task_id"])) if row.get("task_id") else None,
+                task_status=_optional_str(row.get("task_status")),
+                task_error=_optional_str(row.get("task_error")),
+                tool=_event_tool(row),
             )
             for row in rows
         ]

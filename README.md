@@ -12,7 +12,7 @@ AgentOS 是面向商业化 Agent 产品的 Python Agent 运行时与编排底座
 - 进程角色：`agentos-api` 和 `agentos-worker`
 - 身份与平台权限：`chat-auth`
 - 规范 Proto 与生成的 Python SDK：`chat-common`
-- API 版本：0.30.0（单一通用 Agent 能力：Session、Task、SSE 事件流、插件与工具、OS 基座权限、用量计量）
+- API 版本：0.31.0（单一通用 Agent 能力：Session、Task、SSE 事件流、插件与工具、OS 基座权限、用量计量）
 
 ### 已完成大步骤
 
@@ -191,7 +191,7 @@ SSE 的 `event: delta` 瞬时增量（reasoning / content token）经 **RabbitMQ
 | `GET /v1/usage/summary` | 窗口内 token 合计、New API 权威费用（微美元）、按模型明细，以及按工具次数明细 |
 | `GET /v1/usage/records` | 窗口内用量明细分页（时间倒序），可按 `category` / `tool_name` 过滤，响应含 `total` |
 | `GET /v1/admin/usage-summary` | 同一口径的管理面版本（平台管理员 + `X-AgentOS-Tenant`），可再按 `session_id` 收窄 |
-| `GET /v1/admin/events` | 每条事件附带 `usage`：本次调用的 token、New API 费用、工具名与执行状态 |
+| `GET /v1/admin/events` | 每条事件附带 `task_status`（所属请求成功/失败）、`usage`（token、New API 费用）与 `tool`（调用参数、返回内容、错误、operation_id） |
 
 口径：
 

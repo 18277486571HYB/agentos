@@ -236,16 +236,20 @@ def test_admin_repo_maps_event_rows() -> None:
     )
 
     now = datetime.now(UTC)
+    task_id = uuid.uuid4()
     conn = _FakeConn(
         [
             {
                 "id": uuid.uuid4(),
                 "session_id": uuid.uuid4(),
+                "task_id": task_id,
                 "sequence": 3,
                 "event_type": "task_completed",
                 "occurred_at": now,
                 "payload_preview": '{"x": 1}',
                 "payload_size": 8,
+                "task_status": "completed",
+                "task_error": None,
                 "total_count": 1,
             }
         ]
@@ -255,9 +259,104 @@ def test_admin_repo_maps_event_rows() -> None:
     assert page.items[0].payload_preview == '{"x": 1}'
     assert page.items[0].payload_size == 8
     assert page.items[0].sequence == 3
+    # 每条日志都能回答「属于哪个请求、该请求最后成功了吗」。
+    assert page.items[0].task_id == task_id
+    assert page.items[0].task_status == "completed"
     args = conn.calls[0][1]
     # 参数顺序：tenant_id, session_id, event_type, since, until, q, limit, offset
     assert args[0] == "acme" and args[5] == "x" and args[6] == 100
+
+
+def test_admin_repo_maps_tool_detail_for_model_and_tool_events() -> None:
+    """model_response 带调用参数，tool_result 带返回内容——两者都要能直接展示。"""
+    from agentos.infrastructure.postgres.admin_query_repository import (
+        PostgresAdminQueryRepository,
+    )
+
+    now = datetime.now(UTC)
+    conn = _FakeConn(
+        [
+            {
+                "id": uuid.uuid4(),
+                "session_id": uuid.uuid4(),
+                "task_id": uuid.uuid4(),
+                "sequence": 24,
+                "event_type": "model_response",
+                "occurred_at": now,
+                "payload_preview": "{}",
+                "payload_size": 2,
+                "task_status": "completed",
+                "tool_calls": (
+                    '[{"id": "call-1", "name": "system.current_time",'
+                    ' "arguments": "{\\"timezone\\":\\"UTC\\"}"}]'
+                ),
+                "total_count": 2,
+            },
+            {
+                "id": uuid.uuid4(),
+                "session_id": uuid.uuid4(),
+                "task_id": uuid.uuid4(),
+                "sequence": 22,
+                "event_type": "tool_result",
+                "occurred_at": now,
+                "payload_preview": "{}",
+                "payload_size": 2,
+                "task_status": "completed",
+                "usage_tool_name": "system.current_time",
+                "tool_call_id": "call-1",
+                "tool_call_index": 0,
+                "tool_output": '{"iso8601": "2026-11-01T04:56:35+00:00"}',
+                "tool_status": "success",
+                "total_count": 2,
+            },
+        ]
+    )
+    repo = PostgresAdminQueryRepository(conn)  # type: ignore[arg-type]
+    page = asyncio.run(repo.list_events(tenant_id="acme"))
+
+    model_tool = page.items[0].tool
+    assert model_tool is not None
+    assert [call.name for call in model_tool.calls] == ["system.current_time"]
+    assert model_tool.calls[0].arguments == '{"timezone":"UTC"}'
+
+    result_tool = page.items[1].tool
+    assert result_tool is not None
+    assert result_tool.name == "system.current_time"
+    assert result_tool.call_id == "call-1"
+    assert result_tool.call_index == 0
+    assert result_tool.output is not None and "iso8601" in result_tool.output
+    assert result_tool.status == "success"
+
+
+def test_event_detail_tool_matches_list_semantics() -> None:
+    """详情端点按列表同一口径从 payload 组装工具细节。"""
+    from agentos.interface.routes.admin import _tool_from_payload
+
+    model_detail = _tool_from_payload(
+        {
+            "tool_calls": [
+                {
+                    "id": "call-1",
+                    "name": "system.current_time",
+                    "arguments_json": '{"timezone":"UTC"}',
+                }
+            ]
+        },
+        "model_response",
+    )
+    assert model_detail is not None
+    assert model_detail.calls[0].name == "system.current_time"
+    assert model_detail.status is None  # 模型事件没有工具执行状态
+
+    result_detail = _tool_from_payload(
+        {"tool_name": "system.current_time", "output": "ok", "tool_call_id": "call-1"},
+        "tool_result",
+    )
+    assert result_detail is not None
+    assert result_detail.output == "ok"
+    assert result_detail.status == "success"
+
+    assert _tool_from_payload({"content": "hi"}, "user_message") is None
 
 
 def test_admin_repo_maps_event_usage_facts() -> None:

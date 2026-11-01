@@ -31,6 +31,7 @@ from agentos.domain.admin_view import (
     AdminRunSummary,
     AdminSessionSummary,
     AdminTaskSummary,
+    EventToolDetail,
     EventUsageFacts,
 )
 from agentos.interface.platform_auth import require_platform_principal, require_platform_tenant
@@ -100,25 +101,58 @@ class _EventUsage(BaseModel):
     request_id: str | None = Field(None, description="New API 请求 ID")
 
 
+class _EventToolCall(BaseModel):
+    """模型这一轮发起的一次工具调用。"""
+
+    call_id: str | None = Field(None, description="模型给出的 tool_call.id")
+    name: str | None = Field(None, description="工具名")
+    arguments: str | None = Field(None, description="调用参数（JSON 文本原样）")
+
+
+class _EventTool(BaseModel):
+    """工具执行细节：这一轮调用了什么、传了什么、返回了什么。"""
+
+    calls: list[_EventToolCall] = Field(
+        default_factory=list, description="本事件发起的工具调用（参数在 model_response 里）"
+    )
+    name: str | None = Field(None, description="工具名（tool_result / tool_error）")
+    call_id: str | None = Field(None, description="对应的 tool_call.id")
+    call_index: int | None = Field(None, description="同一轮内的调用序号")
+    output: str | None = Field(None, description="工具返回内容（截断至 800 字符）")
+    error: str | None = Field(None, description="工具错误类型或原因")
+    operation_id: str | None = Field(None, description="工具执行的 operation_id")
+    status: str | None = Field(None, description="执行状态：success / error / unknown")
+
+
 class _AdminEventItem(BaseModel):
     id: uuid.UUID = Field(..., description="事件唯一标识")
     session_id: uuid.UUID = Field(..., description="所属 Session 标识")
+    task_id: uuid.UUID | None = Field(None, description="所属 Task 标识（请求粒度）")
     sequence: int = Field(..., description="Session 内单调递增序号")
     type: str = Field(..., description="事件类型")
     occurred_at: datetime = Field(..., description="发生时间（UTC）")
     payload_preview: str = Field(..., description="payload 文本截断预览（≤512 字符）")
     payload_size: int = Field(0, description="payload 全文字符数")
+    task_status: str | None = Field(
+        None, description="所属 Task 的最终状态（pending/running/completed/failed/…）"
+    )
+    task_error: str | None = Field(None, description="Task 失败原因")
     usage: _EventUsage | None = Field(None, description="该事件的用量事实（无计量时为 null）")
+    tool: _EventTool | None = Field(None, description="该事件的工具执行细节（无工具信息时为 null）")
 
 
 class _AdminEventDetail(BaseModel):
     id: uuid.UUID
     session_id: uuid.UUID
+    task_id: uuid.UUID | None = None
     sequence: int
     type: str
     occurred_at: datetime
     payload: dict[str, Any] = Field(..., description="事件原始 payload（JSON 原样）")
+    task_status: str | None = None
+    task_error: str | None = None
     usage: _EventUsage | None = Field(None, description="该事件的用量事实（无计量时为 null）")
+    tool: _EventTool | None = Field(None, description="该事件的工具执行细节（无工具信息时为 null）")
 
 
 class _SessionPage(BaseModel):
@@ -166,6 +200,90 @@ def _event_usage_dto(facts: EventUsageFacts | None) -> _EventUsage | None:
         operation_id=facts.operation_id,
         request_id=facts.request_id,
     )
+
+
+def _event_tool_dto(detail: EventToolDetail | None) -> _EventTool | None:
+    if detail is None:
+        return None
+    return _EventTool(
+        calls=[
+            _EventToolCall(call_id=call.call_id, name=call.name, arguments=call.arguments)
+            for call in detail.calls
+        ],
+        name=detail.name,
+        call_id=detail.call_id,
+        call_index=detail.call_index,
+        output=detail.output,
+        error=detail.error,
+        operation_id=detail.operation_id,
+        status=detail.status,
+    )
+
+
+def _tool_from_payload(payload: dict[str, Any], event_type: str) -> _EventTool | None:
+    """详情端点按列表同一口径从原始 payload 组装工具细节。"""
+
+    def _str(key: str) -> str | None:
+        value = payload.get(key)
+        return value if isinstance(value, str) and value else None
+
+    calls: list[_EventToolCall] = []
+    raw_calls = payload.get("tool_calls")
+    if isinstance(raw_calls, list):
+        for item in raw_calls:
+            if not isinstance(item, dict):
+                continue
+            calls.append(
+                _EventToolCall(
+                    call_id=_as_str(item.get("id")),
+                    name=_as_str(item.get("name")),
+                    arguments=_as_str(item.get("arguments_json")),
+                )
+            )
+
+    call_index = payload.get("tool_call_index")
+    if isinstance(call_index, bool) or not isinstance(call_index, int):
+        call_index = None
+
+    output = _str("output")
+    if output is not None and len(output) > 800:
+        output = output[:800]
+
+    # 与列表 SQL 同一口径：tool_result = 成功；tool_error = 失败/未知，用错误类型兜底。
+    if event_type == "tool_result":
+        status = "success"
+    elif event_type == "tool_error":
+        status = _str("status") or _str("error") or "error"
+    else:
+        status = None
+
+    is_tool_event = event_type in ("tool_error", "tool_result")
+    detail = _EventTool(
+        calls=calls,
+        name=_str("tool_name"),
+        call_id=_str("tool_call_id"),
+        call_index=call_index,
+        output=output,
+        error=_str("error") if is_tool_event else None,
+        operation_id=_str("operation_id"),
+        status=status,
+    )
+    if (
+        not detail.calls
+        and detail.name is None
+        and detail.call_id is None
+        and detail.call_index is None
+        and detail.output is None
+        and detail.error is None
+        and detail.operation_id is None
+        and detail.status is None
+    ):
+        return None
+    return detail
+
+
+def _as_str(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
 
 
 def _usage_from_payload(payload: dict[str, Any], event_type: str) -> _EventUsage | None:
@@ -471,12 +589,16 @@ async def list_events(
             _AdminEventItem(
                 id=item.id,
                 session_id=item.session_id,
+                task_id=item.task_id,
                 sequence=item.sequence,
                 type=item.event_type,
                 occurred_at=item.occurred_at,
                 payload_preview=item.payload_preview,
                 payload_size=item.payload_size,
+                task_status=item.task_status,
+                task_error=item.task_error,
                 usage=_event_usage_dto(item.usage),
+                tool=_event_tool_dto(item.tool),
             )
             for item in page.items
         ],
@@ -499,16 +621,25 @@ async def get_event(
     uow_factory = _get_uow_factory(request)
     async with uow_factory() as uow:
         event = await uow.events.get_by_id(event_id, tenant)
+        task = (
+            await uow.tasks.get(event.task_id, tenant)
+            if event is not None and event.task_id is not None
+            else None
+        )
     if event is None:
         raise HTTPException(status_code=404, detail="事件不存在")
     return _AdminEventDetail(
         id=event.id,
         session_id=event.session_id,
+        task_id=event.task_id,
         sequence=event.sequence or 0,
         type=event.event_type.value,
         occurred_at=event.occurred_at,
         payload=event.payload,
+        task_status=task.status.value if task is not None else None,
+        task_error=task.error_message if task is not None else None,
         usage=_usage_from_payload(event.payload, event.event_type.value),
+        tool=_tool_from_payload(event.payload, event.event_type.value),
     )
 
 
