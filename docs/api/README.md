@@ -634,11 +634,44 @@ tenants 注册表在控制库；分库部署下这些端点始终作用于控制
 | `q` | string | 可选，payload 文本 ILIKE 模糊匹配（不依赖 Elasticsearch） |
 | `limit` / `offset` | int | 分页（limit 默认 100，上限 200） |
 
-按 `occurred_at` 降序。**items 元素**：`{id, session_id, sequence, type, occurred_at, payload_preview, payload_size}`，`payload_preview` 为 payload 文本的截断预览（≤512 字符），`payload_size` 为 payload 全文的字符数——预览被截断时，用它与预览长度之差判断是否需要读取详情。
+按 `occurred_at` 降序。**items 元素**：`{id, session_id, sequence, type, occurred_at, payload_preview, payload_size, usage}`，`payload_preview` 为 payload 文本的截断预览（≤512 字符），`payload_size` 为 payload 全文的字符数——预览被截断时，用它与预览长度之差判断是否需要读取详情。
+
+**`usage`（0.30.0 新增）**：把 payload 里已有的计量字段提出来，日志列表可以直接显示「这条调用花了多少、执行了什么」，不必展开正文。没有计量信息的事件为 `null`。
+
+```json
+{
+  "cost_micro_usd": 818,
+  "cost_status": "final",
+  "input_tokens": 105,
+  "output_tokens": 152,
+  "total_tokens": 257,
+  "model_id": "codex/deepseek-flash",
+  "tool_name": null,
+  "tool_status": null,
+  "operation_id": null,
+  "request_id": "202610150731559784764008268d9d6z..."
+}
+```
+
+- `usage_recorded` 事件：带 token 与 New API 权威费用；`cost_status = pending` 时 `cost_micro_usd` 为 `null`（不伪造为 0），`unresolved` 表示对账窗口已过仍未取到费用。
+- 工具事件（`tool_result` / `tool_error`）：带 `tool_name`、`operation_id` 与 `tool_status`（`tool_result` 无显式状态时由调用方按事件类型判定成功）。
+- 其余事件：`null`。任务失败事件的 `error` 是失败原因，**不会**被当成 `tool_status`。
+
+#### GET /v1/admin/usage-summary（0.30.0 新增）
+
+平台管理员专用，需 `X-AgentOS-Tenant` 指定目标租户。与 `GET /v1/usage/summary` 同口径，可额外按 `session_id` 收窄，供日志监控页显示当前会话/时间窗口的调用次数与费用。
+
+| 查询参数 | 类型 | 说明 |
+|---|---|---|
+| `session_id` | UUID | 可选，只统计该会话 |
+| `since` / `until` | ISO 8601 | 可选，窗口（缺省最近 24 小时 / 现在） |
+| `model_limit` | int | 可选，按模型明细条数（1–50，默认 10） |
+
+响应结构与本文件「用量计量接口」的 `GET /v1/usage/summary` 完全一致：模型费用透传 New API 结算结果，工具只返回 `attempts` / `logical_calls` / `success` / `failed` / `unknown`，不含任何金额。
 
 #### GET /v1/admin/events/{id}
 
-**响应（200）**：`{id, session_id, sequence, type, occurred_at, payload}`，`payload` 为原始 JSON 原样返回。不存在（或不在目标租户）→ 404。
+**响应（200）**：`{id, session_id, sequence, type, occurred_at, payload, usage}`，`payload` 为原始 JSON 原样返回，`usage` 字段口径同上。不存在（或不在目标租户）→ 404。
 
 ### 平台设置接口的租户覆盖（0.11.0 增强）
 
@@ -1142,7 +1175,7 @@ AgentOS 自己的权限管理，与 chat-auth 的业务授权无关：chat-auth 
 }
 ```
 
-记录是 append-only 事实，业务侧可据此做增量同步或对账。`correlation_id` 对工具记录形如 `tool:<operation_id>`，任务重试不会把同一次执行重复计入。
+记录是 append-only 事实，业务侧可据此做增量同步或对账。`correlation_id` 对工具记录形如 `tool:<operation_id>`，任务重试不会把同一次执行重复计入。`summarize_usage` 支持按 `session_id` 收窄（管理面端点使用）。
 
 ---
 
@@ -1184,3 +1217,4 @@ AgentOS 自己的权限管理，与 chat-auth 的业务授权无关：chat-auth 
 | 0.27.0 | 2026-10-31 | **文档清理**（无代码变更）：删除已废弃的 `/v1/agents` 整组章节（Agent 创建/列表/查询/状态、AgentVersion 创建与发布、`AgentResponse` / `AgentVersionResponse`）。AgentOS 的产品模型是**单一通用 Agent 能力**——Session 直接承载 `instructions` / `model_config` / `tool_names` / `runtime_policy`，不设 Agent 与版本发布层。`POST /v1/sessions` 请求体示例同步移除 `agent_id` / `agent_version_id`，并补上真实的 `model_config` / `tool_names` / `runtime_policy` 字段 |
 | 0.28.0 | 2026-10-31 | **安全与一致性修复**。① 工具执行边界新增授权复核（闸门 3）：`RuntimeToolExecutor` 执行前校验工具仍在会话 `tool_names` 内且仍获授权，未授权即记 FAILED、不产生外部副作用——注入过滤只决定"模型看不看得见"，不能当作执行许可。② 租户 `suspended`/`deleted` 现在真正拦截业务接口（会话/任务/运行/产物/设置/审批一律 403），平台管理接口不受影响以便恢复租户；注册表缺行按可用处理。③ 路由层 `HTTPException` 与 DTO 校验失败统一为 `{code,message,request_id}`，此前返回 `{"detail":...}`。④ `runtime_policy.max_tokens_per_step` 真正下发为请求 `max_tokens`（`model_config.max_tokens` 显式值优先）；`context_compression_target_ratio` 生效（保留的最近窗口不得超过摘要目标体积）。⑤ PolicyEngine 与 QuotaService 接入执行链：工具不可用或租户配额耗尽时拒绝执行。`risk_level` **不参与准入判定**——工具能否调用只由可见范围与用户授权决定。新增 `GET /v1/approvals`、`GET /v1/approvals/{id}`、`POST /v1/approvals/{id}/decision` 与 `approvals` 表，但当前**没有生产者**（保留给后续交互式确认流程，查询恒为空）。⑥ 新增 `GET /v1/tenants/{id}/export`（只读导出）与 `DELETE /v1/tenants/{id}/purge`（永久删除，需先软删除且 confirm 匹配 slug） |
 | 0.29.0 | 2026-10-31 | **用量计量接口**。新增 `GET /v1/usage/summary`（token 合计 + New API 权威费用 + 按模型明细 + 按工具次数）与 `GET /v1/usage/records`（用量明细分页，支持 `category` / `tool_name` 过滤）。基座只计量不定价：模型费用透传 New API 结算结果，工具只返回 `attempts` / `logical_calls` / `success` / `failed` / `unknown`，不含任何金额。工具调用现在真正写入执行链：每次执行（尝试）在工具结果事件的同一事务内写一条 `tool_call` 用量记录，`correlation_id=tool:<operation_id>` 保证重试不重复计数，`metadata.logical_call_id` 保留模型给出的 `tool_call.id` 以便业务侧去重。`summarize_usage` 增加 `until` 上界 |
+| 0.30.0 | 2026-11-01 | **日志监控用量字段**。`GET /v1/admin/events` 每项新增 `usage`（`cost_micro_usd` / `cost_status` / 输入输出 token / `model_id` / `tool_name` / `tool_status` / `operation_id` / `request_id`），由列表 SQL 从 payload 的既有字段安全提取（非法数字按 NULL 处理，任务失败事件的 `error` 不会被当成工具状态）；`GET /v1/admin/events/{id}` 同样返回 `usage`。新增 `GET /v1/admin/usage-summary`（平台管理员 + `X-AgentOS-Tenant`，可按 `session_id` 收窄），供控制台日志监控页显示当前会话/窗口的 token、New API 权威费用与工具调用次数。`summarize_usage` / `summarize_tools` 支持 `session_id` 过滤 |

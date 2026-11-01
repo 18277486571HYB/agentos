@@ -358,6 +358,7 @@ class UsageRepository(Protocol):
         *,
         since: datetime,
         until: datetime | None = None,
+        session_id: uuid.UUID | None = None,
         model_limit: int = 10,
     ) -> UsageSummary:
         """聚合租户在时间窗口内的 token / 工具调用 / 费用，并给出按模型明细。"""
@@ -369,6 +370,7 @@ class UsageRepository(Protocol):
         *,
         since: datetime,
         until: datetime | None = None,
+        session_id: uuid.UUID | None = None,
     ) -> list[ToolUsageSummary]:
         """按工具聚合调用次数（尝试/逻辑调用/成功/失败/未知），不含任何定价。"""
         ...

@@ -68,11 +68,56 @@ class AdminRunSummary:
 
 
 @dataclass(frozen=True, slots=True)
+class EventUsageFacts:
+    """单条事件里可直接展示的用量事实（来自 payload 的既有字段）。
+
+    这些字段只是把事件 payload 里已经存在的计量信息提出来，方便日志列表
+    不经正文就能显示「这一步花了多少 / 调用了什么」，不引入新的计费语义：
+
+    - ``usage_recorded`` 事件带 token 与费用（``cost_micro_usd`` 可能未知）；
+    - 工具事件带工具名、``operation_id`` 与最终状态；
+    - 其余事件全部为 None。
+    """
+
+    cost_micro_usd: int | None = None
+    cost_status: str | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    total_tokens: int | None = None
+    model_id: str | None = None
+    tool_name: str | None = None
+    tool_status: str | None = None
+    operation_id: str | None = None
+    request_id: str | None = None
+
+    @property
+    def is_empty(self) -> bool:
+        return not any(
+            value is not None
+            for value in (
+                self.cost_micro_usd,
+                self.cost_status,
+                self.input_tokens,
+                self.output_tokens,
+                self.total_tokens,
+                self.model_id,
+                self.tool_name,
+                self.tool_status,
+                self.operation_id,
+                self.request_id,
+            )
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class AdminEventSummary:
     """事件列表项：payload_preview 为 payload 文本的截断（≤512 字符）。
 
     payload_size 是 payload 全文的字符数，供调用方在不取正文的前提下判断
     是否需要 ops.get_event 细看——预览被截断时，长度差异是唯一的信号。
+
+    ``usage`` 把 payload 里已有的计量字段提出来，日志列表可以直接显示
+    「这条调用花了多少、执行了什么」，不必展开正文。
     """
 
     id: uuid.UUID
@@ -82,3 +127,4 @@ class AdminEventSummary:
     occurred_at: datetime
     payload_preview: str
     payload_size: int = 0
+    usage: EventUsageFacts | None = None

@@ -31,8 +31,10 @@ from agentos.domain.admin_view import (
     AdminRunSummary,
     AdminSessionSummary,
     AdminTaskSummary,
+    EventUsageFacts,
 )
 from agentos.interface.platform_auth import require_platform_principal, require_platform_tenant
+from agentos.interface.routes.usage import UsageSummaryResponse
 from agentos.security.ports import Principal
 
 router = APIRouter(prefix="/v1/admin", tags=["平台管理"])
@@ -81,6 +83,23 @@ class _AdminRunItem(BaseModel):
     finished_at: datetime | None = Field(None, description="终态时间（UTC），非终态时为 null")
 
 
+class _EventUsage(BaseModel):
+    """事件里可直读的用量事实；没有计量信息的普通事件为 null。"""
+
+    cost_micro_usd: int | None = Field(
+        None, description="本条调用的权威费用（微美元），未知时为 null"
+    )
+    cost_status: str | None = Field(None, description="费用状态：pending / final / unresolved")
+    input_tokens: int | None = Field(None, description="输入 token 数")
+    output_tokens: int | None = Field(None, description="输出 token 数")
+    total_tokens: int | None = Field(None, description="token 总数")
+    model_id: str | None = Field(None, description="模型标识")
+    tool_name: str | None = Field(None, description="工具名（工具事件）")
+    tool_status: str | None = Field(None, description="工具最终状态或错误类型")
+    operation_id: str | None = Field(None, description="工具执行的 operation_id")
+    request_id: str | None = Field(None, description="New API 请求 ID")
+
+
 class _AdminEventItem(BaseModel):
     id: uuid.UUID = Field(..., description="事件唯一标识")
     session_id: uuid.UUID = Field(..., description="所属 Session 标识")
@@ -89,6 +108,7 @@ class _AdminEventItem(BaseModel):
     occurred_at: datetime = Field(..., description="发生时间（UTC）")
     payload_preview: str = Field(..., description="payload 文本截断预览（≤512 字符）")
     payload_size: int = Field(0, description="payload 全文字符数")
+    usage: _EventUsage | None = Field(None, description="该事件的用量事实（无计量时为 null）")
 
 
 class _AdminEventDetail(BaseModel):
@@ -98,6 +118,7 @@ class _AdminEventDetail(BaseModel):
     type: str
     occurred_at: datetime
     payload: dict[str, Any] = Field(..., description="事件原始 payload（JSON 原样）")
+    usage: _EventUsage | None = Field(None, description="该事件的用量事实（无计量时为 null）")
 
 
 class _SessionPage(BaseModel):
@@ -128,6 +149,76 @@ class _MetricsSummary(BaseModel):
     cost_unresolved_total: int
     tokens_24h: dict[str, int]
     cost_micro_usd_24h: int
+
+
+def _event_usage_dto(facts: EventUsageFacts | None) -> _EventUsage | None:
+    if facts is None:
+        return None
+    return _EventUsage(
+        cost_micro_usd=facts.cost_micro_usd,
+        cost_status=facts.cost_status,
+        input_tokens=facts.input_tokens,
+        output_tokens=facts.output_tokens,
+        total_tokens=facts.total_tokens,
+        model_id=facts.model_id,
+        tool_name=facts.tool_name,
+        tool_status=facts.tool_status,
+        operation_id=facts.operation_id,
+        request_id=facts.request_id,
+    )
+
+
+def _usage_from_payload(payload: dict[str, Any], event_type: str) -> _EventUsage | None:
+    """事件详情没有走列表 SQL，这里按同一口径从原始 payload 取值。
+
+    只读既有字段，不推断价格：``cost_micro_usd`` 缺失或非数字时保持 None。
+    ``tool_status`` 只对工具事件生效——任务事件的 ``error`` 是失败原因，
+    不是工具执行状态，混用会让日志看起来像工具失败。
+    """
+
+    def _int(key: str) -> int | None:
+        value = payload.get(key)
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return value
+        return None
+
+    def _str(key: str) -> str | None:
+        value = payload.get(key)
+        return value if isinstance(value, str) and value else None
+
+    usage = _EventUsage(
+        cost_micro_usd=_int("cost_micro_usd"),
+        cost_status=_str("cost_status"),
+        input_tokens=_int("input_tokens"),
+        output_tokens=_int("output_tokens"),
+        total_tokens=_int("total_tokens"),
+        model_id=_str("model_id"),
+        tool_name=_str("tool_name"),
+        tool_status=(_str("status") or _str("error"))
+        if event_type in ("tool_error", "tool_result")
+        else None,
+        operation_id=_str("operation_id"),
+        request_id=_str("new_api_request_id"),
+    )
+    if all(
+        getattr(usage, field) is None
+        for field in (
+            "cost_micro_usd",
+            "cost_status",
+            "input_tokens",
+            "output_tokens",
+            "total_tokens",
+            "model_id",
+            "tool_name",
+            "tool_status",
+            "operation_id",
+            "request_id",
+        )
+    ):
+        return None
+    return usage
 
 
 # ---------------------------------------------------------------------------
@@ -385,6 +476,7 @@ async def list_events(
                 occurred_at=item.occurred_at,
                 payload_preview=item.payload_preview,
                 payload_size=item.payload_size,
+                usage=_event_usage_dto(item.usage),
             )
             for item in page.items
         ],
@@ -416,4 +508,37 @@ async def get_event(
         type=event.event_type.value,
         occurred_at=event.occurred_at,
         payload=event.payload,
+        usage=_usage_from_payload(event.payload, event.event_type.value),
     )
+
+
+@router.get(
+    "/usage-summary",
+    summary="租户用量汇总（管理面）",
+    description=(
+        "平台管理员专用，需 X-AgentOS-Tenant 指定目标租户。返回与 `GET /v1/usage/summary` "
+        "同口径的用量汇总，可额外按 `session_id` 收窄，供日志监控页显示当前会话/窗口的"
+        "调用次数与费用。模型费用透传 New API 结算结果，工具只返回次数。"
+    ),
+    response_model=UsageSummaryResponse,
+)
+async def admin_usage_summary(
+    principal: PlatformPrincipalDep,
+    tenant: PlatformTenantDep,
+    request: Request,
+    session_id: Annotated[uuid.UUID | None, Query(description="按 Session 收窄")] = None,
+    since: Annotated[datetime | None, Query(description="窗口起点（ISO 8601）")] = None,
+    until: Annotated[datetime | None, Query(description="窗口终点（ISO 8601），不含")] = None,
+    model_limit: Annotated[int, Query(ge=1, le=50, description="按模型明细最大条数")] = 10,
+) -> UsageSummaryResponse:
+    service = getattr(request.app.state.container, "usage_service", None)
+    if service is None:
+        raise HTTPException(status_code=503, detail="数据库连接尚未就绪，请稍后重试")
+    summary = await service.summarize(
+        tenant_id=tenant,
+        since=since,
+        until=until,
+        session_id=session_id,
+        model_limit=model_limit,
+    )
+    return UsageSummaryResponse.from_domain(summary)

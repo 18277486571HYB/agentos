@@ -23,6 +23,7 @@ from agentos.domain.admin_view import (
     AdminRunSummary,
     AdminSessionSummary,
     AdminTaskSummary,
+    EventUsageFacts,
 )
 
 _SQL_DIR = Path(__file__).parent / "sql"
@@ -42,6 +43,32 @@ def _utc(dt: datetime | None) -> datetime | None:
     if dt is None:
         return None
     return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt
+
+
+def _event_usage(row: asyncpg.Record) -> EventUsageFacts | None:
+    """把事件行里提取出的计量列组装成用量事实；全为空时返回 None。"""
+
+    def _int(name: str) -> int | None:
+        value = row.get(name)
+        return int(value) if value is not None else None
+
+    def _str(name: str) -> str | None:
+        value = row.get(name)
+        return str(value) if value is not None else None
+
+    facts = EventUsageFacts(
+        cost_micro_usd=_int("usage_cost_micro_usd"),
+        cost_status=_str("usage_cost_status"),
+        input_tokens=_int("usage_input_tokens"),
+        output_tokens=_int("usage_output_tokens"),
+        total_tokens=_int("usage_total_tokens"),
+        model_id=_str("usage_model_id"),
+        tool_name=_str("usage_tool_name"),
+        tool_status=_str("usage_tool_status"),
+        operation_id=_str("usage_operation_id"),
+        request_id=_str("usage_request_id"),
+    )
+    return None if facts.is_empty else facts
 
 
 def _total(rows: list[asyncpg.Record]) -> int:
@@ -160,6 +187,7 @@ class PostgresAdminQueryRepository:
                 occurred_at=_utc(row["occurred_at"]) or datetime.now(UTC),
                 payload_preview=str(row["payload_preview"] or ""),
                 payload_size=int(row["payload_size"] or 0),
+                usage=_event_usage(row),
             )
             for row in rows
         ]

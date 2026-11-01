@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -121,12 +122,13 @@ class PostgresUsageRepository:
         *,
         since: datetime,
         until: datetime | None = None,
+        session_id: uuid.UUID | None = None,
         model_limit: int = 10,
     ) -> UsageSummary:
         """聚合租户在时间窗口内的用量总账，并返回按费用倒序的模型明细。"""
-        row = await self._conn.fetchrow(_SQL_SUMMARY, tenant_id, since, until)
+        row = await self._conn.fetchrow(_SQL_SUMMARY, tenant_id, since, until, session_id)
         model_rows = await self._conn.fetch(
-            _SQL_SUMMARY_BY_MODEL, tenant_id, since, until, model_limit
+            _SQL_SUMMARY_BY_MODEL, tenant_id, since, until, session_id, model_limit
         )
         models = tuple(
             UsageModelSummary(
@@ -174,9 +176,10 @@ class PostgresUsageRepository:
         *,
         since: datetime,
         until: datetime | None = None,
+        session_id: uuid.UUID | None = None,
     ) -> list[ToolUsageSummary]:
         """按工具聚合调用次数；只有次数事实，没有任何价格或金额。"""
-        rows = await self._conn.fetch(_SQL_SUMMARY_TOOLS, tenant_id, since, until)
+        rows = await self._conn.fetch(_SQL_SUMMARY_TOOLS, tenant_id, since, until, session_id)
         return [
             ToolUsageSummary(
                 tool_name=str(row["tool_name"]),

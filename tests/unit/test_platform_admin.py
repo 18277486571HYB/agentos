@@ -260,6 +260,77 @@ def test_admin_repo_maps_event_rows() -> None:
     assert args[0] == "acme" and args[5] == "x" and args[6] == 100
 
 
+def test_admin_repo_maps_event_usage_facts() -> None:
+    """列表 SQL 提取的计量列要落到 usage；没有计量的事件保持 None。"""
+    from agentos.infrastructure.postgres.admin_query_repository import (
+        PostgresAdminQueryRepository,
+    )
+
+    now = datetime.now(UTC)
+    conn = _FakeConn(
+        [
+            {
+                "id": uuid.uuid4(),
+                "session_id": uuid.uuid4(),
+                "sequence": 5,
+                "event_type": "usage_recorded",
+                "occurred_at": now,
+                "payload_preview": "{}",
+                "payload_size": 2,
+                "total_count": 2,
+                "usage_input_tokens": 11,
+                "usage_output_tokens": 4,
+                "usage_total_tokens": 15,
+                "usage_cost_micro_usd": 818,
+                "usage_cost_status": "final",
+                "usage_model_id": "codex/deepseek-flash",
+                "usage_tool_name": None,
+                "usage_tool_status": None,
+                "usage_operation_id": None,
+                "usage_request_id": "req-1",
+            },
+            {
+                "id": uuid.uuid4(),
+                "session_id": uuid.uuid4(),
+                "sequence": 4,
+                "event_type": "user_message",
+                "occurred_at": now,
+                "payload_preview": "{}",
+                "payload_size": 2,
+                "total_count": 2,
+            },
+        ]
+    )
+    repo = PostgresAdminQueryRepository(conn)  # type: ignore[arg-type]
+    page = asyncio.run(repo.list_events(tenant_id="acme"))
+
+    usage = page.items[0].usage
+    assert usage is not None
+    assert usage.cost_micro_usd == 818
+    assert usage.cost_status == "final"
+    assert (usage.input_tokens, usage.output_tokens, usage.total_tokens) == (11, 4, 15)
+    assert usage.model_id == "codex/deepseek-flash"
+    assert usage.request_id == "req-1"
+    # 普通事件没有任何计量字段 → None，而不是伪造一个全零结构。
+    assert page.items[1].usage is None
+
+
+def test_event_detail_usage_only_takes_error_for_tool_events() -> None:
+    """任务失败事件的 error 是失败原因，不能当成工具执行状态展示。"""
+    from agentos.interface.routes.admin import _usage_from_payload
+
+    task_failed = _usage_from_payload({"error": "达到最大步骤数"}, "task_failed")
+    assert task_failed is None
+
+    tool_error = _usage_from_payload(
+        {"tool_name": "document.read", "error": "tool_timeout", "operation_id": "op-1"},
+        "tool_error",
+    )
+    assert tool_error is not None
+    assert tool_error.tool_status == "tool_timeout"
+    assert tool_error.tool_name == "document.read"
+
+
 # ---------------------------------------------------------------------------
 # metrics-summary 累加
 # ---------------------------------------------------------------------------

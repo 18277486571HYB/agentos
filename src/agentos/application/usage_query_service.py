@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -40,9 +41,13 @@ class UsageQueryService:
         tenant_id: str,
         since: datetime | None = None,
         until: datetime | None = None,
+        session_id: uuid.UUID | None = None,
         model_limit: int = 10,
     ) -> UsageSummary:
-        """返回窗口内的 token/费用总账、按模型明细与按工具次数。"""
+        """返回窗口内的 token/费用总账、按模型明细与按工具次数。
+
+        ``session_id`` 非空时只统计该会话（日志监控按会话查看用量时使用）。
+        """
         window_start = since or datetime.now(UTC) - _DEFAULT_WINDOW
         uow = self._uow_factory()
         async with uow as active:
@@ -50,12 +55,14 @@ class UsageQueryService:
                 tenant_id,
                 since=window_start,
                 until=until,
+                session_id=session_id,
                 model_limit=model_limit,
             )
             tools = await active.usage.summarize_tools(
                 tenant_id,
                 since=window_start,
                 until=until,
+                session_id=session_id,
             )
         return replace(summary, until=until, tools=tuple(tools))
 
