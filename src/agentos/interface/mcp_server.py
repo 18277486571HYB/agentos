@@ -31,6 +31,17 @@ if TYPE_CHECKING:
     from agentos.domain.ports import UnitOfWork
     from agentos.security.ports import Principal
 
+from agentos.security.ports import (
+    AuthenticationError,
+    AuthorizationError,
+    RequestSecurityContext,
+    TenantScopePolicy,
+)
+from agentos.security.request_security import (
+    DefaultTenantScopeResolver,
+    is_platform_principal,
+)
+
 LOGGER = logging.getLogger(__name__)
 
 MCP_PATH = "/v1/mcp"
@@ -123,8 +134,10 @@ class MCPAsgiApp:
         if scope.get("type") != "http":
             await _send_error(scope, "", send, 400, "VALIDATION_ERROR", "仅支持 HTTP 请求")
             return
-        if not await _authenticate(scope, send, token_verifier=self._token_verifier):
+        context = await _authenticate(scope, send, token_verifier=self._token_verifier)
+        if context is None:
             return
+        scope.setdefault("state", {})["security_context"] = context
         await self.session_manager.handle_request(scope, receive, send)
 
 
@@ -133,80 +146,64 @@ def build_asgi_app(*, uow_factory: UowFactory, token_verifier: TokenVerifier) ->
     return MCPAsgiApp(uow_factory=uow_factory, token_verifier=token_verifier)
 
 
-async def _authenticate(scope: AsgiScope, send: AsgiSend, *, token_verifier: TokenVerifier) -> bool:
-    """ASGI 层认证：Bearer + 平台管理员或租户自助 scope，并确定数据租户。
-
-    通过后把租户写进 ``scope["state"]``，MCP 处理器据此确定数据作用域；
-    未通过时直接返回统一错误响应（JSON-RPC 层不会看到该请求）。
-
-    租户确定规则：
-    - 平台管理员：取 ``X-AgentOS-Tenant``（必填，缺失 400）。
-    - 租户自助（``agentos.observability.read``）：固定为 principal.tenant_id，
-      请求携带租户头时直接 403，避免「头覆盖」绕过租户隔离。
-    """
+async def _authenticate(
+    scope: AsgiScope,
+    send: AsgiSend,
+    *,
+    token_verifier: TokenVerifier,
+) -> RequestSecurityContext | None:
+    """MCP ASGI 适配器：认证与租户解析复用 AgentOS 标准安全策略。"""
     from starlette.requests import Request
-
-    from agentos.interface.platform_auth import (
-        OBSERVABILITY_READ_SCOPE,
-        TENANT_HEADER,
-        is_platform_admin,
-    )
-    from agentos.security.ports import AuthenticationError
 
     request = Request(scope)
     request_id = _header(request, "X-Request-Id")
-
-    auth_header = request.headers.get("Authorization", "")
-    if not auth_header.startswith("Bearer "):
-        await _send_error(scope, request_id, send, 401, "UNAUTHENTICATED", "缺少 Bearer Token")
-        return False
     try:
-        principal = await token_verifier(auth_header[len("Bearer ") :])
+        token = _extract_token(request.headers.get("Authorization"))
+        principal = await token_verifier(token)
+        requested_tenant = request.headers.get("X-AgentOS-Tenant")
+        resolver = DefaultTenantScopeResolver()
+        if _is_platform(principal):
+            policy = TenantScopePolicy.TARGET_REQUIRED
+        else:
+            policy = TenantScopePolicy.SELF_ONLY
+        tenant_scope = await resolver.resolve(
+            principal=principal,
+            requested_tenant_id=requested_tenant,
+            policy=policy,
+        )
+        context = RequestSecurityContext(
+            principal=principal,
+            tenant_scope=tenant_scope,
+            request_id=request_id or None,
+            channel="mcp",
+        )
+        scope.setdefault("state", {})["security_context"] = context
+        return context
     except AuthenticationError:
         await _send_error(
             scope, request_id, send, 401, "UNAUTHENTICATED", "认证失败，请提供有效的 Bearer Token"
         )
-        return False
+    except ValueError as exc:
+        message = str(exc)
+        if "必须指定目标租户" in message:
+            message = "缺少 X-AgentOS-Tenant 请求头"
+        await _send_error(scope, request_id, send, 400, "VALIDATION_ERROR", message)
+    except AuthorizationError:
+        await _send_error(scope, request_id, send, 403, "FORBIDDEN", "无权访问该租户")
     except Exception:
-        LOGGER.exception("MCP 认证异常")
+        LOGGER.exception("MCP 安全上下文构造失败")
         await _send_error(scope, request_id, send, 401, "UNAUTHENTICATED", "认证失败")
-        return False
+    return None
 
-    header_tenant = (request.headers.get(TENANT_HEADER) or "").strip()
 
-    if is_platform_admin(principal):
-        if not header_tenant:
-            await _send_error(
-                scope, request_id, send, 400, "VALIDATION_ERROR", "缺少 X-AgentOS-Tenant 请求头"
-            )
-            return False
-        tenant = header_tenant
-    elif OBSERVABILITY_READ_SCOPE in principal.scopes:
-        if header_tenant:
-            await _send_error(
-                scope,
-                request_id,
-                send,
-                403,
-                "FORBIDDEN",
-                "租户自助模式不接受 X-AgentOS-Tenant 请求头：数据范围固定为本令牌所属租户",
-            )
-            return False
-        tenant = principal.tenant_id
-    else:
-        await _send_error(
-            scope,
-            request_id,
-            send,
-            403,
-            "FORBIDDEN",
-            f"需要平台管理员或 {OBSERVABILITY_READ_SCOPE} 权限",
-        )
-        return False
+def _extract_token(header: str | None) -> str:
+    from agentos.security.auth_context import extract_bearer_token
 
-    state = scope.setdefault("state", {})
-    state["agentos_tenant"] = tenant
-    return True
+    return extract_bearer_token(header)
+
+
+def _is_platform(principal: Principal) -> bool:
+    return is_platform_principal(principal)
 
 
 def _header(request: Any, name: str) -> str:
@@ -242,12 +239,13 @@ def _permissive_security() -> Any:
 
 
 def _request_tenant() -> str:
-    """从当前 MCP 请求的 Starlette Request 上取已校验租户。"""
+    """从当前 MCP 请求的 SecurityContext 上取已授权租户。"""
     from mcp.server.lowlevel.server import request_ctx
 
     ctx = request_ctx.get()
     request = getattr(ctx, "request", None)
-    tenant = getattr(getattr(request, "state", None), "agentos_tenant", None)
-    if not tenant:
-        raise RuntimeError("MCP 请求缺少已认证租户上下文：请确认请求经过 /v1/mcp 的认证环节")
-    return str(tenant)
+    state = getattr(request, "state", None)
+    context = getattr(state, "security_context", None)
+    if isinstance(context, RequestSecurityContext):
+        return context.tenant_id
+    raise RuntimeError("MCP 请求缺少已认证安全上下文")

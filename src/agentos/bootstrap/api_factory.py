@@ -56,6 +56,10 @@ from agentos.security.ports import (
     AuthorizationError,
     TokenVerifier,
 )
+from agentos.security.request_security import (
+    DefaultTenantScopeResolver,
+    observability_authorization_service,
+)
 
 if TYPE_CHECKING:
     from agentos.domain.ports import EventStore
@@ -515,7 +519,12 @@ def create_app(
     verifier = token_verifier or _build_default_verifier(cfg)
 
     container = build_container(cfg)
-    container_with_verifier = replace(container, token_verifier=verifier)
+    container_with_verifier = replace(
+        container,
+        token_verifier=verifier,
+        tenant_scope_resolver=DefaultTenantScopeResolver(),
+        authorization_service=observability_authorization_service(),
+    )
 
     app = FastAPI(
         title="AgentOS API",

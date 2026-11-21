@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import Enum, StrEnum
 from typing import Protocol, runtime_checkable
 
 # ──────────────────────────────────────────────
@@ -19,7 +19,8 @@ from typing import Protocol, runtime_checkable
 class Principal:
     """已通过认证的调用方身份（人类用户或机器应用）。
 
-    tenant_id 是所有资源隔离的核心键，在整个请求生命周期内不变。
+    tenant_id 是凭证声明的默认租户，不等同于管理员请求最终选择的
+    TenantScope。最终数据作用域必须由请求级安全上下文确定。
     scopes 用于粗粒度能力检查，细粒度策略由 Application 层的 PolicyEngine 负责。
     """
 
@@ -30,6 +31,52 @@ class Principal:
     """签发令牌的应用标识；机器凭证令牌必填，用户令牌可为 None。"""
     is_machine: bool = False
     """True 表示调用方是通过 client_credentials 认证的机器应用。"""
+
+
+class TenantScopeSource(StrEnum):
+    """请求最终租户作用域的来源。"""
+
+    PRINCIPAL = "principal"
+    DELEGATED = "delegated"
+    PLATFORM_DEFAULT = "platform_default"
+
+
+@dataclass(frozen=True, slots=True)
+class TenantScope:
+    """经 AgentOS 授权后确定的不可变请求租户作用域。"""
+
+    tenant_id: str
+    source: TenantScopeSource
+    cross_tenant: bool = False
+
+    def assert_same_tenant(self, tenant_id: str) -> None:
+        """确保资源属于当前已授权作用域。"""
+        if self.tenant_id != tenant_id:
+            raise AuthorizationError("跨租户访问被拒绝")
+
+
+class TenantScopePolicy(StrEnum):
+    """不同协议入口允许的租户选择策略。"""
+
+    SELF_ONLY = "self_only"
+    TARGET_REQUIRED = "target_required"
+    TARGET_OPTIONAL = "target_optional"
+    PLATFORM_DEFAULT = "platform_default"
+
+
+@dataclass(frozen=True, slots=True)
+class RequestSecurityContext:
+    """REST、MCP 和内部适配器共享的请求级安全上下文。"""
+
+    principal: Principal
+    tenant_scope: TenantScope
+    request_id: str | None = None
+    channel: str = "http"
+
+    @property
+    def tenant_id(self) -> str:
+        """返回已授权的最终租户，而非凭证声明的默认租户。"""
+        return self.tenant_scope.tenant_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +170,39 @@ class TokenVerifier(Protocol):
 
         严禁将原始 token、JWT payload 或任何密钥信息写入日志。
         """
+        ...
+
+
+CredentialVerifier = TokenVerifier
+
+
+@runtime_checkable
+class TenantScopeResolver(Protocol):
+    """将已验证 Principal 与请求目标解析为唯一租户作用域。"""
+
+    async def resolve(
+        self,
+        *,
+        principal: Principal,
+        requested_tenant_id: str | None,
+        policy: TenantScopePolicy,
+    ) -> TenantScope:
+        ...
+
+
+@runtime_checkable
+class AuthorizationService(Protocol):
+    """AgentOS 资源授权端口；实现必须拒绝无法确认的请求。"""
+
+    async def authorize(
+        self,
+        *,
+        principal: Principal,
+        tenant_scope: TenantScope,
+        action: str,
+        resource_type: str,
+        resource_id: str | None = None,
+    ) -> None:
         ...
 
 

@@ -37,7 +37,60 @@ AgentOS 与 chat-auth 的权限查询走 HTTP REST，不属于高频 gRPC 场景
 4. `uv build` 构建 wheel
 5. 版本标记，发布到私有仓库（或本地 editable 安装用于开发）
 
-## 跨仓令牌声明约定（chat-auth → AgentOS）
+## AgentOS 认证与授权接入协议
+
+AgentOS 是独立的 Agent Runtime，不绑定 chat-auth、Keycloak、Auth0 或任何业务平台。外部系统只负责证明调用者身份，并将 AgentOS 能理解的身份/授权声明提供给 AgentOS；AgentOS 自己负责最终租户作用域、AgentOS 资源授权、工具授权和租户隔离。
+
+### 外部系统必须提供的标准信息
+
+无论外部系统使用 JWT/JWKS、未来的 introspection，还是自定义适配器，最终都必须转换为 AgentOS 的标准 `Principal`：
+
+| 信息 | 必填 | AgentOS 语义 |
+|---|---|---|
+| `issuer` | 是 | 身份签发域；与 `subject_id` 组成稳定外部身份键 |
+| `subject_id` | 是 | 外部系统中的稳定主体 ID；用户和机器都不能使用临时显示名 |
+| `principal_type` | 是 | `user` / `machine` / `agent` |
+| `tenant_id` | 是 | 凭证声明的默认租户，不代表管理员请求最终选择的租户 |
+| `scopes` | 否 | AgentOS 粗粒度能力；外部角色必须映射成 AgentOS scope |
+| `app_id` | 机器凭证建议 | 机器应用标识 |
+| `is_machine` | 机器凭证必填 | 只能由签发方声明，调用者不能自报 |
+| `issued_at` / `expires_at` | 是 | 凭证有效期 |
+| `credential_id` | 机器凭证建议 | 凭证审计追踪标识，不是明文凭证 |
+
+AgentOS 不接受外部系统原始角色名作为最终授权依据，例如“超级管理员”“运维人员”不是跨系统协议。外部系统必须把角色映射成 AgentOS scope 或通过授权同步提供 AgentOS grant。
+
+### AgentOS 请求安全链
+
+所有 REST、MCP 和内部协议入口都应遵循同一链路：
+
+```text
+CredentialVerifier
+  → Principal
+  → TenantScopeResolver
+  → AuthorizationService
+  → RequestSecurityContext
+  → 业务服务 / MCP / 工具执行器
+```
+
+- `CredentialVerifier` 只验证凭证并生成标准 Principal；JWT/JWKS 是当前默认适配方式。
+- `TenantScopeResolver` 根据 Principal、请求目标和入口策略生成唯一 `TenantScope`；请求头、请求体和 MCP 工具参数都不能绕过它。
+- `AuthorizationService` 执行 AgentOS scope、跨租户资源和策略授权；无法确认时必须拒绝。
+- `RequestSecurityContext` 保存 Principal 与最终授权租户，业务层不能从外部平台角色或裸请求头重新推导租户。
+- `os_tool_grants` 仍是 AgentOS 自己的工具授权边界，不被外部 scope 替代。
+
+### 租户作用域规则
+
+- 普通主体默认只能访问 Principal 声明的 `tenant_id`。
+- 请求指定其他租户时，必须有显式 AgentOS 跨租户授权；`X-AgentOS-Tenant` 只是目标声明，不是授权凭证。
+- 没有目标租户时，使用主体默认租户或入口定义的平台默认作用域；需要显式目标的入口返回验证错误。
+- 最终 `TenantScope` 才能用于 PostgreSQL RLS、按租户连接池和应用查询。
+- MCP 工具参数不得接受或覆盖 `tenant_id`；租户来自已认证的 `RequestSecurityContext`。
+
+### 外部认证适配方式
+
+当前实现支持 JWT/JWKS。未来外部系统可以实现同一 `CredentialVerifier` 端口接入 introspection 或注册表，不要求 AgentOS 核心了解外部平台名称和内部权限表。AgentOS 不在本协议中复制外部密码、长期 Token 或 JWT 签发逻辑。
+
+
 
 不在 proto 里，但属于跨仓契约，改动须两侧同时进行。
 

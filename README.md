@@ -10,7 +10,7 @@ AgentOS 是面向商业化 Agent 产品的 Python Agent 运行时与编排底座
 - Python：3.11+
 - 包根目录：`src/agentos`
 - 进程角色：`agentos-api` 和 `agentos-worker`
-- 身份与平台权限：`chat-auth`
+- 身份与平台权限：通过 AgentOS 标准认证/授权协议接入外部身份系统（当前默认适配 chat-auth 的 JWT/JWKS）
 - 规范 Proto 与生成的 Python SDK：`chat-common`
 - API 版本：0.34.0（单一通用 Agent 能力：Session、Task、SSE 事件流、插件与工具、OS 基座权限、用量计量、套餐配额）
 
@@ -267,7 +267,28 @@ API 进程暴露 `GET /metrics`（Prometheus 文本格式，无需认证——�
 
 语义：进程内令牌桶——桶空后按速率回填，`Retry-After` 为预计等待秒数。**单进程语义**：多副本部署时每个副本各自限流（实际总额度 ≈ 配置 × 副本数）；需要全局精确配额时替换为 Redis 实现（接口不变）。公开路径（`/health`、`/metrics`）不限流。
 
-### 基座排障工具（ops.*）与 MCP 端点
+### AgentOS 认证与授权协议
+
+AgentOS 不绑定 chat-auth 或任何具体业务平台。外部系统只负责提供可验证凭证，并将身份映射为 AgentOS 标准 Principal；AgentOS 负责最终租户作用域、资源授权、工具授权和 RLS 隔离。当前默认实现是 JWT/JWKS，后续可通过同一 `CredentialVerifier` 适配 introspection 或其他身份系统。
+
+统一安全链路：
+
+```text
+CredentialVerifier → Principal → TenantScopeResolver
+                   → AuthorizationService
+                   → RequestSecurityContext
+                   → REST / MCP / 工具执行器
+```
+
+- `Principal.tenant_id` 只是凭证声明的默认租户，不等于管理员请求最终选择的租户。
+- `X-AgentOS-Tenant` 只声明目标租户，不提供授权；跨租户访问必须通过 AgentOS 授权策略。
+- MCP 工具参数不能指定租户，查询只使用已授权 `RequestSecurityContext`。
+- 外部角色必须映射为 AgentOS scopes 或授权注册信息；AgentOS 不直接理解外部角色名。
+- `os_tool_grants` 是 AgentOS 自己的工具授权边界，不由外部认证系统替代。
+
+完整接入字段、租户作用域和外部适配要求见 [`docs/contracts/chat-common.md`](docs/contracts/chat-common.md)。
+
+
 
 同一个问题常常是「模型说系统炸了，但人看不到模型看到了什么」。基座因此把自身的可观测性数据做成**只读工具**，有两条入口，查询与格式化实现完全共用（`application/observability_service.py`），回答口径一致：
 

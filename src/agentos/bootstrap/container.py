@@ -32,6 +32,10 @@ if TYPE_CHECKING:
     from agentos.domain.ports_settings import SettingsResolver, SettingsSnapshot
     from agentos.infrastructure.postgres.unit_of_work import PostgresUnitOfWork
     from agentos.security.ports import PermissionChecker, TokenVerifier
+    from agentos.security.request_security import (
+        DefaultTenantScopeResolver,
+        ScopeAuthorizationService,
+    )
     from agentos.security.resource_authorization import ResourceAuthorizationService
 
 
@@ -54,6 +58,8 @@ class ApplicationContainer:
     token_verifier: TokenVerifier | None = None
     permission_checker: PermissionChecker | None = None
     resource_authorization: ResourceAuthorizationService | None = None
+    tenant_scope_resolver: DefaultTenantScopeResolver | None = None
+    authorization_service: ScopeAuthorizationService | None = None
     run_service: RunApplicationService | None = None
     # UnitOfWork 工厂：调用后返回新的 PostgresUnitOfWork 实例，供事务操作使用
     uow_factory: Callable[[], PostgresUnitOfWork] | None = None
@@ -104,6 +110,8 @@ def build_container(config: AppConfig) -> ApplicationContainer:
         token_verifier=None,
         permission_checker=None,
         resource_authorization=None,
+        tenant_scope_resolver=None,
+        authorization_service=None,
         run_service=None,
         uow_factory=None,
         context_retriever=None,
