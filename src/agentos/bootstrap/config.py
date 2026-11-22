@@ -63,6 +63,8 @@ _DEFAULT_QUOTA_TOKEN_LIMIT_PER_HOUR = 0
 _DEFAULT_QUOTA_TOOL_CALLS_LIMIT_PER_HOUR = 0
 # 每租户并发上限（进程内准入；0 表示不限制）。
 _DEFAULT_QUOTA_MAX_INFLIGHT_TASKS = 0
+# 单个 Worker 进程内同时执行的 RabbitMQ 业务 Task 数量。
+_DEFAULT_RABBITMQ_CONCURRENCY = 4
 
 
 class ConfigurationError(ValueError):
@@ -116,6 +118,7 @@ class AppConfig:
     # RabbitMQ
     rabbitmq_url: str = ""
     rabbitmq_exchange: str = "agentos.tasks"
+    rabbitmq_concurrency: int = _DEFAULT_RABBITMQ_CONCURRENCY
     redis_url: str = _DEFAULT_REDIS_URL
     # Elasticsearch：读别名与版本化写索引分开配置
     es_url: str = ""
@@ -244,6 +247,13 @@ class AppConfig:
             ),
             rabbitmq_url=source.get("AGENTOS_RABBITMQ_URL", ""),
             rabbitmq_exchange=source.get("AGENTOS_RABBITMQ_EXCHANGE", "agentos.tasks"),
+            rabbitmq_concurrency=_read_int(
+                source,
+                "AGENTOS_RABBITMQ_CONCURRENCY",
+                _DEFAULT_RABBITMQ_CONCURRENCY,
+                minimum=1,
+                maximum=1024,
+            ),
             redis_url=source.get("AGENTOS_REDIS_URL", _DEFAULT_REDIS_URL),
             es_url=source.get("AGENTOS_ES_URL", ""),
             es_api_key=source.get("AGENTOS_ES_API_KEY", ""),

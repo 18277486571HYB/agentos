@@ -306,6 +306,7 @@ async def run_worker(config: AppConfig) -> None:
             exchange_name=config.rabbitmq_exchange,
             queue_name="agentos.tasks.v1",
             routing_key="agentos.tasks",
+            concurrency=config.rabbitmq_concurrency,
         )
         index_consumer = EventIndexConsumer(
             url=config.rabbitmq_url,

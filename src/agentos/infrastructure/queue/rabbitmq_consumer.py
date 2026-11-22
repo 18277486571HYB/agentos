@@ -16,10 +16,11 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(__name__)
 
-_PREFETCH_COUNT = 1
 _RECONNECT_DELAY_SECONDS = 5
 _DEFAULT_MAX_RETRIES = 3
 _DEFAULT_PUBLISH_TIMEOUT_SECONDS = 10.0
+_DEFAULT_CONCURRENCY = 1
+_DRAIN_TIMEOUT_SECONDS = 30.0
 _RETRY_HEADER = "x-agentos-retry-count"
 
 
@@ -35,6 +36,7 @@ class RabbitMQConsumer:
         routing_key: str,
         max_retries: int = _DEFAULT_MAX_RETRIES,
         publish_timeout_seconds: float = _DEFAULT_PUBLISH_TIMEOUT_SECONDS,
+        concurrency: int = _DEFAULT_CONCURRENCY,
     ) -> None:
         if not url:
             raise ValueError("RabbitMQ URL 不能为空")
@@ -48,6 +50,8 @@ class RabbitMQConsumer:
             raise ValueError("RabbitMQ 最大重试次数不能为负数")
         if not math.isfinite(publish_timeout_seconds) or publish_timeout_seconds <= 0:
             raise ValueError("RabbitMQ 发布超时必须是有限的正数")
+        if concurrency < 1:
+            raise ValueError("RabbitMQ 并发数必须是正整数")
 
         self._url = url
         self._handler = handler
@@ -56,6 +60,8 @@ class RabbitMQConsumer:
         self._routing_key = routing_key
         self._max_retries = max_retries
         self._publish_timeout_seconds = publish_timeout_seconds
+        self._concurrency = concurrency
+        self._inflight: set[asyncio.Task[None]] = set()
         self._dlx_name = f"{queue_name}.dlx"
         self._dlq_name = f"{queue_name}.dlq"
         self._dlq_routing_key = self._dlq_name
@@ -71,7 +77,12 @@ class RabbitMQConsumer:
 
         LOGGER.info(
             "RabbitMQ 消费者启动",
-            extra={"exchange": self._exchange_name, "queue": self._queue_name},
+            extra={
+                "exchange": self._exchange_name,
+                "queue": self._queue_name,
+                "concurrency": self._concurrency,
+                "prefetch_count": self._concurrency,
+            },
         )
 
         while not self._stop_event.is_set():
@@ -81,7 +92,7 @@ class RabbitMQConsumer:
                     publisher_confirms=True,
                     on_return_raises=True,
                 )
-                await channel.set_qos(prefetch_count=_PREFETCH_COUNT)
+                await channel.set_qos(prefetch_count=self._concurrency)
 
                 exchange = await channel.declare_exchange(
                     self._exchange_name,
@@ -122,40 +133,91 @@ class RabbitMQConsumer:
         LOGGER.info("RabbitMQ 消费者已停止", extra={"queue": self._queue_name})
 
     async def _consume(self, queue_iter: Any, exchange: Any, aio_pika: Any) -> None:
-        """同时等待消息和停止信号，使空闲迭代器也能及时退出。"""
-        while not self._stop_event.is_set():
-            next_task = asyncio.create_task(anext(queue_iter))
+        """消费消息并在当前事件循环内有界并发执行。"""
+        try:
+            while not self._stop_event.is_set():
+                if not await self._wait_for_slot():
+                    return
+                next_task = asyncio.create_task(anext(queue_iter))
+                stop_task = asyncio.create_task(self._stop_event.wait())
+                message: Any = None
+                try:
+                    done, _ = await asyncio.wait(
+                        (next_task, stop_task),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if stop_task in done:
+                        if next_task in done:
+                            try:
+                                message = next_task.result()
+                            except StopAsyncIteration:
+                                message = None
+                        if message is not None:
+                            await message.nack(requeue=True)
+                        return
+
+                    try:
+                        message = next_task.result()
+                    except StopAsyncIteration:
+                        return
+
+                    if self._stop_event.is_set():
+                        await message.nack(requeue=True)
+                        return
+
+                    dispatch_task = asyncio.create_task(
+                        self._dispatch(message, exchange, aio_pika),
+                        name=f"rabbitmq-dispatch:{self._queue_name}",
+                    )
+                    self._inflight.add(dispatch_task)
+                finally:
+                    for task in (next_task, stop_task):
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(next_task, stop_task, return_exceptions=True)
+        finally:
+            await self._drain_inflight()
+
+    async def _wait_for_slot(self) -> bool:
+        """等待一个在途消息完成，或在停止时退出接收循环。"""
+        while len(self._inflight) >= self._concurrency:
             stop_task = asyncio.create_task(self._stop_event.wait())
-            message: Any = None
             try:
                 done, _ = await asyncio.wait(
-                    (next_task, stop_task),
+                    (*self._inflight, stop_task),
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 if stop_task in done:
-                    if next_task in done:
-                        try:
-                            message = next_task.result()
-                        except StopAsyncIteration:
-                            message = None
-                    if message is not None:
-                        await message.nack(requeue=True)
-                    return
-
-                try:
-                    message = next_task.result()
-                except StopAsyncIteration:
-                    return
-
-                if self._stop_event.is_set():
-                    await message.nack(requeue=True)
-                    return
-                await self._dispatch(message, exchange, aio_pika)
+                    return False
+                self._inflight.difference_update(done)
+                for task in done:
+                    if not task.cancelled():
+                        exception = task.exception()
+                        if exception is not None:
+                            LOGGER.error("RabbitMQ 消息处理协程异常", exc_info=exception)
             finally:
-                for task in (next_task, stop_task):
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(next_task, stop_task, return_exceptions=True)
+                if not stop_task.done():
+                    stop_task.cancel()
+                await asyncio.gather(stop_task, return_exceptions=True)
+        return True
+
+    async def _drain_inflight(self) -> None:
+        """停止消费时等待在途消息完成，超时后取消并让消息重新入队。"""
+        if not self._inflight:
+            return
+        pending = set(self._inflight)
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*pending, return_exceptions=True),
+                timeout=_DRAIN_TIMEOUT_SECONDS,
+            )
+        except TimeoutError:
+            for task in pending:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        finally:
+            self._inflight.difference_update(pending)
 
     async def _dispatch(self, message: Any, exchange: Any, aio_pika: Any) -> None:
         """解析一条消息，并按处理结果确认、有限重发或转入 DLQ。"""
