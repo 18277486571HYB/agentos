@@ -228,12 +228,12 @@ class ContextEngine:
         if not all_events:
             return self._fallback_current_input(current_input)
 
-        compaction_event, post_compaction = self._split_at_last_compaction(all_events)
+        compaction_event, uncovered_events = self._split_at_last_compaction(all_events)
         # 失败任务的中间步骤先剔除：它们不推进对话，却是大段检索/工具原文。
-        post_compaction = self._drop_failed_task_steps(post_compaction)
-        legacy_task_ids = self._legacy_task_ids(post_compaction)
+        uncovered_events = self._drop_failed_task_steps(uncovered_events)
+        legacy_task_ids = self._legacy_task_ids(uncovered_events)
         recent_tail, older_history_events = self._split_recent_tail(
-            post_compaction,
+            uncovered_events,
             loop_config.context_recent_window,
             legacy_task_ids,
             max_tokens=loop_config.context_recent_tokens,
@@ -304,9 +304,9 @@ class ContextEngine:
         if not all_events:
             return False
 
-        compaction_event, post_compaction = self._split_at_last_compaction(all_events)
-        post_compaction = self._drop_failed_task_steps(post_compaction)
-        legacy_task_ids = self._legacy_task_ids(post_compaction)
+        compaction_event, uncovered_events = self._split_at_last_compaction(all_events)
+        uncovered_events = self._drop_failed_task_steps(uncovered_events)
+        legacy_task_ids = self._legacy_task_ids(uncovered_events)
         # 保留的最近窗口受「摘要目标体积」约束：目标比例的语义是
         # 「压缩后应落在什么量级」，因此尾窗口单独一项就不能超过它，
         # 否则压完仍然超过目标，说明这次摘要没有实际收益。
@@ -315,7 +315,7 @@ class ContextEngine:
         if loop_config.context_recent_tokens is not None:
             recent_cap = min(recent_cap, loop_config.context_recent_tokens)
         recent_tail, older_history_events = self._split_recent_tail(
-            post_compaction,
+            uncovered_events,
             loop_config.context_recent_window,
             legacy_task_ids,
             max_tokens=recent_cap,
@@ -324,7 +324,7 @@ class ContextEngine:
             return False
 
         original_tokens = (
-            self._history_tokens(compaction_event, post_compaction, legacy_task_ids)
+            self._history_tokens(compaction_event, uncovered_events, legacy_task_ids)
             + estimate_tokens(current_input or "")
             + extra_tokens
         )
@@ -722,11 +722,15 @@ class ContextEngine:
     def _split_at_last_compaction(
         events: list[AgentEvent],
     ) -> tuple[AgentEvent | None, list[AgentEvent]]:
-        """返回最后一条压缩事件，以及**尚未被摘要覆盖**的事件。
+        """按最新摘要的覆盖范围拆分事件。
 
-        摘要只覆盖 payload 里记录的 ``compressed_to_sequence``：该序号之后、
-        压缩事件之前的事件是压缩时特意保留的最近窗口，它们既没有进摘要，
-        也还在事件流里，必须原样进入上下文——否则就是静默丢历史。
+        返回值：
+        - 第一个值 ``compaction_event``：最近一条 ``CONTEXT_COMPACTED`` 摘要事件；
+        - 第二个值 ``uncovered_events``：尚未被该摘要覆盖的原始事件列表。
+
+        ``uncovered_events`` 不是“摘要事件之后的所有事件”，而是按摘要事件
+        payload 中的 ``compressed_to_sequence`` 判断后留下的事件。这样可以保留
+        摘要生成时特意保留的最近对话原文。
         """
         last_index = max(
             (
@@ -757,11 +761,15 @@ class ContextEngine:
         *,
         max_tokens: int | None = None,
     ) -> tuple[list[AgentEvent], list[AgentEvent]]:
-        """按用户轮次与 token 上限切出最近窗口，返回 (recent_tail, middle)。
+        """把尚未被摘要覆盖的事件分成最近对话和较早历史。
 
-        两条上限同时生效：轮次限制保证对话结构完整，token 限制保证一次超长
-        轮次不会因为「只算轮数」而永远进不了可压缩区。切点始终落在用户
-        消息上，工具组不会被拆开。
+        返回 ``(recent_tail, older_history_events)``：
+        - ``recent_tail``：最近若干用户轮次，优先原样保留；
+        - ``older_history_events``：同一未摘要范围内更早的事件，预算不足时
+          用于语义检索或后续摘要。
+
+        切点落在用户消息上，因此一轮对话中的 assistant 回复、工具调用和工具
+        结果不会被拆开。``max_tokens`` 是最近对话的 token 上限，不是全局输入预算。
         """
         if not events:
             return [], []
