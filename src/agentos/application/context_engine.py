@@ -211,7 +211,7 @@ class ContextEngine:
         # 失败任务的中间步骤先剔除：它们不推进对话，却是大段检索/工具原文。
         post_compaction = self._drop_failed_task_steps(post_compaction)
         legacy_task_ids = self._legacy_task_ids(post_compaction)
-        recent_tail, middle_window = self._split_recent_tail(
+        recent_tail, older_history_events = self._split_recent_tail(
             post_compaction,
             loop_config.context_recent_window,
             legacy_task_ids,
@@ -219,7 +219,7 @@ class ContextEngine:
         )
 
         merged = await self._select_window_events(
-            middle_window=middle_window,
+            older_history_events=older_history_events,
             recent_tail=recent_tail,
             min_sequence=_compaction_covered_sequence(compaction_event),
             base_tokens=(
@@ -287,13 +287,13 @@ class ContextEngine:
         recent_cap = loop_config.context_compression_target_tokens
         if loop_config.context_recent_tokens is not None:
             recent_cap = min(recent_cap, loop_config.context_recent_tokens)
-        recent_tail, middle_window = self._split_recent_tail(
+        recent_tail, older_history_events = self._split_recent_tail(
             post_compaction,
             loop_config.context_recent_window,
             legacy_task_ids,
             max_tokens=recent_cap,
         )
-        if not middle_window:
+        if not older_history_events:
             return False
 
         original_tokens = self._history_tokens(
@@ -302,7 +302,7 @@ class ContextEngine:
         if original_tokens <= loop_config.context_compression_trigger_tokens:
             return False
 
-        compress_messages = self._messages_for(middle_window, legacy_task_ids)
+        compress_messages = self._messages_for(older_history_events, legacy_task_ids)
         if len(compress_messages) < _MIN_COMPRESSIBLE_MESSAGES:
             return False
 
@@ -342,8 +342,8 @@ class ContextEngine:
             event_type=EventType.CONTEXT_COMPACTED,
             payload={
                 "summary": summary,
-                "compressed_from_sequence": middle_window[0].sequence,
-                "compressed_to_sequence": middle_window[-1].sequence,
+                "compressed_from_sequence": older_history_events[0].sequence,
+                "compressed_to_sequence": older_history_events[-1].sequence,
                 "previous_compaction_sequence": (
                     compaction_event.sequence if compaction_event is not None else None
                 ),
@@ -367,7 +367,7 @@ class ContextEngine:
     async def _select_window_events(
         self,
         *,
-        middle_window: list[AgentEvent],
+        older_history_events: list[AgentEvent],
         recent_tail: list[AgentEvent],
         min_sequence: int | None,
         base_tokens: int,
@@ -377,25 +377,26 @@ class ContextEngine:
         query: str,
         loop_config: LoopConfig,
     ) -> list[AgentEvent]:
-        """按语义检索挑选中间窗口事件；检索失败时退回完整中间窗口。
+        """按语义检索挑选较早历史事件；检索失败时退回完整较早历史。
 
         装得下就整段发送：检索只是「装不下时」的取舍手段，不应该在预算
         充裕时把没召回的原文藏起来——那同样是静默丢语义。退回完整窗口
         不会丢任何历史，代价只是上下文更大——一旦超过阈值，后续的摘要
         流程会接手。绝不退回「窗口尾部若干条」那种静默丢弃。
         """
-        if not middle_window:
-            return self._merge_events(middle_window, recent_tail)
+        if not older_history_events:
+            return self._merge_events(older_history_events, recent_tail)
 
         full_tokens = (
-            self._history_tokens(None, middle_window + recent_tail, legacy_task_ids) + base_tokens
+            self._history_tokens(None, older_history_events + recent_tail, legacy_task_ids)
+            + base_tokens
         )
         if full_tokens <= loop_config.context_input_budget_tokens:
-            return self._merge_events(middle_window, recent_tail)
+            return self._merge_events(older_history_events, recent_tail)
         if not query:
-            return self._merge_events(middle_window, recent_tail)
+            return self._merge_events(older_history_events, recent_tail)
 
-        max_sequence = max((event.sequence or 0) for event in middle_window)
+        max_sequence = max((event.sequence or 0) for event in older_history_events)
         try:
             retrieved = await self._retriever.retrieve(
                 query=query,
@@ -406,8 +407,8 @@ class ContextEngine:
                 min_sequence=min_sequence,
             )
         except Exception as exc:
-            LOGGER.warning("历史上下文检索失败，退回完整中间窗口：%s", exc)
-            return self._merge_events(middle_window, recent_tail)
+            LOGGER.warning("历史上下文检索失败，退回完整较早历史：%s", exc)
+            return self._merge_events(older_history_events, recent_tail)
 
         # 摘要已经覆盖了 min_sequence 之前的历史；自定义检索器可能不遵守边界，
         # 这里再过滤一次，避免同一段原文既在摘要里又在原文里重复占位。

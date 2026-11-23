@@ -273,7 +273,7 @@ async def test_legacy_task_created_event_is_replayed_as_user_message() -> None:
 
 @pytest.mark.asyncio
 async def test_retrieval_failure_keeps_the_whole_middle_window() -> None:
-    """检索失败退回完整中间窗口：不丢历史，宁可更大也不静默截断。"""
+    """检索失败退回完整较早历史：不丢历史，宁可更大也不静默截断。"""
     events = [
         _event(i, EventType.USER_MESSAGE, payload={"content": f"message-{i}"}) for i in range(1, 4)
     ]
