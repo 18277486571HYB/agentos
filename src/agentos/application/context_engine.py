@@ -40,7 +40,17 @@ _MIN_COMPRESSIBLE_MESSAGES = 2
 
 
 def _event_to_message(event: AgentEvent, *, legacy_user: bool = False) -> ModelMessage | None:
-    """将单条事件转换为模型消息。"""
+    """把一条持久化事件转换成模型能理解的一条消息。
+
+    事件表记录的是 Agent 执行事实，模型请求需要的是标准消息序列：
+    ``USER_MESSAGE`` 变成 user，``MODEL_RESPONSE`` 变成 assistant，工具执行
+    结果变成 tool，``CONTEXT_COMPACTED`` 变成包含历史摘要的 system 消息。
+    不能识别为模型消息的审计事件（例如 Task 状态事件）会被忽略。
+
+    ``legacy_user=True`` 只用于兼容旧数据：旧 Task 可能没有单独的
+    ``USER_MESSAGE`` 事件，需要把 ``TASK_CREATED.payload.input_message`` 补成
+    一条 user 消息。新数据不应依赖这个分支。
+    """
     payload = event.payload
     if event.event_type == EventType.USER_MESSAGE:
         return ModelMessage(role=MessageRole.USER, content=str(payload.get("content", "")))
@@ -813,7 +823,14 @@ class ContextEngine:
 
     @staticmethod
     def _order_tool_result_events(events: list[AgentEvent]) -> list[AgentEvent]:
-        """按 assistant 声明的顺序重排同一响应后的并行工具结果。"""
+        """把一条模型响应和其并行工具结果按声明顺序重新排列。
+
+        工具可以并发执行，因此数据库写入顺序可能是：
+        ``tool-B`` 先完成、``tool-A`` 后完成；但 assistant 原始响应中可能先声明
+        ``tool-A`` 再声明 ``tool-B``。模型上下文需要保留 assistant 的声明顺序，
+        所以这里只调整同一 ``MODEL_RESPONSE`` 后面连续的 TOOL_RESULT/TOOL_ERROR，
+        不改变不同模型轮次之间的时间顺序。
+        """
         ordered: list[AgentEvent] = []
         index = 0
         while index < len(events):
@@ -853,6 +870,11 @@ class ContextEngine:
 
 
 def _event_tokens(event: AgentEvent, legacy_task_ids: set[uuid.UUID]) -> int:
+    """估算一条事件转换成模型消息后会占用的 token 数。
+
+    这里估算的是上下文消息体积，不是数据库事件 JSON 的字节数；事件类型和
+    legacy_task_ids 会决定它是否、以及以什么角色进入模型消息序列。
+    """
     message = _event_to_message(
         event,
         legacy_user=event.event_type == EventType.TASK_CREATED and event.task_id in legacy_task_ids,
@@ -861,7 +883,12 @@ def _event_tokens(event: AgentEvent, legacy_task_ids: set[uuid.UUID]) -> int:
 
 
 def _message_units(messages: list[ModelMessage]) -> list[list[ModelMessage]]:
-    """把消息切成不可再分的单元：assistant 工具调用与它的结果永远同组。"""
+    """把待摘要消息分成不可拆开的上下文单元。
+
+    普通 user/assistant 消息各自是一个单元；assistant 声明工具调用时，后面
+    连续的所有 tool 结果会和这条 assistant 消息绑在一起。这样摘要分块时不会
+    出现“模型说调用了工具，但摘要输入里没有对应工具结果”的残缺消息组。
+    """
     units: list[list[ModelMessage]] = []
     index = 0
     while index < len(messages):
@@ -882,7 +909,20 @@ def _pack_chunks(
     limit_tokens: int,
     base_tokens: int,
 ) -> list[list[ModelMessage]]:
-    """按 token 上限把消息打成若干块，尽量让每块连同累积摘要一起塞得下。"""
+    """把旧历史按摘要模型的输入上限切成多个连续批次。
+
+    参数说明：
+    - ``messages``：准备交给摘要模型的旧历史消息，不是主模型最终请求的全部消息；
+    - ``limit_tokens``：每个摘要批次允许使用的输入 token 上限；
+    - ``base_tokens``：每个批次都会重复携带的内容 token 数，通常是上一轮
+      累积摘要。它必须从每批预算中预留出来。
+
+    返回的每个 chunk 都不会拆开一组 assistant tool_calls 与其 tool 结果。
+    ``_summarize()`` 会依次执行：
+    ``上一轮摘要 + chunk-1 → 新摘要``，再用 ``新摘要 + chunk-2`` 继续处理。
+    如果某个不可拆单元自身超过 ``limit_tokens``，这里不会偷偷截断，后续摘要
+    模型或预算校验会明确暴露问题。
+    """
     chunks: list[list[ModelMessage]] = []
     current: list[ModelMessage] = []
     size = base_tokens
