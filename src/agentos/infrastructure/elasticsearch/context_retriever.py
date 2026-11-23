@@ -110,7 +110,6 @@ class ElasticsearchContextRetriever:
         tenant_id: str,
         max_sequence: int,
         top_k: int,
-        min_sequence: int | None = None,
     ) -> list[AgentEvent]:
         """Return at most top_k events most relevant to query, sorted by sequence."""
         if max_sequence <= 0:
@@ -139,9 +138,6 @@ class ElasticsearchContextRetriever:
             {"term": {"tenant_id": tenant_id}},
             {"range": {"sequence": {"lte": max_sequence}}},
         ]
-        if min_sequence is not None:
-            # 摘要检查点之前的原文已经进了摘要，再召回一次就是重复占位。
-            shared_filters.append({"range": {"sequence": {"gt": min_sequence}}})
         standard_retriever = {
             "standard": {
                 "query": {
@@ -284,7 +280,7 @@ class ElasticsearchContextRetriever:
     ) -> list[AgentEvent]:
         """Load full AgentEvent records from PG for the matched sequences.
 
-        Loads only the window from min_sequence-1 onward to avoid a full scan.
+        Loads the matched events from PostgreSQL and hydrates their full payloads.
         Falls back to the ES-only (payload-empty) record when PG is missing an entry.
         """
         if not events:

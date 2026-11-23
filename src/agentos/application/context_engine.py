@@ -166,7 +166,7 @@ class ContextEngine:
         )
         final_messages = _with_instructions(instructions, messages)
         self._enforce_budget(
-            final_messages,
+            list(final_messages),
             loop_config,
             extra_tokens=reserved_tokens,
         )
@@ -221,7 +221,6 @@ class ContextEngine:
         merged = await self._select_window_events(
             older_history_events=older_history_events,
             recent_tail=recent_tail,
-            min_sequence=_compaction_covered_sequence(compaction_event),
             base_tokens=(
                 self._history_tokens(compaction_event, [], legacy_task_ids)
                 + estimate_tokens(current_input or "")
@@ -259,6 +258,7 @@ class ContextEngine:
         loop_config: LoopConfig,
         current_input: str | None = None,
         events: list[AgentEvent] | None = None,
+        extra_tokens: int = 0,
     ) -> bool:
         """原始历史超过软阈值时生成累积摘要，并把摘要写回事件事实源。
 
@@ -296,9 +296,11 @@ class ContextEngine:
         if not older_history_events:
             return False
 
-        original_tokens = self._history_tokens(
-            compaction_event, post_compaction, legacy_task_ids
-        ) + estimate_tokens(current_input or "")
+        original_tokens = (
+            self._history_tokens(compaction_event, post_compaction, legacy_task_ids)
+            + estimate_tokens(current_input or "")
+            + extra_tokens
+        )
         if original_tokens <= loop_config.context_compression_trigger_tokens:
             return False
 
@@ -327,6 +329,7 @@ class ContextEngine:
             estimate_tokens(summary)
             + self._history_tokens(None, recent_tail, legacy_task_ids)
             + estimate_tokens(current_input or "")
+            + extra_tokens
         )
         if projected_tokens > loop_config.context_input_budget_tokens:
             raise ContextCompressionError(
@@ -369,7 +372,6 @@ class ContextEngine:
         *,
         older_history_events: list[AgentEvent],
         recent_tail: list[AgentEvent],
-        min_sequence: int | None,
         base_tokens: int,
         legacy_task_ids: set[uuid.UUID],
         session_id: uuid.UUID,
@@ -377,7 +379,7 @@ class ContextEngine:
         query: str,
         loop_config: LoopConfig,
     ) -> list[AgentEvent]:
-        """按语义检索挑选较早历史事件；检索失败时退回完整较早历史。
+        """按语义检索整个会话历史中的相关事件；检索失败时退回完整较早历史。
 
         装得下就整段发送：检索只是「装不下时」的取舍手段，不应该在预算
         充裕时把没召回的原文藏起来——那同样是静默丢语义。退回完整窗口
@@ -396,7 +398,10 @@ class ContextEngine:
         if not query:
             return self._merge_events(older_history_events, recent_tail)
 
-        max_sequence = max((event.sequence or 0) for event in older_history_events)
+        max_sequence = max(
+            (event.sequence or 0 for event in older_history_events + recent_tail),
+            default=0,
+        )
         try:
             retrieved = await self._retriever.retrieve(
                 query=query,
@@ -404,21 +409,14 @@ class ContextEngine:
                 tenant_id=tenant_id,
                 max_sequence=max_sequence,
                 top_k=loop_config.context_retrieval_top_k,
-                min_sequence=min_sequence,
             )
         except Exception as exc:
             LOGGER.warning("历史上下文检索失败，退回完整较早历史：%s", exc)
             return self._merge_events(older_history_events, recent_tail)
 
-        # 摘要已经覆盖了 min_sequence 之前的历史；自定义检索器可能不遵守边界，
-        # 这里再过滤一次，避免同一段原文既在摘要里又在原文里重复占位。
-        bounded = [
-            event
-            for event in retrieved
-            if (event.sequence or 0) <= max_sequence
-            and (min_sequence is None or (event.sequence or 0) > min_sequence)
-        ]
-        return self._merge_events(bounded, recent_tail)
+        # 检索覆盖整个会话历史；摘要只是默认背景，不应阻止按当前问题找回
+        # 已被摘要覆盖的精确原文。结果随后与最近原文按 sequence 去重合并。
+        return self._merge_events(retrieved, recent_tail)
 
     async def _summarize(
         self,

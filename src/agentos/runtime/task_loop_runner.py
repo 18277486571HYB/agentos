@@ -43,7 +43,7 @@ from agentos.domain.loop import (
     ToolCall,
     ToolResult,
 )
-from agentos.domain.model_history import ToolLoopDiagnostics
+from agentos.domain.model_history import ToolLoopDiagnostics, estimate_tokens
 from agentos.domain.operation import Operation
 from agentos.domain.run import AgentRun, AgentStep, RunStatus
 from agentos.domain.runtime_policy import parse_runtime_policy
@@ -823,6 +823,9 @@ class TaskLoopRunner:
             async with uow as u:
                 engine = self._context_engine_factory(u.events)
                 events = await u.events.load_session_events(session_id, tenant_id)
+                reserved_tokens = estimate_tokens(instructions) + estimate_tokens(
+                    attachment_note or ""
+                )
                 compressed = await engine.maybe_compress(
                     session_id=session_id,
                     tenant_id=tenant_id,
@@ -830,6 +833,7 @@ class TaskLoopRunner:
                     loop_config=loop_config,
                     current_input=input_message,
                     events=events,
+                    extra_tokens=reserved_tokens,
                 )
                 if compressed:
                     # 摘要事件必须落到事实源，否则 UoW 退出时的回滚会把它抹掉，
@@ -847,6 +851,7 @@ class TaskLoopRunner:
                     current_input=input_message,
                     events=events,
                     task_id=task_id,
+                    reserved_tokens=reserved_tokens,
                 )
         else:
             # 没有正式适配器时，仍使用 Application ContextEngine 从 PostgreSQL
@@ -856,6 +861,9 @@ class TaskLoopRunner:
             uow = self._uow_factory()
             async with uow as u:
                 engine = _ApplicationEngine(u.events, _EmptyContextRetriever())
+                reserved_tokens = estimate_tokens(instructions) + estimate_tokens(
+                    attachment_note or ""
+                )
                 context = await engine.build(
                     instructions=instructions,
                     model_config={},
@@ -866,6 +874,7 @@ class TaskLoopRunner:
                     query=input_message or "",
                     current_input=input_message,
                     task_id=task_id,
+                    reserved_tokens=reserved_tokens,
                 )
 
         if attachment_note:
