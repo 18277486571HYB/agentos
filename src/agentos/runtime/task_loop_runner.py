@@ -309,6 +309,20 @@ class TaskLoopRunner:
     ) -> LoopResult:
         """执行一个完整 Task 的 Agent Loop，返回执行结果。
 
+        这个方法是一次 Agent 运行的总编排入口，整体流程固定为：
+
+        1. 校验当前 Worker 仍持有 Task Lease；
+        2. 读取 Session 的 Agent 配置、运行限制和工具范围；
+        3. 创建 ``AgentRun``，准备本次任务的附件上下文；
+        4. 循环执行「重建上下文 → 调用模型 → 持久化模型响应 → 执行工具」；
+        5. 模型不再请求工具、任务被取消、Lease 失效、模型失败或达到最大步数时，
+           结束循环；
+        6. 在 ``finally`` 中把 ``AgentRun`` 写成 COMPLETED、CANCELLED 或 FAILED。
+
+        每一轮模型调用前都会从 EventStore 重建上下文，而不是继续依赖上一轮
+        的内存消息列表。这样 Worker 崩溃、Lease 接管或任务恢复后，新执行者仍可
+        根据已经持久化的事件继续运行。
+
         ``lease_check`` 在所有业务持久化点前后校验 Worker 的 fencing token。
         它是可选的，以便保留不使用 Worker lease 的纯运行时测试入口。
 
@@ -380,7 +394,19 @@ class TaskLoopRunner:
         attachment_note = self._attachment_note(attachments, settings)
 
         try:
-            # 3. 主循环：重建 Context → 推理 → 工具调用 → 持久化
+            # 3. Agent 主循环：每一轮都从持久化事件重建上下文。
+            #
+            # 一轮的完整生命周期是：
+            #   重建上下文
+            #     → 加载当前可用工具定义
+            #     → 恢复上次未完成的工具调用（如有）
+            #     → 调用模型
+            #     → 持久化 MODEL_RESPONSE / AgentStep / Usage
+            #     → 执行模型请求的工具
+            #     → 回到下一轮
+            #
+            # 工具错误会被记录为 TOOL_ERROR，并在下一轮作为 tool 消息反馈给模型；
+            # 数据库失败、Lease 失效、取消和模型调用失败则会终止本次 Loop。
             while steps_executed < loop_config.max_steps:
                 if lease_check is not None:
                     await lease_check()
@@ -409,8 +435,10 @@ class TaskLoopRunner:
                     tool_names=list(agent_config.get("tool_names", [])),
                 )
 
-                # 首轮或 Recovery：上一轮 assistant 已声明但未落账的工具先恢复执行，
-                # 避免向模型发送缺少 tool 结果的 assistant 消息。
+                # 如果上一轮已经把 assistant 的 tool_calls 写入事件，但 Worker 在
+                # 写 TOOL_RESULT 前崩溃，ContextEngine 会把这些调用标成 pending。
+                # 必须先补执行并持久化工具结果，再向模型发下一次请求；否则模型会
+                # 收到不完整的 assistant/tool 消息配对。
                 if ctx.pending_tool_calls:
                     await self._execute_tools(
                         run_id=run.id,
@@ -434,8 +462,8 @@ class TaskLoopRunner:
                         user_id=session_user_id,
                         session_tool_names=session_tool_names,
                     )
-                    # 工具恢复不是一次新的模型推理，不消耗 max_steps。
-                    # 下一轮必须重新构建上下文，确认 assistant/tool 配对已完整。
+                    # 工具恢复不是一次新的模型推理，不消耗 max_steps；补完后回到
+                    # 循环顶部，重新从最新事件构建完整上下文。
                     continue
 
                 # 推理
@@ -574,16 +602,20 @@ class TaskLoopRunner:
                             },
                         )
 
-                # 判断是否终止
+                # 模型响应已持久化后：没有 tool_calls 代表 Agent 已得到最终答案；
+                # 有 tool_calls 则执行工具，工具结果/错误会在下一轮重新进入上下文。
                 if not response.has_tool_calls:
                     finish_reason = "stop"
                     break
 
-                # 执行工具调用
                 if cancel_event.is_set():
                     finish_reason = "cancelled"
                     break
 
+                # 工具调用属于当前模型 Step 的后半段。_execute_tools 会先写
+                # Operation.PENDING，再做执行前授权/策略复核，最后写 SUCCESS、FAILED
+                # 或 UNKNOWN 以及 TOOL_RESULT/TOOL_ERROR 事件。执行完成后 while
+                # 继续下一轮，由模型决定重试、换工具还是直接回答用户。
                 await self._execute_tools(
                     run_id=run.id,
                     session_id=session_id,
@@ -619,8 +651,12 @@ class TaskLoopRunner:
                 )
 
         except _LoopCancelled:
+            # 用户取消或 Lease 失效时停止后续模型/工具调用；工具副作用的最终状态
+            # 由 _execute_one_tool 按 UNKNOWN 记录，不能把取消伪装成成功或确定失败。
             finish_reason = "cancelled"
         except ContextCompressionError as exc:
+            # 上下文无法安全压缩或仍超预算时不能拿残缺历史继续问模型，
+            # 否则模型可能生成看似正常但缺少事实依据的回答。
             execution_error = exc
             finish_reason = "error"
             # 压缩失败没有可用的降级上下文：必须中止本轮，不能带着残缺历史
