@@ -33,10 +33,15 @@ class ContextRetrieverPort(Protocol):
         max_sequence: int,
         top_k: int,
     ) -> list[AgentEvent]:
-        """检索与 query 最相关的历史事件。
+        """检索与当前问题相关的完整会话历史事件。
 
-        ``max_sequence`` 只限制事件序列上界。返回结果按原始 sequence 升序排列，
-        便于 ContextEngine 按时间顺序拼接。
-        - 检索服务不可用时抛出 ContextRetrieverError。
+        参数说明：
+        - ``query``：当前用户问题或其语义检索文本；
+        - ``session_id`` / ``tenant_id``：限定检索范围，防止跨会话或跨租户召回；
+        - ``max_sequence``：只召回不晚于该事件序号的历史，避免读到未来事件；
+        - ``top_k``：重排后最多返回的相关事件数量。
+
+        返回结果按原始 sequence 升序排列，便于上下文引擎按时间顺序合并；
+        检索服务不可用时抛出 ``ContextRetrieverError``。
         """
         ...

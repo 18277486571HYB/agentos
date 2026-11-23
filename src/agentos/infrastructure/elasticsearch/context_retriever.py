@@ -111,7 +111,12 @@ class ElasticsearchContextRetriever:
         max_sequence: int,
         top_k: int,
     ) -> list[AgentEvent]:
-        """Return at most top_k events most relevant to query, sorted by sequence."""
+        """检索当前会话的相关事件，并从 PostgreSQL 回填完整事件内容。
+
+        ``max_sequence`` 防止召回本轮尚未发生的未来事件；检索范围覆盖摘要
+        之前的完整历史，摘要不作为历史检索边界。Embedding 不可用时降级为
+        BM25，重排失败时使用检索器原始顺序。
+        """
         if max_sequence <= 0:
             return []
 

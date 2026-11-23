@@ -146,10 +146,24 @@ class ContextEngine:
         task_id: uuid.UUID | None = None,
         reserved_tokens: int = 0,
     ) -> AgentContext:
-        """构造正式运行时上下文；事件缺省时从当前 UoW 的 PG 读取。
+        """构造一次模型调用实际使用的运行时上下文。
 
-        ``reserved_tokens`` 是调用方在本次请求上额外挂载、不体现在事件流里的
-        内容（例如附件清单、原生图片说明）的 token 估算，计入预算。
+        ``events`` 不传时，从当前 UoW 绑定的 EventStore 读取会话事件；传入时
+        使用调用方已读取的事件快照。方法会把 Session 指令、历史消息、当前输入
+        和恢复所需的工具调用状态组装到 ``AgentContext`` 中。
+
+        参数说明：
+        - ``instructions``：Session 级 Agent 行为规则，最终作为首条 system 消息；
+        - ``model_config``：本次模型配置，保留在接口中供上下文适配器使用；
+        - ``loop_config``：上下文窗口、输入预算、最近轮次等运行策略；
+        - ``run_id``：本次 AgentRun 的 ID，写入返回的运行时上下文；
+        - ``tenant_id`` / ``session_id``：限定事件读取和租户隔离范围；
+        - ``query``：用于历史语义检索的查询文本，通常是当前用户输入；
+        - ``current_input``：本轮必须发送给模型的用户消息；
+        - ``events``：可选的已读取事件快照，避免重复读取数据库；
+        - ``task_id``：用于识别本 Task 尚未完成的工具调用；
+        - ``reserved_tokens``：本次额外挂载但不在事件流中的文本 token 数，
+          例如附件说明；它会计入最终输入预算，但不会被重复追加到历史消息中。
         """
         event_history = (
             list(events)
@@ -192,11 +206,18 @@ class ContextEngine:
         events: list[AgentEvent] | None = None,
         current_input: str | None = None,
     ) -> list[ModelMessage]:
-        """返回 `[最新摘要] + [历史召回] + [最近窗口]` 的消息列表。
+        """构造发送给模型的消息列表，不包含独立的 ``tools`` 参数。
 
-        选中的消息原样进入结果：不投影、不截断、不按预算丢弃任何历史。
-        组装后的体积超过模型输入预算时直接抛 ``ContextCompressionError``，
-        因为此刻唯一安全的处理方式是中止本次请求。
+        处理顺序是：从事件流恢复历史、排除已被摘要覆盖的旧原文、保留最近
+        对话、按当前问题检索全会话相关事件、补上当前输入，最后校验消息配对
+        和输入预算。``events`` 是可选的事件快照；不传时由 EventStore 读取。
+
+        参数说明：
+        - ``session_id`` / ``tenant_id``：限定历史事件的会话和租户范围；
+        - ``query``：全历史语义检索使用的查询文本；
+        - ``loop_config``：最近窗口、检索数量和输入预算策略；
+        - ``events``：可选的事件快照，传入后不再重复读取 EventStore；
+        - ``current_input``：本轮用户输入，若事件流中尚未包含则追加一条 user 消息。
         """
         all_events = (
             list(events)
@@ -260,13 +281,19 @@ class ContextEngine:
         events: list[AgentEvent] | None = None,
         extra_tokens: int = 0,
     ) -> bool:
-        """原始历史超过软阈值时生成累积摘要，并把摘要写回事件事实源。
+        """按完整历史体积判断是否需要生成并持久化新的历史摘要。
 
-        触发判断用的是**原始历史**的体积（摘要 + 全部待发送事件 + 当前输入），
-        不是检索或裁剪之后的视图：只有这样才能保证「接近窗口」时真的压缩。
+        参数说明：
+        - ``session_id`` / ``tenant_id``：摘要事件所属的会话和租户；
+        - ``query``：当前问题，供本轮历史体积和后续检索语义使用；
+        - ``loop_config``：摘要触发阈值、最近窗口和摘要模型预算；
+        - ``current_input``：本轮用户输入，计入压缩前后的输入预算；
+        - ``events``：可选的事件快照，不传时从 EventStore 读取；
+        - ``extra_tokens``：instructions、附件说明等本轮额外挂载文本的 token 数，
+          虽然这些文本不在历史事件中，仍必须计入压缩判断和摘要后的预算校验。
 
-        返回 True 表示写入了新的 CONTEXT_COMPACTED 事件，调用方必须在退出
-        事务前提交，否则摘要会随回滚一起消失。
+        返回 ``True`` 表示追加了 ``CONTEXT_COMPACTED`` 事件；调用方必须提交
+        当前事务，否则摘要事件会回滚，下一轮还会重复压缩同一段历史。
         """
         all_events = (
             list(events)

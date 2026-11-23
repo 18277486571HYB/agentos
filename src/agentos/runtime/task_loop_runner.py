@@ -805,17 +805,13 @@ class TaskLoopRunner:
         input_message: str | None,
         attachment_note: str | None = None,
     ) -> AgentContext:
-        """在有效 UoW 内使用正式 Application ContextEngine 重建上下文。
+        """在当前 UoW 中从持久化事件恢复本轮模型上下文。
 
-        EventStore 是上下文事实源；ContextEngine 工厂必须接收当前 UoW 的
-        `u.events`，不能使用脱离事务的占位对象或 `None`。首轮和后续轮次
-        都使用当前 Task 输入作为语义检索 query，但只有 PG 中不存在该用户
-        事件时才由 ContextEngine 添加兼容消息。
-
-        attachment_note 非空时，插在最后一条用户消息之后，向模型说明本次
-        Task 携带的附件清单（仅 ID/文件名/类型/大小，不含文件内容）。每轮
-        都要注入：上下文每轮从事件流重建，清单不落库，只注入首轮会让模型
-        在第一次工具调用后丢掉其余附件 ID。
+        ``instructions`` 和 ``attachment_note`` 不属于 EventStore 历史，但会被
+        作为本轮提示词的一部分计入预算。先用同一份 ``reserved_tokens`` 判断
+        是否需要压缩，再用同一份数值执行最终预算校验，避免前后口径不一致。
+        ``attachment_note`` 最终会插在最后一条 user 消息之后；它只包含附件
+        ID、文件名、类型和大小，不包含文件内容。
         """
         context: AgentContext
         if self._context_engine_factory is not None:
