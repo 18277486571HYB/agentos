@@ -1313,6 +1313,8 @@ class TaskLoopRunner:
                 ),
                 cancel_event,
             )
+            if result is None:
+                raise ToolExecutorError("工具执行未返回结果")
             if result.is_error:
                 # Executor 已返回错误但没有确认副作用是否发生，不能错误标记 SUCCESS。
                 final_op = op.mark_unknown(result_summary="tool returned an error")

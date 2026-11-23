@@ -6,6 +6,7 @@ Infrastructure 层负责提供具体实现（本地工具、gRPC Tool Worker 等
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from typing import Protocol, runtime_checkable
 
 from agentos.domain.inline_attachment import InlineAttachment
@@ -52,6 +53,8 @@ class ToolExecutorPort(Protocol):
         task_id: str | None = None,
         attachments: list[InlineAttachment] | None = None,
         principal_scopes: frozenset[str] | None = None,
+        user_id: str | None = None,
+        session_tool_names: Collection[str] | None = None,
     ) -> ToolResult:
         """执行工具调用并返回结果。
 
@@ -60,11 +63,11 @@ class ToolExecutorPort(Protocol):
         - 超时时抛出 ToolTimeoutError。
         - 其他执行错误抛出 ToolExecutorError。
 
-        session_id / task_id / attachments 是可选的受信任上下文：attachments 是
-        随任务消息内联传入的 InlineAttachment 列表，供读取会话附件的内置工具使用；
-        它们由调用方（Runtime）注入，模型无法伪造。
+        ``session_id`` / ``task_id`` / ``attachments`` / ``user_id`` / ``session_tool_names``
+        是 Runtime 注入的可信执行上下文；模型不能自行伪造。``user_id`` 用于
+        复核当前用户授权，``session_tool_names`` 用于复核会话允许的工具范围。
 
-        principal_scopes 是提交者令牌的权限集合，用于校验插件工具声明的
+        ``principal_scopes`` 是提交者令牌的权限集合，用于校验插件工具声明的
         required_scopes；None 表示调用方未提供权限，不做该项校验。
         """
         ...
