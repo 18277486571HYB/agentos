@@ -193,7 +193,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Manage the full lifecycle of asyncpg pool and external adapter clients.
 
     On startup: create the pool, build adapters, inject everything into the container.
-    On shutdown: close pool, ES client, httpx client, and gRPC channels in order.
+    On shutdown: close pool, ES client and httpx client in order.
     """
     config: AppConfig = app.state.config
     pool: asyncpg.Pool | None = None

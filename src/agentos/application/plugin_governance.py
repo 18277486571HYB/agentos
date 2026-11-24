@@ -1,14 +1,15 @@
 """插件生产级治理：端点准入、声明上限与清单完整性校验。
 
 为什么需要这一层：插件上传是平台管理员动作，但 `entry_endpoint` 由上传方
-任意声明。若不校验，一个 `grpc://127.0.0.1:6379` 或云元数据地址就能让
+任意声明。若不校验，一个 `https://127.0.0.1:6379` 或云元数据地址就能让
 Worker 去连接内网服务（SSRF / 内网横向）；一个外部插件声明 `inprocess://`
 还可能和内置工具发生名称碰撞、借道基座能力执行。这里把「什么端点算合法」
 收敛成一条可测试的规则，而不是散落在路由与服务里。
 
 治理项：
 
-1. **端点 scheme 白名单**：只接受 ``inprocess://`` / ``grpc://`` / ``grpcs://``。
+1. **端点 scheme 白名单**：只接受 ``inprocess://`` / ``http://`` / ``https://``。
+   外部插件是 MCP Streamable HTTP 服务端，因此只接受 HTTP(S)。
 2. **``inprocess://`` 仅限平台租户**：内置工具由代码发布，外部插件不能声明。
 3. **外部端点不得指向本机/私网**：除非显式配置在 allowlist 中。
 4. **声明上限**：工具数量、名称/描述长度、schema 体积、scope 数量。
@@ -37,7 +38,7 @@ MAX_SCOPE_CHARS = 200
 MAX_MANIFEST_NAME_CHARS = 200
 MAX_ENTRY_ENDPOINT_CHARS = 512
 
-_ALLOWED_SCHEMES = frozenset({"inprocess", "grpc", "grpcs"})
+_ALLOWED_SCHEMES = frozenset({"inprocess", "http", "https"})
 _PLATFORM_TENANT_ID = "__platform__"
 _LOCAL_HOSTNAMES = frozenset({"localhost", "localhost.localdomain", "ip6-localhost"})
 
@@ -85,8 +86,10 @@ def validate_plugin_declaration(
         endpoint_allowlist=endpoint_allowlist,
     )
 
-    if not tool_definitions:
-        raise InvalidArgumentError("插件必须声明至少一个工具")
+    # 外部 MCP 插件的工具清单在安装时由服务端 tools/list 提供，上传阶段可以
+    # 完全不声明工具；inprocess:// 由代码发布，必须显式声明。
+    if not tool_definitions and urlsplit(entry_endpoint).scheme.lower() == "inprocess":
+        raise InvalidArgumentError("内置插件必须声明至少一个工具")
     if len(tool_definitions) > MAX_PLUGIN_TOOLS:
         raise InvalidArgumentError(
             f"插件声明的工具过多（{len(tool_definitions)} 个），上限 {MAX_PLUGIN_TOOLS} 个"
@@ -148,7 +151,7 @@ def validate_entry_endpoint(
     scheme = parts.scheme.lower()
     if not scheme:
         raise InvalidArgumentError(
-            "entry_endpoint 必须带协议前缀：内置工具用 inprocess://，外部插件用 grpc:// 或 grpcs://"
+            "entry_endpoint 必须带协议前缀：内置工具用 inprocess://，外部 MCP 插件用 https://"
         )
     if scheme not in _ALLOWED_SCHEMES:
         allowed = "、".join(f"{item}://" for item in sorted(_ALLOWED_SCHEMES))

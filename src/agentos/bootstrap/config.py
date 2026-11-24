@@ -47,11 +47,6 @@ _DEFAULT_USAGE_IDEMPOTENCY_RETENTION_DAYS = 90
 # 产物存储：模型通过内置工具写出的文件落在本机受控目录（storage_uri 为
 # file:// 绝对路径，绝不暴露给客户端）。留空 = 关闭产物写入工具。
 _DEFAULT_ARTIFACT_STORAGE_DIR = ""
-# 外部工具插件（grpc://）的 ExecutionCapability 签名密钥。留空时本地环境使用
-# 固定的开发密钥，非 local/test 环境启动即失败（插件侧无法验签会拒绝全部调用）。
-_DEFAULT_CAPABILITY_SIGNING_SECRET = ""
-# 本地/测试环境的开发密钥：仅供本机插件进程对齐用，非生产配置。
-_LOCAL_CAPABILITY_SIGNING_SECRET = "agentos-local-capability-signing-secret"
 # 插件端点白名单：逗号分隔的主机名 / *.domain / *。留空时只允许公网主机，
 # 本机与私网地址一律拒绝（防 SSRF / 内网横向）。
 _DEFAULT_PLUGIN_ENDPOINT_ALLOWLIST = ""
@@ -153,8 +148,6 @@ class AppConfig:
     # 产物存储目录：内置文档写入工具的落盘根目录（按租户/任务分目录）。
     # 留空 = 不启用产物写入（document.write_* 工具回报不可用）。
     artifact_storage_dir: str = _DEFAULT_ARTIFACT_STORAGE_DIR
-    # 外部 gRPC 工具插件的 ExecutionCapability 签名密钥。
-    capability_signing_secret: str = _DEFAULT_CAPABILITY_SIGNING_SECRET
     # 插件端点白名单（逗号分隔的主机名 / *.domain / *）；空表示只允许公网主机。
     plugin_endpoint_allowlist: tuple[str, ...] = ()
     # 插件上传后是否需要显式审批才能安装。
@@ -349,9 +342,6 @@ class AppConfig:
             artifact_storage_dir=source.get(
                 "AGENTOS_ARTIFACT_STORAGE_DIR", _DEFAULT_ARTIFACT_STORAGE_DIR
             ),
-            capability_signing_secret=source.get(
-                "AGENTOS_CAPABILITY_SIGNING_SECRET", _DEFAULT_CAPABILITY_SIGNING_SECRET
-            ),
             plugin_endpoint_allowlist=_read_csv(
                 source,
                 "AGENTOS_PLUGIN_ENDPOINT_ALLOWLIST",
@@ -432,22 +422,6 @@ class AppConfig:
             raise ConfigurationError(
                 "生产环境必须配置 AGENTOS_CONTROL_DATABASE_URL（BYPASSRLS 控制角色）"
             )
-        if self.environment not in {"local", "test"} and len(self.capability_signing_secret) < 32:
-            # 该密钥用于签发外部工具插件的 ExecutionCapability；默认值可预测，
-            # 生产环境沿用等于允许任何人伪造插件调用凭证。
-            raise ConfigurationError(
-                "生产环境必须配置长度不少于 32 字符的 AGENTOS_CAPABILITY_SIGNING_SECRET"
-            )
-
-    @property
-    def effective_capability_signing_secret(self) -> str:
-        """外部工具插件 capability 签发密钥。
-
-        本地/测试环境未配置时使用固定开发密钥，便于插件进程对齐；非 local/test
-        环境已在 validate() 强制要求配置，不会走到这里的兜底。
-        """
-        return self.capability_signing_secret.strip() or _LOCAL_CAPABILITY_SIGNING_SECRET
-
     @property
     def effective_jwks_url(self) -> str:
         """返回有效的 JWKS URL；未显式配置时从 chat_auth_url 推导。"""

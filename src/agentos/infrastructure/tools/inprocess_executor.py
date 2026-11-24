@@ -1,7 +1,7 @@
 """InProcessToolExecutor：In-Process 工具执行器，直接调用注册的 Python 函数。
 
 适用于 runtime_endpoint 以 'inprocess://' 开头的工具（内置工具）。
-不走 gRPC，不消耗 capability token，不依赖 AI 中台。
+不走网络，不需要任何外部凭据。
 
 执行器只负责：查注册表 → 组装受信任上下文 → 调用函数 → 包装结果。
 上下文里的附件解析器由注入的 ``AttachmentResolverFactory`` 构造，执行器自身

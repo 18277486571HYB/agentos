@@ -33,11 +33,11 @@ class ToolTimeoutError(ToolExecutorError):
 class ToolExecutorPort(Protocol):
     """执行单次 ToolCall 并返回 ToolResult 的 Port 接口。
 
-    实现者：生产环境使用 gRPC Tool Worker 或 InProcessToolExecutor。
+    实现者：生产环境使用 MCP Streamable HTTP（外部插件）或 InProcessToolExecutor（内置工具）。
 
     安全约束：
-    - 不得将原始 JWT 或用户凭据传递给 Tool Worker；
-      必须使用与 Run、Step、Tool、租户绑定的短期执行 capability。
+    - 不得将原始 JWT 或用户凭据传递给外部工具服务；
+      插件调用的鉴权由插件自身声明的请求头承担，与用户凭据隔离。
     - 不得在日志中记录 ToolCall.args 的敏感字段。
     """
 

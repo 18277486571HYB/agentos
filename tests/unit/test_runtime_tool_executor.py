@@ -76,8 +76,10 @@ class _EndpointExecutor:
         session_id: str | None = None,
         task_id: str | None = None,
         attachments: list[Any] | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> ToolResult:
-        del tenant_id, run_id, step_id, timeout_seconds, session_id, task_id, attachments
+        del tenant_id, run_id, step_id, timeout_seconds, session_id, task_id
+        del attachments, metadata
         self.calls.append((call, endpoint))
         return ToolResult(tool_call_id=call.id, output=f"ok:{call.tool_name}")
 
@@ -144,7 +146,9 @@ async def test_required_scopes_enforced_when_principal_scopes_known() -> None:
     executor, endpoint_executor = _executor(
         {
             "demo.write": _tool(
-                name="demo.write", endpoint="grpc://127.0.0.1:50051", required_scopes=["demo.write"]
+                name="demo.write",
+                endpoint="https://tools.example.com/mcp",
+                required_scopes=["demo.write"],
             )
         }
     )
@@ -160,7 +164,9 @@ async def test_granted_scopes_allow_dispatch() -> None:
     executor, endpoint_executor = _executor(
         {
             "demo.write": _tool(
-                name="demo.write", endpoint="grpc://127.0.0.1:50051", required_scopes=["demo.write"]
+                name="demo.write",
+                endpoint="https://tools.example.com/mcp",
+                required_scopes=["demo.write"],
             )
         }
     )
@@ -168,7 +174,7 @@ async def test_granted_scopes_allow_dispatch() -> None:
     result = await _execute(executor, "demo.write", principal_scopes=frozenset({"demo.write"}))
 
     assert result.output == "ok:demo.write"
-    assert endpoint_executor.calls[0][1] == "grpc://127.0.0.1:50051"
+    assert endpoint_executor.calls[0][1] == "https://tools.example.com/mcp"
 
 
 @pytest.mark.asyncio
@@ -177,7 +183,9 @@ async def test_missing_principal_scopes_skips_scope_check() -> None:
     executor, endpoint_executor = _executor(
         {
             "demo.write": _tool(
-                name="demo.write", endpoint="grpc://127.0.0.1:50051", required_scopes=["demo.write"]
+                name="demo.write",
+                endpoint="https://tools.example.com/mcp",
+                required_scopes=["demo.write"],
             )
         }
     )

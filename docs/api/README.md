@@ -856,7 +856,7 @@ tenants 注册表在控制库；分库部署下这些端点始终作用于控制
 
 ### zip 插件包格式（0.20.0 新增）
 
-`POST /v1/plugins/package` 与 `/package/preview` 接收 `multipart/form-data`，字段名 `file`，内容是一个 zip 包。**包只承载声明，不落盘、不执行其中任何代码**：运行时端点仍由清单里的 `entry_endpoint` 决定（`inprocess://...` 走进程内实现，`grpc://...` 走外部服务）。
+`POST /v1/plugins/package` 与 `/package/preview` 接收 `multipart/form-data`，字段名 `file`，内容是一个 zip 包。**包只承载声明，不落盘、不执行其中任何代码**：运行时端点仍由清单里的 `entry_endpoint` 决定（`inprocess://...` 走进程内实现，`http(s)://...` 走外部 MCP Streamable HTTP 服务端）。
 
 ```
 my-plugin.zip
@@ -890,13 +890,22 @@ my-plugin.zip
 
 | 治理项 | 规则 |
 |---|---|
-| scheme 白名单 | 只接受 `inprocess://`、`grpc://`、`grpcs://`；其它 scheme 与非绝对 URL 拒绝 |
+| scheme 白名单 | 只接受 `inprocess://`、`http://`、`https://`；其它 scheme 与非绝对 URL 拒绝 |
 | `inprocess://` 仅限平台 | 外部租户声明 `inprocess://` 一律拒绝——否则外部插件能和内置工具撞名、借道基座能力 |
 | 外部端点不得指向内网 | 回环、私网、链路本地（含云元数据地址）、保留、组播、未指定地址与 `localhost` 系列主机名一律拒绝；例外是显式配置在 `AGENTOS_PLUGIN_ENDPOINT_ALLOWLIST` 中的主机 |
 | 声明上限 | 工具数 ≤ 64、工具名 ≤ 128 字符、描述 ≤ 2000 字符、单个 `input_schema` ≤ 32 KiB、`required_scopes` ≤ 64 项且单项 ≤ 200 字符、清单名 ≤ 200 字符、端点 ≤ 512 字符；重名工具拒绝 |
 | 清单完整性 | 上传时按 `name + version + tools + entry_endpoint` 计算 `manifest_hash`；安装前重算并比对，声明被改动（手工 SQL、旧数据迁移）则拒绝安装 |
 
 `AGENTOS_PLUGIN_ENDPOINT_ALLOWLIST` 是逗号分隔的主机白名单，支持三种写法：精确主机（`plugin.internal`）、后缀通配（`*.internal.example.com`，只匹配子域，不匹配裸域）和 `*`（不限制）。默认为空，即不允许任何内网端点。
+
+### 外部插件走 MCP：工具清单在安装时拉取
+
+外部插件的 `entry_endpoint` 是一个 **MCP Streamable HTTP** 地址。安装（`POST /v1/plugins/{id}/install`）时 AgentOS 连接该地址完成握手并调用 `tools/list`，把服务端返回的 `name` / `description` / `inputSchema` 写入 `tool_registry`：
+
+- manifest 里可以完全省略 `tools`——声明不再需要手工维护，也不会与真实服务漂移；
+- 服务端不可达或返回空清单时安装失败（422），不会留下「插件已装但工具不存在」的状态；
+- 发现结果记录在 `plugin.metadata.discovered_tools`，卸载时据此下线对应工具；
+- 需要鉴权的 MCP 服务端可在插件 `metadata.mcp_headers` 里配置静态请求头，它会随工具写入 `tool_registry` 并在执行时带上。建议只放低权限令牌。
 
 `AGENTOS_PLUGIN_REQUIRE_REVIEW=true` 时走四眼原则：上传只写 `pending_review`，必须由管理员调用 `POST /v1/plugins/{id}/approve` 才能安装。上传者身份记入 `signed_by` 与 metadata 的 `uploaded_by`，审批人记入服务日志，便于审计「谁上传、谁批准」。
 
@@ -1324,3 +1333,4 @@ AgentOS 自己的权限管理，与 chat-auth 的业务授权无关：chat-auth 
 | 0.32.0 | 2026-11-01 | **每工具调用序号**。`GET /v1/admin/events` 的 `tool.call_ordinal` 给出该工具在本次请求内的第几次调用（窗口函数按 `task_id, tool_name` 编号，从 1 开始，跨分页一致）；`GET /v1/admin/events/{id}` 在会话事件上复算同一序号。`GET /v1/admin/usage-summary` 与 `GET /v1/usage/summary` 的 `tools` 已按工具给出 `attempts` / `logical_calls` / `success` / `failed` / `unknown`，可直接回答「每个工具各被调用了多少次」 |
 | 0.33.0 | 2026-11-01 | **详情页按请求统计工具**。`GET /v1/admin/events/{id}` 新增 `task_tools`（本次请求里每个工具各被调用的次数、成功/失败/未知）与 `task_tool_total`，数据来自同一会话事件，不额外查库；顶部聚合面板与控制台页面同时收敛，工具统计改为「点开某条日志看本次请求」 |
 | 0.34.0 | 2026-11-01 | **商业化三项补齐**。① 插件生产级治理：上传/安装校验 `entry_endpoint` scheme 白名单（`inprocess` 仅平台租户）、拒绝本机/私网/元数据地址（可用 `AGENTOS_PLUGIN_ENDPOINT_ALLOWLIST` 放行）、声明上限（工具 64 / schema 32 KiB / scopes 64 等）、安装前重算 `manifest_hash` 防篡改；新增 `POST /v1/plugins/{id}/approve` 与 `AGENTOS_PLUGIN_REQUIRE_REVIEW` 审核流，上传者写入 `signed_by` / `uploaded_by`。② 运行参数与批量输入商业级上限：`runtime_policy` 的步数、单步 tokens、工具超时、上下文窗口/摘要/检索参数都有领域层上限（越界 422），Session 的 `instructions` / `title` / `tool_names` 与任务分页参数同样受限。③ 套餐配额闭环：新增 `GET /v1/usage/quota`；`quota.token_limit_per_hour` / `quota.tool_calls_limit_per_hour` / `quota.max_inflight_tasks` 三个租户设置键（0 表示不限制），超限提交返回 429 + `Retry-After`；在途任务数直接统计 `tasks` 表未结束任务，跨副本一致，不使用进程内信号量 |
+| 0.35.0 | 2026-11-24 | **外部插件改用 MCP 协议**（破坏性变更）。删除自研 capability gRPC 执行链（`GrpcToolWorkerExecutor` / `GrpcChannelManager` / `ExecutionCapability` / `AGENTOS_CAPABILITY_SIGNING_SECRET`），外部插件的 `entry_endpoint` 改为 **MCP Streamable HTTP 地址**（`http(s)://`），Worker 用标准 MCP 客户端完成 `initialize` → `tools/call`。插件安装时连服务端 `tools/list` 拉取真实工具定义写入 `tool_registry`，manifest 无需再声明工具；发现结果记录在 `plugin.metadata.discovered_tools`，卸载据此下线工具。需要鉴权的服务端可配置 `metadata.mcp_headers`。scheme 白名单收敛为 `inprocess://` / `http(s)://`；`inprocess://` 内置工具与全部授权闸门不变 |

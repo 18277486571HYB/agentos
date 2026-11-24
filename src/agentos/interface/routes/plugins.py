@@ -110,7 +110,10 @@ class UploadPluginRequest(BaseModel):
     required_scopes: list[str] = Field(default_factory=list)
     entry_endpoint: str = Field(
         ...,
-        description="插件运行时端点，内置工具用 inprocess://xxx，外部工具用 grpc://host:port",
+        description=(
+            "插件运行时端点：内置工具用 inprocess://xxx，"
+            "外部 MCP 插件用 https://host/path（Streamable HTTP）"
+        ),
     )
     metadata: dict[str, Any] = Field(default_factory=dict)
 
@@ -171,6 +174,8 @@ def _to_response(plugin: Any) -> PluginResponse:
 
 
 def _get_service(request: Request) -> PluginService:
+    from agentos.infrastructure.mcp.tool_executor import McpToolLister
+
     uow_factory = request.app.state.container.uow_factory
     if uow_factory is None:
         raise HTTPException(status_code=503, detail="服务未就绪")
@@ -179,6 +184,7 @@ def _get_service(request: Request) -> PluginService:
         uow_factory=uow_factory,
         endpoint_allowlist=config.plugin_endpoint_allowlist,
         require_review=config.plugin_require_review,
+        tool_lister=McpToolLister(),
     )
 
 

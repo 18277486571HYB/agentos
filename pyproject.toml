@@ -23,12 +23,6 @@ dependencies = [
 [project.scripts]
 agentos-console = "agentos.console:main"
 
-# 外部 grpc:// 插件工具的 capability SDK（chat-platform-grpc-python）刻意不在此声明：
-# 它目前只以本机 wheel 形式存在（chat-common 的构建产物，本机绝对路径），声明为
-# 依赖会让 CI 与其它机器无法安装本项目。缺它时代码在真正调用外部插件时给出明确
-# 错误，内置工具与全部 HTTP 接口不受影响。需要跑外部插件时手动安装：
-#   pip install D:/ChatMov/chat-common/python-sdk/dist/chat_platform_grpc_python-0.1.0-py3-none-any.whl
-
 [dependency-groups]
 dev = [
   "mypy>=1.13,<2",

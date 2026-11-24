@@ -2,12 +2,12 @@
 
 职责边界：
 - 应用层只做「查注册表 → 校验会话范围与工具授权 → 校验 required_scopes → 分派」，
-  不引入 gRPC / SQL。
-- 基础设施层的 ``GrpcToolWorkerExecutor`` 负责 inprocess:// 与 grpc:// 的实际执行
-  （它内部再委托 ``InProcessToolExecutor``）。
+  不引入 MCP 客户端 / SQL。
+- 基础设施层的 ``McpToolExecutor`` 负责 inprocess:// 与 http(s):// 的实际执行
+  （内置工具内部再委托 ``InProcessToolExecutor``，外部插件走 MCP Streamable HTTP）。
 
 为什么需要这一层：Worker 此前只装配了 ``InProcessToolExecutor``，外部
-``grpc://`` 插件虽然能上传、能安装、能出现在模型工具列表里，但一执行就失败——
+MCP 插件虽然能上传、能安装、能出现在模型工具列表里，但一执行就失败——
 注册表里有工具，执行链路里却没有路由。路由与权限判定放在应用层，装配点
 只需注入执行器与 UoW 工厂。
 
@@ -59,7 +59,7 @@ class QuotaServiceProtocol(Protocol):
 
 
 class EndpointToolExecutor(Protocol):
-    """能按已解析 endpoint 执行工具的执行器（GrpcToolWorkerExecutor 实现此协议）。"""
+    """能按已解析 endpoint 执行工具的执行器（McpToolExecutor 实现此协议）。"""
 
     async def execute_endpoint(
         self,
@@ -73,6 +73,7 @@ class EndpointToolExecutor(Protocol):
         session_id: str | None = None,
         task_id: str | None = None,
         attachments: list[InlineAttachment] | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> ToolResult: ...
 
 
@@ -154,6 +155,7 @@ class RuntimeToolExecutor:
             session_id=session_id,
             task_id=task_id,
             attachments=attachments,
+            metadata=tool.metadata,
         )
 
     async def _load_tool(self, name: str, tenant_id: str) -> Tool | None:

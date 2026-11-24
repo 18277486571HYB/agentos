@@ -14,7 +14,7 @@
 设计规则：
 - **只解析、不执行**：包里的代码一律不运行。AgentOS 的插件是可调用能力的
   声明（工具 schema + 运行时端点），执行发生在 `inprocess://` 或外部
-  ``grpc://`` 服务里，不在解析进程内。
+  MCP 服务里，不在解析进程内。
 - **不落盘**：整个解析在内存完成，解析结果交给 PluginService 入库；压缩包
   本身不保存。
 - **输入不可信**：限制条目数与解压后大小（防 zip bomb），拒绝绝对路径、
@@ -116,7 +116,7 @@ def parse_plugin_package(data: bytes) -> PluginPackage:
     if not entry_endpoint:
         raise InvalidArgumentError(
             f"{manifest_path} 缺少 entry_endpoint；内置工具写 inprocess://name，"
-            "外部插件写 grpc://host:port"
+            "外部 MCP 插件写 https://host/path"
         )
 
     tools = _merge_tools(manifest, files, manifest_path)

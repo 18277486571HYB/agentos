@@ -24,7 +24,7 @@ AgentOS 是面向商业化 Agent 产品的 Python Agent 运行时与编排底座
 | 4 | PostgreSQL、事务、事件存储与幂等操作账本 |
 | 6（已完成） | Queue、Worker、Lease、Fencing、Outbox Relay、RecoveryScanner |
 | 7（已完成） | Model Gateway、ContextEngine、PersistentAgentLoop（完整 Agent Loop）|
-| 8（已完成） | Tool 领域模型、ExecutionCapability、GrpcChannelManager、ToolRegistryService |
+| 8（已完成） | Tool 领域模型、MCP 插件传输（Streamable HTTP）、ToolRegistryService |
 | 9（已完成） | Plugin/Skill 领域模型、PolicyEngine、QuotaService、UsageLedger、TenantManager、SecretRef |
 
 PolicyEngine 与 QuotaService 自 0.28.0 起真正接入工具执行链（工具不可用/配额耗尽拒绝；`risk_level` 不参与准入判定，准入只看可见范围与用户授权）；`TenantManager` 支持数据导出与永久删除。`CredentialBroker` 目前只有 ENV 后端，Vault/KMS 适配器尚未实现。
@@ -40,7 +40,7 @@ PolicyEngine 与 QuotaService 自 0.28.0 起真正接入工具执行链（工具
 - Domain 和 Application 代码不得依赖基础设施框架。
 - Python 源码中严禁编写 SQL。
 - Proto 只能在 `D:\ChatMov\chat-common` 中维护。
-- AgentOS 安装已发布的 `chat-platform-grpc-python` wheel，不在启动时生成 Proto。
+- AgentOS 不再依赖 `chat-platform-grpc-python`：外部插件统一按 MCP 协议（Streamable HTTP）接入。
 - AgentOS 内部 Python 模块通过 Ports 调用；内部模块不拆成 HTTP 服务。
 - 每次 API 变更必须在同一个变更中同步更新 API 文档。
 - 每次模块、配置、契约、部署或运行模式变更，都必须在适用时同步更新项目文档。
@@ -60,7 +60,7 @@ uv run mypy src
 
 `pre-commit` 钩子会执行锁定版本的格式化、Lint、类型、单元测试和契约检查。使用 `uv run pre-commit install` 安装。覆盖率通过 `./scripts/check.ps1 -Task coverage` 输出；当前阶段尚未设置发布阈值。
 
-当前运行时依赖 FastAPI、asyncpg、New API HTTP 适配器，以及按部署模式安装的 Elasticsearch 与 RabbitMQ 客户端。通用 gRPC 仅用于 Tool Worker capability，不参与文本模型、Embedding、压缩或重排调用；`elasticsearch` 和 `aio-pika` 保持为可选依赖。没有启用对应基础设施时，Worker 不能声称已完成真实检索、索引或消息验收。Embedding 服务临时不可用时，Worker 会保留正式任务执行，事件索引继续写入 content-only 文档，查询侧降级为 BM25 关键词检索；Embedding 恢复后，新事件和后续查询可重新使用向量分支。向量维度与 ES mapping 不匹配仍会阻止 Worker 启动，避免写入不可检索的数据。
+当前运行时依赖 FastAPI、asyncpg、New API HTTP 适配器，以及按部署模式安装的 Elasticsearch 与 RabbitMQ 客户端。外部工具插件统一走 MCP Streamable HTTP，不再依赖通用 gRPC 或自研 capability 协议；`elasticsearch` 和 `aio-pika` 保持为可选依赖。没有启用对应基础设施时，Worker 不能声称已完成真实检索、索引或消息验收。Embedding 服务临时不可用时，Worker 会保留正式任务执行，事件索引继续写入 content-only 文档，查询侧降级为 BM25 关键词检索；Embedding 恢复后，新事件和后续查询可重新使用向量分支。向量维度与 ES mapping 不匹配仍会阻止 Worker 启动，避免写入不可检索的数据。
 
 ## 统一启动入口
 
@@ -451,17 +451,19 @@ my-plugin.zip
 
 清单至少要 `name`、`display_name`、`version`、`entry_endpoint`；`description`、`required_scopes`、`tools` 可选。`tools/*.json` 里可放单个工具或工具数组，工具名取 `name`/`tool_name`/`toolName`，同名时清单内联优先；非 `.json` 文件忽略并在预览的 `ignored_files` 里列出。上限是整包 5 MB、256 个条目、单条目 1 MB，符号链接与 `..` 穿越一律拒绝。
 
-**包只承载声明**：解析全程在内存中完成，不落盘、不执行包内任何代码。工具真正的执行位置由清单的 `entry_endpoint` 决定（`inprocess://` 走进程内实现，`grpc://` 走外部服务），和 Codex / Claude Code 的「插件包 = 声明 + 引用」是同一模型。
+**包只承载声明**：解析全程在内存中完成，不落盘、不执行包内任何代码。工具真正的执行位置由清单的 `entry_endpoint` 决定（`inprocess://` 走进程内实现，`http(s)://` 走外部 MCP Streamable HTTP 服务端），和 Codex / Claude Code 的「插件包 = 声明 + 引用」是同一模型。
 
 #### 上传即治理：端点、声明与审核
 
-`entry_endpoint` 是唯一由上传方指定、却会让 Worker 主动发起连接的字段。没有约束时，一个 `grpc://127.0.0.1:6379` 或云元数据地址就能让基座去打内网服务（SSRF / 横向移动）。上传与安装现在统一过一组规则：
+`entry_endpoint` 是唯一由上传方指定、却会让 Worker 主动发起连接的字段。没有约束时，一个 `https://127.0.0.1:6379` 或云元数据地址就能让基座去打内网服务（SSRF / 横向移动）。上传与安装现在统一过一组规则：
 
-- **scheme 白名单**：只接受 `inprocess://`、`grpc://`、`grpcs://`。
+- **scheme 白名单**：只接受 `inprocess://`、`http://`、`https://`（外部插件必须是 MCP Streamable HTTP）。
 - **`inprocess://` 仅限平台租户**：内置工具由代码发布；外部插件声明它等于借道基座能力。
 - **禁止本机/私网端点**：回环、私网、链路本地（含元数据地址）、保留、组播、未指定地址与 `localhost` 系列主机名一律拒绝。
 - **声明上限**：工具 ≤ 64、工具名 ≤ 128 字符、描述 ≤ 2000 字符、单个 `input_schema` ≤ 32 KiB、`required_scopes` ≤ 64 项；重名工具拒绝。
 - **清单完整性**：上传时记录 `manifest_hash`，安装前重算比对；被手工改过的声明拒绝安装（409）。
+
+外部 MCP 插件的工具清单**不取 manifest**：安装时连服务端 `tools/list` 拉取真实的 name / description / inputSchema 写入 `tool_registry`，manifest 里可以完全不声明工具。服务端不可达或返回空清单时安装失败，不会留下「插件已装但工具不存在」的状态；发现结果同时记录在 `plugin.metadata.discovered_tools`，卸载时据此下线工具。
 
 | 环境变量 | 说明 |
 |---|---|
@@ -672,7 +674,7 @@ src/agentos/domain/                               领域类型、不变量、事
 src/agentos/runtime/                              Agent Loop、Context、Model、Tool、Recovery
 src/agentos/security/                             chat-auth 与授权集成
 src/agentos/capability/                           capability、plugin、skill 与 provider 模型
-src/agentos/infrastructure/                       PostgreSQL、Queue、Redis、HTTP、gRPC、存储
+src/agentos/infrastructure/                       PostgreSQL、Queue、Redis、HTTP、MCP、存储
 src/agentos/worker/                               队列消费与可恢复执行
 ```
 

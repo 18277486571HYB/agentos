@@ -39,7 +39,6 @@ from agentos.domain.loop import (
 from agentos.domain.ports import (
     ApprovalRepository,
     ArtifactRepository,
-    CapabilityIssuer,
     Clock,
     EventStore,
     IdGenerator,
@@ -123,7 +122,6 @@ __all__ = [
     "OutboxPort",
     "ModelGateway",
     "ToolExecutor",
-    "CapabilityIssuer",
     # Run
     "AgentRun",
     "RunStatus",

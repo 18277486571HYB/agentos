@@ -24,19 +24,34 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Collection
-from typing import TYPE_CHECKING, Any
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any, Protocol
 
 from agentos.application.plugin_governance import (
     compute_manifest_hash,
     validate_plugin_declaration,
     verify_manifest_integrity,
 )
-from agentos.domain.errors import ConflictError, NotFoundError
+from agentos.domain.errors import ConflictError, InvalidArgumentError, NotFoundError
 from agentos.domain.plugin import Plugin, PluginManifest, PluginStatus, PluginStatusError
 from agentos.domain.tool import RiskLevel, Tool, ToolOrigin, ToolSchema, ToolStatus
 
 if TYPE_CHECKING:
     from agentos.domain.ports import UnitOfWork
+
+
+class McpToolListerPort(Protocol):
+    """安装外部插件时拉取 MCP 服务端工具清单的端口。"""
+
+    async def list_tools(
+        self,
+        endpoint: str,
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> list[dict[str, Any]]: ...
+
+
+_EXTERNAL_SCHEMES = ("http://", "https://")
 
 
 class PluginService:
@@ -47,6 +62,9 @@ class PluginService:
     - allowlist 中的主机（或 ``*.domain`` / ``*``）可以绕过「禁止私网端点」规则；
     - ``require_review`` 为真时，上传先进入 ``PENDING_REVIEW``，必须显式审批
       才能安装（四眼原则）；平台管理员上传内置插件仍走同一流程。
+
+    ``tool_lister`` 用于外部 MCP 插件：安装时连服务端 ``tools/list`` 拉取真实
+    工具清单，写入 ``tool_registry``，避免 manifest 手写声明与服务漂移。
     """
 
     def __init__(
@@ -55,10 +73,12 @@ class PluginService:
         *,
         endpoint_allowlist: Collection[str] = (),
         require_review: bool = False,
+        tool_lister: McpToolListerPort | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._endpoint_allowlist = tuple(endpoint_allowlist)
         self._require_review = require_review
+        self._tool_lister = tool_lister
 
     async def upload_plugin(
         self,
@@ -156,7 +176,14 @@ class PluginService:
         return approved
 
     async def install_plugin(self, *, plugin_id: uuid.UUID, tenant_id: str) -> Plugin:
-        """安装插件：ACTIVE → INSTALLED，将 manifest 里的工具写入 tool_registry。"""
+        """安装插件：ACTIVE → INSTALLED，把工具写入 tool_registry。
+
+        外部 MCP 插件在安装时连接服务端 ``tools/list`` 拉取真实工具清单；
+        拉取失败则安装失败，不会留下「插件已装但工具不存在」的半成品状态。
+        """
+        # 网络调用不放事务里：MCP 握手可能耗时数秒，持有数据库事务会拖住连接。
+        resolved = await self._resolve_tool_definitions(plugin_id, tenant_id)
+
         async with self._uow_factory() as uow:
             plugin = await uow.plugins.get(plugin_id, tenant_id)
             if plugin is None:
@@ -171,12 +198,20 @@ class PluginService:
             except PluginStatusError as exc:
                 raise ConflictError(str(exc)) from exc
 
+            if resolved:
+                installed = replace(
+                    installed,
+                    metadata={
+                        **installed.metadata,
+                        "discovered_tools": [item["name"] for item in resolved],
+                    },
+                )
             await uow.plugins.save(installed)
 
-            # 把 manifest 里的每个工具写入 tool_registry。
+            # 把工具写入 tool_registry。
             # 重装同一版本时沿用已有行的 ID 与创建时间：直接 Tool.create 会生成
             # 新 UUID，与 UNIQUE(tenant_id, name, version) 冲突，导致重装必然失败。
-            for tool_def in _parse_tools_from_manifest(installed):
+            for tool_def in _build_tools(installed, resolved):
                 existing = await uow.tools.get_any_by_name(tool_def.name, plugin.tenant_id)
                 if existing is not None:
                     tool_def = Tool(
@@ -201,6 +236,52 @@ class PluginService:
 
         return installed
 
+    async def _resolve_tool_definitions(
+        self, plugin_id: uuid.UUID, tenant_id: str
+    ) -> list[dict[str, Any]]:
+        """确定本次安装要写入的工具定义。
+
+        - 外部插件：连 MCP 服务端 ``tools/list`` 拉取；
+        - 内置/老数据：沿用 manifest 里的声明。
+        """
+        async with self._uow_factory() as uow:
+            plugin = await uow.plugins.get(plugin_id, tenant_id)
+        if plugin is None:
+            raise NotFoundError("Plugin", str(plugin_id))
+
+        endpoint = plugin.manifest.entry_endpoint.strip()
+        if not endpoint.lower().startswith(_EXTERNAL_SCHEMES):
+            declared = [dict(item) for item in plugin.manifest.tool_definitions]
+            if declared:
+                return declared
+            # 兼容只记录工具名的历史数据：按名生成无参数 schema 的定义。
+            return [
+                {"name": name, "description": "", "input_schema": {}}
+                for name in plugin.manifest.tools
+            ]
+
+        if self._tool_lister is None:
+            raise InvalidArgumentError(
+                "未配置 MCP 工具发现，无法安装外部插件；请使用带 mcp 依赖的部署"
+            )
+        headers = plugin.metadata.get("mcp_headers")
+        discovered = await self._tool_lister.list_tools(
+            endpoint,
+            headers=(
+                {str(k): str(v) for k, v in headers.items()}
+                if isinstance(headers, dict) and headers
+                else None
+            ),
+        )
+        definitions = [
+            _normalize_tool_definition(item) for item in discovered if item.get("name")
+        ]
+        if not definitions:
+            raise InvalidArgumentError(
+                f"MCP 服务端 {endpoint} 未返回任何工具，拒绝安装空插件"
+            )
+        return definitions
+
     async def uninstall_plugin(self, *, plugin_id: uuid.UUID, tenant_id: str) -> Plugin:
         """卸载插件：INSTALLED → ACTIVE，工具标记 DISABLED（下线，可重新安装恢复）。"""
         async with self._uow_factory() as uow:
@@ -219,7 +300,7 @@ class PluginService:
 
             # 将该插件的工具标记为 DISABLED。用 get_any_by_name 定位任意状态，
             # 再按 metadata.plugin_id 确认归属，避免同名工具被误伤。
-            for tool_name in plugin.manifest.tools:
+            for tool_name in _tool_names_for_uninstall(plugin):
                 tool = await uow.tools.get_any_by_name(tool_name, tenant_id)
                 if tool is None or tool.metadata.get("plugin_id") != str(plugin.id):
                     continue
@@ -267,23 +348,26 @@ def _normalize_risk_level(raw: object) -> str:
         return RiskLevel.LOW.value
 
 
-def _parse_tools_from_manifest(plugin: Plugin) -> list[Tool]:
-    """从 Plugin manifest 构建 Tool 实体列表，供写入 tool_registry。
+def _build_tools(plugin: Plugin, definitions: list[dict[str, Any]]) -> list[Tool]:
+    """由工具定义构建 Tool 实体列表，供写入 tool_registry。
 
+    ``definitions`` 对内置插件来自 manifest 声明，对外部 MCP 插件来自
+    服务端 ``tools/list``；两者形状一致（name / description / input_schema）。
     ``required_scopes`` 写进工具 metadata：执行期据此判定调用方是否具备
     插件声明的权限（见 RuntimeToolExecutor）。
     ``origin=EXTERNAL`` 标记工具来源，管理端据此区分内置工具与插件工具。
     ``plugin_id`` 写进 metadata：卸载时按插件精确定位工具，避免同名工具串扰。
     """
-    definitions = {item["name"]: item for item in plugin.manifest.tool_definitions}
     tools = []
-    for tool_name in plugin.manifest.tools:
-        definition = definitions.get(tool_name, {})
+    for definition in definitions:
+        tool_name = str(definition["name"])
         tool = Tool.create(
             tenant_id=plugin.tenant_id,
             name=tool_name,
             display_name=tool_name,
-            description=str(definition.get("description") or f"由插件 {plugin.manifest.name} 提供"),
+            description=str(
+                definition.get("description") or f"由插件 {plugin.manifest.name} 提供"
+            ),
             version=plugin.manifest.version,
             risk_level=RiskLevel(_normalize_risk_level(definition.get("risk_level"))),
             schema=ToolSchema(
@@ -295,9 +379,26 @@ def _parse_tools_from_manifest(plugin: Plugin) -> list[Tool]:
                 "required_scopes": list(plugin.manifest.required_scopes),
                 "plugin_id": str(plugin.id),
                 "plugin_name": plugin.manifest.name,
+                **(
+                    {"mcp_headers": dict(plugin.metadata["mcp_headers"])}
+                    if isinstance(plugin.metadata.get("mcp_headers"), dict)
+                    else {}
+                ),
             },
             origin=ToolOrigin.EXTERNAL,
         )
         # 直接发布为 ACTIVE
         tools.append(tool.publish())
     return tools
+
+
+def _tool_names_for_uninstall(plugin: Plugin) -> list[str]:
+    """卸载时定位工具行的名称集合。
+
+    外部 MCP 插件的工具来自 ``tools/list``，不一定写在 manifest 里，因此
+    优先用安装时记录在 metadata 的清单。
+    """
+    discovered = plugin.metadata.get("discovered_tools")
+    if isinstance(discovered, list) and discovered:
+        return [str(name) for name in discovered]
+    return list(plugin.manifest.tools)

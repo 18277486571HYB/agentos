@@ -42,7 +42,7 @@ def test_inprocess_endpoint_allowed_for_platform_tenant() -> None:
 
 def test_unknown_scheme_rejected() -> None:
     with pytest.raises(InvalidArgumentError):
-        validate_entry_endpoint("http://example.com/tool", tenant_id=TENANT)
+        validate_entry_endpoint("ftp://example.com/tool", tenant_id=TENANT)
 
 
 def test_endpoint_without_scheme_rejected() -> None:
@@ -53,12 +53,12 @@ def test_endpoint_without_scheme_rejected() -> None:
 @pytest.mark.parametrize(
     "endpoint",
     [
-        "grpc://127.0.0.1:50051",
-        "grpc://localhost:50051",
-        "grpc://10.1.2.3:50051",
-        "grpc://192.168.1.10:50051",
-        "grpc://169.254.169.254:80",
-        "grpcs://[::1]:50051",
+        "https://127.0.0.1:50051",
+        "https://localhost:50051",
+        "https://10.1.2.3:50051",
+        "https://192.168.1.10:50051",
+        "https://169.254.169.254:80",
+        "https://[::1]:50051",
     ],
 )
 def test_private_and_loopback_endpoints_rejected(endpoint: str) -> None:
@@ -68,12 +68,12 @@ def test_private_and_loopback_endpoints_rejected(endpoint: str) -> None:
 
 
 def test_public_endpoint_allowed() -> None:
-    validate_entry_endpoint("grpcs://tools.example.com:443", tenant_id=TENANT)
+    validate_entry_endpoint("https://tools.example.com:443", tenant_id=TENANT)
 
 
 def test_allowlist_exact_host() -> None:
     validate_entry_endpoint(
-        "grpc://127.0.0.1:50051",
+        "https://127.0.0.1:50051",
         tenant_id=TENANT,
         endpoint_allowlist=("127.0.0.1",),
     )
@@ -81,26 +81,26 @@ def test_allowlist_exact_host() -> None:
 
 def test_allowlist_wildcard_suffix() -> None:
     validate_entry_endpoint(
-        "grpc://plugin.internal.example.com:50051",
+        "https://plugin.internal.example.com:50051",
         tenant_id=TENANT,
         endpoint_allowlist=("*.example.com",),
     )
 
 
 def test_allowlist_star_allows_anything() -> None:
-    validate_entry_endpoint("grpc://127.0.0.1:50051", tenant_id=TENANT, endpoint_allowlist=("*",))
+    validate_entry_endpoint("https://127.0.0.1:50051", tenant_id=TENANT, endpoint_allowlist=("*",))
 
 
 def test_wildcard_does_not_match_bare_domain() -> None:
     """``*.localhost`` 只匹配子域，不放行裸 ``localhost`` 本身。"""
     with pytest.raises(InvalidArgumentError):
         validate_entry_endpoint(
-            "grpc://localhost:50051",
+            "https://localhost:50051",
             tenant_id=TENANT,
             endpoint_allowlist=("*.localhost",),
         )
     validate_entry_endpoint(
-        "grpc://localhost:50051",
+        "https://localhost:50051",
         tenant_id=TENANT,
         endpoint_allowlist=("localhost",),
     )
@@ -115,7 +115,7 @@ def _declare(**overrides: Any) -> None:
     kwargs: dict[str, Any] = {
         "tenant_id": TENANT,
         "manifest_name": "com.acme.plugin",
-        "entry_endpoint": "grpcs://tools.example.com:443",
+        "entry_endpoint": "https://tools.example.com:443",
         "tool_definitions": _TOOLS,
         "required_scopes": ["agentos.tool.read"],
     }
@@ -173,12 +173,12 @@ def _plugin(*, tool_definitions: list[dict[str, Any]] | None = None) -> Plugin:
             description="",
             tools=[item["name"] for item in definitions],
             required_scopes=[],
-            entry_endpoint="grpcs://tools.example.com:443",
+            entry_endpoint="https://tools.example.com:443",
             manifest_hash=compute_manifest_hash(
                 manifest_name="com.acme.plugin",
                 version="1.0.0",
                 tool_definitions=definitions,
-                entry_endpoint="grpcs://tools.example.com:443",
+                entry_endpoint="https://tools.example.com:443",
             ),
             tool_definitions=tuple(definitions),
         ),
@@ -262,7 +262,7 @@ async def _upload(service: PluginService) -> Plugin:
         description="",
         tools=_TOOLS,
         required_scopes=[],
-        entry_endpoint="grpcs://tools.example.com:443",
+        entry_endpoint="https://tools.example.com:443",
         actor="admin-1",
     )
 
@@ -301,5 +301,5 @@ async def test_upload_rejects_private_endpoint() -> None:
             description="",
             tools=_TOOLS,
             required_scopes=[],
-            entry_endpoint="grpc://127.0.0.1:50051",
+            entry_endpoint="https://127.0.0.1:50051",
         )

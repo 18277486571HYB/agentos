@@ -17,9 +17,6 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, Generic, TypeVar
 
-RequestT = TypeVar("RequestT")
-ResultT = TypeVar("ResultT")
-
 from agentos.application.ports.model_provider import ModelProviderError, ModelProviderPort
 from agentos.application.ports.tool_executor import (
     ToolExecutorError,
@@ -28,6 +25,9 @@ from agentos.application.ports.tool_executor import (
 from agentos.domain.loop import LoopConfig, ModelResponse, ToolResult
 from agentos.domain.model_history import ToolLoopDiagnostics
 from agentos.runtime.context import AgentContext
+
+RequestT = TypeVar("RequestT")
+ResultT = TypeVar("ResultT")
 
 LOGGER = logging.getLogger(__name__)
 

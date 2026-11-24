@@ -79,7 +79,7 @@ class Tool:
     status: ToolStatus
     risk_level: RiskLevel
     schema: ToolSchema
-    runtime_endpoint: str  # gRPC / HTTP endpoint，执行时由 GrpcChannelManager 使用
+    runtime_endpoint: str  # inprocess://name 或外部 MCP Streamable HTTP 地址
     metadata: dict[str, Any]
     created_at: datetime
     updated_at: datetime

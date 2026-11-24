@@ -36,7 +36,7 @@ def _plugin(
             description="",
             tools=list(tool_names),
             required_scopes=[],
-            entry_endpoint="grpc://127.0.0.1:50071",
+            entry_endpoint="https://127.0.0.1:50071",
             manifest_hash="0" * 64,
             tool_definitions=tuple(
                 {"name": tool_name, "description": "", "input_schema": {}, "risk_level": "low"}

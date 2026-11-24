@@ -12,9 +12,9 @@ from agentos.domain.operation import Operation, OperationStatus
 from agentos.domain.session import Session, SessionStatus
 from agentos.domain.task import RecoveryClaim, Task, TaskStatus
 from agentos.runtime.persistent_agent_loop import (
+    PersistentAgentLoop,
     PersistentLoopRequest,
     PersistentLoopResult,
-    PersistentAgentLoop,
     _LoopCancelled,
 )
 from agentos.worker.handlers import TaskHandler

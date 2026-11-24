@@ -23,7 +23,6 @@ from agentos.application.settings_registry import SettingsDefaults
 from agentos.bootstrap.config import AppConfig
 from agentos.domain.event import AgentEvent
 from agentos.domain.ports import UnitOfWork
-from agentos.infrastructure.grpc.channel_manager import GrpcChannelManager
 from agentos.infrastructure.postgres.unit_of_work import PostgresUnitOfWork
 from agentos.worker.cost_reconciler import CostReconciler
 from agentos.worker.event_index_consumer import (
@@ -230,7 +229,6 @@ async def run_worker(config: AppConfig) -> None:
         tool_executor = _build_tool_executor(
             uow_factory=typed_uow_factory,
             artifact_storage_dir=config.artifact_storage_dir,
-            capability_signing_secret=config.effective_capability_signing_secret,
             quota_limits_resolver=_quota_limits_resolver(settings_resolver),
         )
         # Worker 与 API 是不同进程，各自持有设置解析器缓存：必须同样订阅 Redis 失效广播，
@@ -398,11 +396,6 @@ async def run_worker(config: AppConfig) -> None:
                 await http_client.aclose()
             except Exception:
                 LOGGER.exception("关闭 HTTP 客户端失败")
-        if _grpc_channels is not None:
-            try:
-                await _grpc_channels.shutdown()
-            except Exception:
-                LOGGER.exception("关闭 gRPC Channel 失败")
         if queue_producer is not None:
             try:
                 await queue_producer.shutdown()
@@ -551,21 +544,17 @@ def _build_tool_executor(
     *,
     uow_factory: Callable[[], UnitOfWork],
     artifact_storage_dir: str,
-    capability_signing_secret: str,
     quota_limits_resolver: Callable[[str], Awaitable[Any]] | None = None,
 ) -> RuntimeToolExecutor:
-    """装配工具执行链路：注册表路由 → inprocess:// 或 grpc://。
+    """装配工具执行链路：注册表路由 → inprocess:// 或 MCP 插件。
 
-    此前只返回 InProcessToolExecutor，外部 ``grpc://`` 插件虽然能安装、能出现在
-    模型工具列表里，执行时却没有路由。现在统一走 RuntimeToolExecutor：
+    统一走 RuntimeToolExecutor：
       - 内置工具（inprocess://）→ InProcessToolExecutor（进程内）
-      - 外部插件（grpc:// / grpcs://）→ GrpcToolWorkerExecutor（签发 capability）
-    grpcio / chat-platform-grpc-python 缺失时不阻断启动，仅在真正调用外部插件时
-    由执行器报出明确错误。
+      - 外部插件（http:// / https://）→ McpToolExecutor（MCP Streamable HTTP）
+    mcp 依赖缺失时不阻断启动，仅在真正调用外部插件时由执行器报出明确错误。
     """
     from agentos.application.runtime_tool_executor import RuntimeToolExecutor
-    from agentos.domain.capability import ExecutionCapabilityIssuer
-    from agentos.infrastructure.grpc.tool_worker_executor import GrpcToolWorkerExecutor
+    from agentos.infrastructure.mcp.tool_executor import McpToolExecutor
     from agentos.infrastructure.tools.admin_tools import (
         set_uow_factory as set_admin_uow_factory,
     )
@@ -600,16 +589,7 @@ def _build_tool_executor(
         InlineAttachmentResolverFactory(),
         artifact_sink_factory=sink_factory,
     )
-    global _grpc_channels
-    _grpc_channels = GrpcChannelManager()
-    endpoint_executor = GrpcToolWorkerExecutor(
-        channel_manager=_grpc_channels,
-        capability_issuer=ExecutionCapabilityIssuer(
-            signing_secret=capability_signing_secret,
-            default_ttl_seconds=300,
-        ),
-        inprocess_executor=inprocess_executor,
-    )
+    endpoint_executor = McpToolExecutor(inprocess_executor=inprocess_executor)
     # 策略检查与配额：策略引擎判定工具可用性 / 配额；配额限额来自租户设置，
     # 未配置时为 0（不限制）。配置后才真正阻断超额调用。
     from agentos.application.policy_engine import PolicyEngine
@@ -624,10 +604,6 @@ def _build_tool_executor(
             limits_resolver=quota_limits_resolver,
         ),
     )
-
-
-# 进程级 Channel 池：Worker 退出时由 run_worker 统一 shutdown。
-_grpc_channels: GrpcChannelManager | None = None
 
 
 def _build_context_adapters(

@@ -51,7 +51,7 @@ def _manifest(**overrides: Any) -> dict[str, Any]:
         "display_name": "示例插件",
         "version": "2.1.0",
         "description": "演示用",
-        "entry_endpoint": "grpc://demo:50051",
+        "entry_endpoint": "https://demo:50051",
         "tools": [
             {
                 "name": "demo.echo",
@@ -83,7 +83,7 @@ def test_parses_manifest_and_tools_directory() -> None:
     assert package.manifest_name == "com.example.demo"
     assert package.display_name == "示例插件"
     assert package.version == "2.1.0"
-    assert package.entry_endpoint == "grpc://demo:50051"
+    assert package.entry_endpoint == "https://demo:50051"
     assert package.manifest_file == "plugin.json"
     assert package.tool_names() == ["demo.echo", "demo.extra"]
     assert package.ignored_files == ["README.md"]

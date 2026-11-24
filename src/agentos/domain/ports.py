@@ -711,18 +711,3 @@ class ToolExecutor(Protocol):
     ) -> ToolResult:
         """执行工具调用；超时时抛出 ToolTimeoutError；副作用不确定时抛出 UnknownSideEffectError。"""
         ...
-
-
-@runtime_checkable
-class CapabilityIssuer(Protocol):
-    """能力凭证颁发端口：向工具服务颁发短期能力凭证（capability token）。"""
-
-    async def issue(
-        self,
-        *,
-        tenant_id: str,
-        capability: str,
-        ttl_seconds: int = 300,
-    ) -> str:
-        """颁发能力凭证，返回不透明的凭证字符串；失败时抛出 ExternalDependencyError。"""
-        ...

@@ -30,6 +30,17 @@ AgentOS 与 chat-auth 的权限查询走 HTTP REST，不属于高频 gRPC 场景
 **结论：本版本无需新增 Proto**，当前两个 Proto 已满足 AgentOS 需求。
 若后续需要新增，命名遵循 `chatmov/platform/<domain>/v1/` 规范，字段编号不得复用。
 
+## AgentOS 外部工具插件的协议（2026-11-24 变更）
+
+AgentOS 的**外部工具插件不再走 capability.proto**，改为标准 MCP（Streamable HTTP）：
+
+- 插件 `entry_endpoint` 是一个 MCP Streamable HTTP 地址；
+- 安装时调用 MCP `tools/list` 获取工具定义，执行时调用 `tools/call`；
+- 因此 AgentOS 不再依赖 `chat-platform-grpc-python` wheel，也不需要 `ExecutionCapability` 签名密钥。
+
+`capability.proto` 与 `plugin_registry.proto` 仍由 chat-common 发布，供其它系统使用；
+AgentOS 已无调用方。若后续 AgentOS 重新需要 gRPC 能力，应按本节约定重新评估。
+
 ## 发布流程
 1. 修改 proto → buf lint + breaking check
 2. `cd python-sdk && python generate.py` 重新生成
