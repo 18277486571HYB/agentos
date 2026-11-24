@@ -183,7 +183,12 @@ class TaskHandler:
                 if task is None or task.is_terminal:
                     return
 
-                await self._lease_repo.assert_current(lease)
+                if not await u.lock_task_lease(
+                    task_id=task_id,
+                    worker_id=lease.worker_id,
+                    fencing_token=lease.fencing_token,
+                ):
+                    raise LeaseExpiredError("Task lease fencing 校验失败")
                 running_task = task.with_status(
                     TaskStatus.RUNNING,
                     lease_id=str(lease.fencing_token),
@@ -244,7 +249,12 @@ class TaskHandler:
                 session = await u2.sessions.get_for_update(task.session_id, tenant_id)
                 if session is None:
                     raise RuntimeError("Task 完成时找不到 Session")
-                await self._lease_repo.assert_current(lease)
+                if not await u2.lock_task_lease(
+                    task_id=task_id,
+                    worker_id=lease.worker_id,
+                    fencing_token=lease.fencing_token,
+                ):
+                    raise LeaseExpiredError("Task lease fencing 校验失败")
                 finished = running_task.with_status(
                     TaskStatus.COMPLETED,
                     output_message=result.final_output,
@@ -494,7 +504,12 @@ class TaskHandler:
             if task is None or task.is_terminal:
                 return
             if lease is not None:
-                await self._lease_repo.assert_current(lease)
+                if not await u.lock_task_lease(
+                    task_id=task_id,
+                    worker_id=lease.worker_id,
+                    fencing_token=lease.fencing_token,
+                ):
+                    raise LeaseExpiredError("Task lease fencing 校验失败")
             cancelled = task.with_status(TaskStatus.CANCELLED)
             if lease is None:
                 await u.tasks.save(cancelled)
@@ -518,7 +533,12 @@ class TaskHandler:
                 tenant_id=tenant_id,
             )
             if lease is not None:
-                await self._lease_repo.assert_current(lease)
+                if not await u.lock_task_lease(
+                    task_id=task_id,
+                    worker_id=lease.worker_id,
+                    fencing_token=lease.fencing_token,
+                ):
+                    raise LeaseExpiredError("Task lease fencing 校验失败")
             await u.commit()
 
     async def _mark_failed(
@@ -541,7 +561,12 @@ class TaskHandler:
             if task is None or task.is_terminal:
                 return
             if lease is not None:
-                await self._lease_repo.assert_current(lease)
+                if not await u.lock_task_lease(
+                    task_id=task_id,
+                    worker_id=lease.worker_id,
+                    fencing_token=lease.fencing_token,
+                ):
+                    raise LeaseExpiredError("Task lease fencing 校验失败")
             failed = task.with_status(TaskStatus.FAILED, error_message=error)
             if lease is None:
                 await u.tasks.save(failed)
@@ -566,7 +591,12 @@ class TaskHandler:
                 tenant_id=tenant_id,
             )
             if lease is not None:
-                await self._lease_repo.assert_current(lease)
+                if not await u.lock_task_lease(
+                    task_id=task_id,
+                    worker_id=lease.worker_id,
+                    fencing_token=lease.fencing_token,
+                ):
+                    raise LeaseExpiredError("Task lease fencing 校验失败")
             await u.commit()
 
     async def _restore_session_idle(
