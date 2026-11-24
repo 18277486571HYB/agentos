@@ -26,7 +26,7 @@ from agentos.domain.usage import (
     UsageRecordPage,
     UsageSummary,
 )
-from agentos.runtime.task_loop_runner import TaskLoopRunner
+from agentos.runtime.persistent_agent_loop import PersistentAgentLoop
 
 
 class _Sessions:
@@ -98,7 +98,7 @@ async def _run_tool(
     error: Exception | None = None,
 ) -> tuple[_Uow, ToolCall]:
     uow = _Uow()
-    runner = TaskLoopRunner(
+    runner = PersistentAgentLoop(
         uow_factory=lambda: uow,
         model_gateway=object(),
         tool_executor=_ToolExecutor(error=error),

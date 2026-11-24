@@ -16,7 +16,7 @@ from agentos.domain.loop import (
     ToolResult,
 )
 from agentos.runtime.context import AgentContext
-from agentos.runtime.loop import AgentLoop
+from agentos.runtime.loop import InMemoryAgentLoop
 
 
 class _Provider:
@@ -82,7 +82,7 @@ async def test_agent_loop_preserves_empty_assistant_tool_call_message() -> None:
     )
     tools = _Tools()
 
-    result = await AgentLoop(provider, tools).run(_context())
+    result = await InMemoryAgentLoop(provider, tools).run(_context())
 
     assert result.finish_reason == "stop"
     assert result.final_output == "The lookup is complete."
@@ -109,7 +109,7 @@ async def test_agent_loop_keeps_parallel_tool_results_in_declared_order() -> Non
     )
     tools = _Tools(delays={"slow": 0.02, "fast": 0})
 
-    result = await AgentLoop(provider, tools).run(_context())
+    result = await InMemoryAgentLoop(provider, tools).run(_context())
 
     assert result.finish_reason == "stop"
     assert [message.tool_call_id for message in provider.calls[1][2:]] == [
@@ -129,7 +129,7 @@ async def test_agent_loop_exposes_tool_failure_to_follow_up_model_call() -> None
     )
     tools = _Tools(failing={"unavailable"})
 
-    result = await AgentLoop(provider, tools).run(_context())
+    result = await InMemoryAgentLoop(provider, tools).run(_context())
 
     assert result.finish_reason == "stop"
     assert provider.calls[1][2].content == "[error] unavailable unavailable"
@@ -148,7 +148,7 @@ async def test_agent_loop_reports_non_converging_repeated_tool_calls() -> None:
     )
     tools = _Tools()
 
-    result = await AgentLoop(provider, tools).run(_context(max_steps=3, threshold=2))
+    result = await InMemoryAgentLoop(provider, tools).run(_context(max_steps=3, threshold=2))
 
     assert result.finish_reason == "max_steps"
     assert result.error_message is not None

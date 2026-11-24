@@ -1,4 +1,4 @@
-"""TaskLoopRunner：将 Worker Handler、ContextEngine、ModelGateway 和 AgentLoop 串联的执行单元。
+"""PersistentAgentLoop：可恢复 Agent 生命周期的持久化实现。
 
 规则：
 - 只依赖 Application Ports、Runtime 层组件和 Domain 类型；不直接访问数据库。
@@ -14,7 +14,7 @@ import asyncio
 import logging
 import uuid
 from collections.abc import Awaitable, Callable, Collection
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from agentos.application.ports.event_index_message import EventIndexMessage
@@ -49,6 +49,7 @@ from agentos.domain.run import AgentRun, AgentStep, RunStatus
 from agentos.domain.runtime_policy import parse_runtime_policy
 from agentos.domain.usage import UsageCategory, UsageRecord
 from agentos.runtime.context import AgentContext
+from agentos.runtime.loop import AgentLoop
 
 if TYPE_CHECKING:
     from agentos.application.context_engine import ContextEngine as AppContextEngine
@@ -109,8 +110,8 @@ class _EmptyContextRetriever:
         return []
 
 
-class LoopResult:
-    """Task 执行结果。"""
+class PersistentLoopResult:
+    """PersistentAgentLoop 的 Task 执行结果。"""
 
     def __init__(
         self,
@@ -126,11 +127,27 @@ class LoopResult:
         self.error_message = error_message
 
 
+@dataclass(frozen=True, slots=True)
+class PersistentLoopRequest:
+    """一次持久化 Agent Loop 执行所需的可信运行上下文。"""
+
+    task_id: uuid.UUID
+    tenant_id: str
+    session_id: uuid.UUID
+    input_message: str
+    cancel_event: asyncio.Event
+    lease_check: Callable[[], Awaitable[None]] | None = None
+    lease_worker_id: str | None = None
+    fencing_token: int | None = None
+    attachments: list[InlineAttachment] | None = None
+    principal_scopes: frozenset[str] | None = None
+
+
 class _LoopCancelled(Exception):
     """cancel_event 在外部调用完成前触发，阻止后续持久化。"""
 
 
-class TaskLoopRunner:
+class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]):
     """把 AgentLoop 执行逻辑与 UnitOfWork 持久化串联起来的 Runner。
 
     执行流程（每轮）：
@@ -293,7 +310,22 @@ class TaskLoopRunner:
             except asyncio.CancelledError:
                 pass
 
-    async def run_task(
+    async def run(self, request: PersistentLoopRequest) -> PersistentLoopResult:
+        """执行一次持久化 Agent 生命周期。"""
+        return await self._run_task(
+            task_id=request.task_id,
+            tenant_id=request.tenant_id,
+            session_id=request.session_id,
+            input_message=request.input_message,
+            cancel_event=request.cancel_event,
+            lease_check=request.lease_check,
+            lease_worker_id=request.lease_worker_id,
+            fencing_token=request.fencing_token,
+            attachments=request.attachments,
+            principal_scopes=request.principal_scopes,
+        )
+
+    async def _run_task(
         self,
         *,
         task_id: uuid.UUID,
@@ -306,7 +338,7 @@ class TaskLoopRunner:
         fencing_token: int | None = None,
         attachments: list[InlineAttachment] | None = None,
         principal_scopes: frozenset[str] | None = None,
-    ) -> LoopResult:
+    ) -> PersistentLoopResult:
         """执行一个完整 Task 的 Agent Loop，返回执行结果。
 
         这个方法是一次 Agent 运行的总编排入口，整体流程固定为：
@@ -335,7 +367,7 @@ class TaskLoopRunner:
         if lease_check is not None:
             await lease_check()
         LOGGER.info(
-            "TaskLoopRunner 开始执行 Task",
+            "PersistentAgentLoop 开始执行 Task",
             extra={"task_id": str(task_id), "tenant_id": tenant_id},
         )
 
@@ -676,7 +708,7 @@ class TaskLoopRunner:
             finish_reason = "error"
             error_message = "执行异常"
             LOGGER.exception(
-                "TaskLoopRunner 执行异常",
+                "PersistentAgentLoop 执行异常",
                 extra={"task_id": str(task_id)},
             )
             raise
@@ -711,14 +743,14 @@ class TaskLoopRunner:
                 )
 
         LOGGER.info(
-            "TaskLoopRunner 执行完毕",
+            "PersistentAgentLoop 执行完毕",
             extra={
                 "task_id": str(task_id),
                 "finish_reason": finish_reason,
                 "steps_executed": steps_executed,
             },
         )
-        return LoopResult(
+        return PersistentLoopResult(
             final_output=final_output,
             steps_executed=steps_executed,
             finish_reason=finish_reason,

@@ -242,7 +242,7 @@ async def run_worker(config: AppConfig) -> None:
             )
 
             settings_bus = RedisSettingsInvalidationBus(config.redis_url, settings_resolver)
-        loop_runner = _build_task_loop_runner(
+        loop_runner = _build_persistent_agent_loop(
             uow_factory=typed_uow_factory,
             model_gateway=model_gateway,
             tool_executor=tool_executor,
@@ -436,7 +436,7 @@ def _build_queue_producer(config: AppConfig) -> QueueProducer:
     )  # type: ignore[return-value]
 
 
-def _build_task_loop_runner(
+def _build_persistent_agent_loop(
     *,
     uow_factory: Callable[[], UnitOfWork],
     model_gateway: Any,
@@ -448,10 +448,10 @@ def _build_task_loop_runner(
     settings_resolver: Any = None,
     default_settings: Any = None,
 ) -> Any:
-    """组装 TaskLoopRunner；publisher 为 None 时走非流式路径。"""
-    from agentos.runtime.task_loop_runner import TaskLoopRunner
+    """组装 PersistentAgentLoop；publisher 为 None 时走非流式路径。"""
+    from agentos.runtime.persistent_agent_loop import PersistentAgentLoop
 
-    runner = TaskLoopRunner(
+    runner = PersistentAgentLoop(
         uow_factory=uow_factory,
         model_gateway=model_gateway,
         tool_executor=tool_executor,

@@ -23,7 +23,11 @@ from agentos.domain.inline_attachment import InlineAttachment
 from agentos.domain.runtime_policy import RuntimePolicyError
 from agentos.domain.session import SessionStatus
 from agentos.domain.task import TaskStatus
-from agentos.runtime.task_loop_runner import LoopResult, TaskLoopRunner
+from agentos.runtime.persistent_agent_loop import (
+    PersistentAgentLoop,
+    PersistentLoopRequest,
+    PersistentLoopResult,
+)
 from agentos.worker.lease import Lease, LeaseConflictError, LeaseExpiredError, LeaseRepository
 from agentos.worker.message import TaskAction, TaskMessage
 
@@ -63,7 +67,7 @@ class TaskHandler:
         )
         await handler.handle(message)
 
-    loop_runner_factory 返回 TaskLoopRunner 实例（来自 runtime/task_loop_runner.py），
+    loop_runner_factory 返回 PersistentAgentLoop 实例（来自 runtime/persistent_agent_loop.py），
     由 Worker runner.py 在启动时注入真实实现，不使用 stub。
     """
 
@@ -72,7 +76,7 @@ class TaskHandler:
         worker_id: str,
         lease_repo: LeaseRepository,
         uow_factory: Callable[[], UnitOfWork],
-        loop_runner_factory: Callable[[], TaskLoopRunner],
+        loop_runner_factory: Callable[[], PersistentAgentLoop],
     ) -> None:
         self._worker_id = worker_id
         self._lease_repo = lease_repo
@@ -210,19 +214,21 @@ class TaskHandler:
                 await u.events.append(event)
                 await u.commit()
 
-            # 4. 运行 AgentLoop（使用真实 TaskLoopRunner，由工厂注入）
-            loop_runner: TaskLoopRunner = self._loop_runner_factory()
-            result: LoopResult = await loop_runner.run_task(
-                task_id=task_id,
-                tenant_id=tenant_id,
-                session_id=task.session_id,
-                input_message=task.input_message,
-                cancel_event=cancel_event,
-                lease_check=lambda: self._lease_repo.assert_current(lease),
-                lease_worker_id=lease.worker_id,
-                fencing_token=lease.fencing_token,
-                attachments=_decode_inline_attachments(message.payload),
-                principal_scopes=_decode_principal_scopes(message.payload),
+            # 4. 运行持久化 AgentLoop，由工厂注入生产实现
+            agent_loop: PersistentAgentLoop = self._loop_runner_factory()
+            result: PersistentLoopResult = await agent_loop.run(
+                PersistentLoopRequest(
+                    task_id=task_id,
+                    tenant_id=tenant_id,
+                    session_id=task.session_id,
+                    input_message=task.input_message,
+                    cancel_event=cancel_event,
+                    lease_check=lambda: self._lease_repo.assert_current(lease),
+                    lease_worker_id=lease.worker_id,
+                    fencing_token=lease.fencing_token,
+                    attachments=_decode_inline_attachments(message.payload),
+                    principal_scopes=_decode_principal_scopes(message.payload),
+                )
             )
 
             # Agent Loop can return a structured dependency failure without raising.

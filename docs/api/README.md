@@ -72,7 +72,7 @@ Prometheus 文本格式指标，无需认证（部署时必须由网络层限制
 
 ## AgentRun 接口
 
-AgentRun 是运行记录（一次 Agent 执行），不是可配置的 Agent 实体。`agent_id` 只是一个标识字符串——由 TaskLoopRunner 执行的会话固定写 `generic-agent`，该接口用于底层排障与直接驱动 Runtime。
+AgentRun 是运行记录（一次 Agent 执行），不是可配置的 Agent 实体。`agent_id` 只是一个标识字符串——由 PersistentAgentLoop 执行的会话固定写 `generic-agent`，该接口用于底层排障与直接驱动 Runtime。
 
 ### POST /v1/runs — 创建 AgentRun
 

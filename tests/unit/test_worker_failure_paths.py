@@ -11,7 +11,12 @@ from agentos.domain.event import AgentEvent
 from agentos.domain.operation import Operation, OperationStatus
 from agentos.domain.session import Session, SessionStatus
 from agentos.domain.task import RecoveryClaim, Task, TaskStatus
-from agentos.runtime.task_loop_runner import LoopResult, TaskLoopRunner, _LoopCancelled
+from agentos.runtime.persistent_agent_loop import (
+    PersistentLoopRequest,
+    PersistentLoopResult,
+    PersistentAgentLoop,
+    _LoopCancelled,
+)
 from agentos.worker.handlers import TaskHandler
 from agentos.worker.lease import Lease, LeaseExpiredError
 from agentos.worker.message import TaskMessage
@@ -42,7 +47,7 @@ def _new_runner(
     model_gateway: Any,
     tool_executor: Any,
 ) -> Any:
-    return cast(Any, TaskLoopRunner)(
+    return cast(Any, PersistentAgentLoop)(
         uow_factory=uow_factory,
         model_gateway=model_gateway,
         tool_executor=tool_executor,
@@ -62,7 +67,7 @@ def test_settings_snapshot_prefers_injected_file_default() -> None:
     )
     runner = cast(
         Any,
-        TaskLoopRunner(
+        PersistentAgentLoop(
             uow_factory=object(),
             model_gateway=object(),
             tool_executor=object(),
@@ -172,6 +177,7 @@ class _HandlerUow:
         self.events = events or _Events()
         self.outbox = _Outbox()
         self.recover_result = recover_result
+        self.lease_error: Exception | None = None
         self.committed = False
 
     async def __aenter__(self) -> _HandlerUow:
@@ -180,13 +186,24 @@ class _HandlerUow:
     async def __aexit__(self, *_: object) -> None:
         return None
 
+    async def lock_task_lease(
+        self,
+        *,
+        task_id: uuid.UUID,
+        worker_id: str,
+        fencing_token: int,
+    ) -> bool:
+        if self.lease_error is not None:
+            raise self.lease_error
+        return True
+
     async def commit(self) -> None:
         self.committed = True
 
 
 class _RunnerStub:
-    async def run_task(self, **_: object) -> LoopResult:
-        return LoopResult(final_output="", steps_executed=0, finish_reason="cancelled")
+    async def run(self, request: PersistentLoopRequest) -> PersistentLoopResult:
+        return PersistentLoopResult(final_output="", steps_executed=0, finish_reason="cancelled")
 
 
 def _new_task() -> tuple[Session, Task]:
@@ -235,6 +252,7 @@ async def test_mark_failed_propagates_event_store_failure() -> None:
 async def test_mark_cancelled_rejects_stale_fencing_token() -> None:
     session, task = _new_task()
     uow = _HandlerUow(session, task)
+    uow.lease_error = LeaseExpiredError("stale lease")
     handler = _new_handler(
         worker_id="worker",
         lease_repo=_LeaseRepository(error=LeaseExpiredError("stale lease")),

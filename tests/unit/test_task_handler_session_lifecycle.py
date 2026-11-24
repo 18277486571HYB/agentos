@@ -8,7 +8,7 @@ import pytest
 from agentos.domain.event import AgentEvent
 from agentos.domain.session import Session, SessionStatus
 from agentos.domain.task import Task, TaskStatus
-from agentos.runtime.task_loop_runner import LoopResult
+from agentos.runtime.persistent_agent_loop import PersistentLoopRequest, PersistentLoopResult
 from agentos.worker.handlers import TaskHandler
 from agentos.worker.lease import Lease
 from agentos.worker.message import TaskMessage
@@ -48,6 +48,15 @@ class _MemoryUnitOfWork:
 
     async def __aexit__(self, *_: object) -> None:
         return None
+
+    async def lock_task_lease(
+        self,
+        *,
+        task_id: uuid.UUID,
+        worker_id: str,
+        fencing_token: int,
+    ) -> bool:
+        return True
 
     async def commit(self) -> None:
         return None
@@ -126,8 +135,8 @@ class _MemoryLeaseRepository:
 
 
 class _SuccessfulRunner:
-    async def run_task(self, **_: object) -> LoopResult:
-        return LoopResult(
+    async def run(self, request: PersistentLoopRequest) -> PersistentLoopResult:
+        return PersistentLoopResult(
             final_output="真实路径测试输出",
             steps_executed=1,
             finish_reason="stop",

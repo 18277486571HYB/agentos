@@ -23,7 +23,7 @@ AgentOS 是面向商业化 Agent 产品的 Python Agent 运行时与编排底座
 | 3 | 领域模型、状态机、事件与错误契约 |
 | 4 | PostgreSQL、事务、事件存储与幂等操作账本 |
 | 6（已完成） | Queue、Worker、Lease、Fencing、Outbox Relay、RecoveryScanner |
-| 7（已完成） | Model Gateway、ContextEngine、TaskLoopRunner（完整 Agent Loop）|
+| 7（已完成） | Model Gateway、ContextEngine、PersistentAgentLoop（完整 Agent Loop）|
 | 8（已完成） | Tool 领域模型、ExecutionCapability、GrpcChannelManager、ToolRegistryService |
 | 9（已完成） | Plugin/Skill 领域模型、PolicyEngine、QuotaService、UsageLedger、TenantManager、SecretRef |
 

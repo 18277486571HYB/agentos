@@ -1,6 +1,6 @@
 """Session ``runtime_policy`` 到 ``LoopConfig`` 的唯一解析入口。
 
-三个调用方（Worker 的 TaskLoopRunner、本地 Console、Session 创建/更新时的
+三个调用方（Worker 的 PersistentAgentLoop、本地 Console、Session 创建/更新时的
 校验）必须用同一套规则解释同一份配置：否则一份 Session 在 API 侧校验通过、
 到 Worker 里才发现非法，任务会以泛化「执行异常」失败。
 

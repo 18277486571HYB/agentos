@@ -14,7 +14,7 @@ import pytest
 from agentos.domain.event import AgentEvent, EventType
 from agentos.domain.loop import ModelResponse, ToolCall
 from agentos.domain.run import AgentStep
-from agentos.runtime.task_loop_runner import TaskLoopRunner
+from agentos.runtime.persistent_agent_loop import PersistentAgentLoop
 
 
 class _Sessions:
@@ -62,7 +62,7 @@ class _Uow:
 @pytest.mark.asyncio
 async def test_model_response_event_carries_tool_call_name_and_arguments() -> None:
     uow = _Uow()
-    runner = TaskLoopRunner(
+    runner = PersistentAgentLoop(
         uow_factory=lambda: uow,
         model_gateway=object(),
         tool_executor=object(),

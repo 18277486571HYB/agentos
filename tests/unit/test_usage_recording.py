@@ -9,7 +9,7 @@ from agentos.domain.event import AgentEvent
 from agentos.domain.loop import ModelResponse, ToolCall, UsageMetrics, UsageOperation
 from agentos.domain.run import AgentStep
 from agentos.domain.usage import UsageCategory, UsageRecord
-from agentos.runtime.task_loop_runner import TaskLoopRunner
+from agentos.runtime.persistent_agent_loop import PersistentAgentLoop
 
 
 class _Sessions:
@@ -73,7 +73,7 @@ class _Uow:
 @pytest.mark.asyncio
 async def test_persist_step_writes_provider_token_usage_in_same_transaction() -> None:
     uow = _Uow()
-    runner = TaskLoopRunner(
+    runner = PersistentAgentLoop(
         uow_factory=lambda: uow,
         model_gateway=object(),
         tool_executor=object(),

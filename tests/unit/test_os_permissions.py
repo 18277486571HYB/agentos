@@ -155,14 +155,14 @@ def _runner(uow: _FakeUow) -> SimpleNamespace:
 
 @pytest.mark.asyncio
 async def test_runtime_gate_drops_tools_revoked_after_session_creation() -> None:
-    from agentos.runtime.task_loop_runner import TaskLoopRunner
+    from agentos.runtime.persistent_agent_loop import PersistentAgentLoop
 
     uow = _FakeUow(
         allowed={"log.read"},
         tools=[_tool("log.read"), _tool("log.purge"), _tool("log.rotate", status_active=False)],
     )
     fake_self = _runner(uow)
-    definitions = await TaskLoopRunner._load_tool_definitions(
+    definitions = await PersistentAgentLoop._load_tool_definitions(
         fake_self, tenant_id="t1", user_id="u1", tool_names=["log.read", "log.purge", "log.rotate"]
     )
     assert [d.name for d in definitions] == ["log.read"]
@@ -171,11 +171,11 @@ async def test_runtime_gate_drops_tools_revoked_after_session_creation() -> None
 
 @pytest.mark.asyncio
 async def test_runtime_gate_returns_empty_without_touching_db() -> None:
-    from agentos.runtime.task_loop_runner import TaskLoopRunner
+    from agentos.runtime.persistent_agent_loop import PersistentAgentLoop
 
     uow = _FakeUow(allowed={"log.read"})
     fake_self = _runner(uow)
-    definitions = await TaskLoopRunner._load_tool_definitions(
+    definitions = await PersistentAgentLoop._load_tool_definitions(
         fake_self, tenant_id="t1", user_id="u1", tool_names=[]
     )
     assert definitions == []

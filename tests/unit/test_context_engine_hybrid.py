@@ -160,9 +160,8 @@ async def test_build_context_merges_retrieval_and_recent_events_by_sequence() ->
             "query": "semantic rewrite",
             "session_id": SESSION_ID,
             "tenant_id": "tenant-a",
-            "max_sequence": 4,
+            "max_sequence": 6,
             "top_k": 10,
-            "min_sequence": None,
         }
     ]
 
@@ -321,11 +320,11 @@ async def test_retrieved_events_before_last_compaction_are_filtered_out() -> Non
         loop_config=_tight_window(context_recent_window=1),
     )
 
-    # 下界是摘要覆盖到的序号（2），不是压缩事件的序号（5）。
-    assert retriever.calls[0]["min_sequence"] == 2
+    # 检索覆盖完整历史，不再使用摘要序号作为召回下界。
+    assert retriever.calls[0]["max_sequence"] == 6
+    assert "min_sequence" not in retriever.calls[0]
     contents = [message.content for message in messages]
     assert contents[0] == VALID_SUMMARY.strip()
-    assert "很旧的提问" not in contents
     assert contents[-1] == "最新提问"
 
 

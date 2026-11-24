@@ -13,8 +13,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Generic, TypeVar
+
+RequestT = TypeVar("RequestT")
+ResultT = TypeVar("ResultT")
 
 from agentos.application.ports.model_provider import ModelProviderError, ModelProviderPort
 from agentos.application.ports.tool_executor import (
@@ -29,8 +33,8 @@ LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
-class LoopResult:
-    """AgentLoop 完整执行结果。
+class InMemoryLoopResult:
+    """纯内存 Agent Loop 的执行结果。
 
     final_output：最终助手回复内容（Loop 正常完成时）。
     steps_executed：实际执行的步骤数量。
@@ -46,16 +50,17 @@ class LoopResult:
     final_context: AgentContext
 
 
-class AgentLoop:
-    """驱动单次 AgentRun 的推理-工具-推理主循环。
+class AgentLoop(ABC, Generic[RequestT, ResultT]):
+    """Agent Loop 的顶级执行契约。"""
 
-    使用方式：
-        loop = AgentLoop(model_provider=..., tool_executor=...)
-        result = await loop.run(context=ctx)
+    @abstractmethod
+    async def run(self, request: RequestT) -> ResultT:
+        """执行一次 Agent 生命周期并返回结果。"""
+        raise NotImplementedError
 
-    Loop 不持有任何持久化状态，所有副作用（AgentStep 的 CRUD）
-    由 RunLoopUseCase 在调用 loop.run() 前后负责。
-    """
+
+class InMemoryAgentLoop(AgentLoop[AgentContext, InMemoryLoopResult]):
+    """在内存上下文中执行模型-工具循环，不负责持久化。"""
 
     def __init__(
         self,
@@ -65,7 +70,7 @@ class AgentLoop:
         self._model = model_provider
         self._tools = tool_executor
 
-    async def run(self, context: AgentContext) -> LoopResult:
+    async def run(self, context: AgentContext) -> InMemoryLoopResult:
         """执行完整 Loop，直到模型返回 stop、达到 max_steps 或发生不可恢复错误。"""
         ctx = context
         steps_executed = 0
@@ -97,7 +102,7 @@ class AgentLoop:
                     "模型推理失败，Loop 终止",
                     extra={"run_id": str(ctx.run_id), "error": str(exc)},
                 )
-                return LoopResult(
+                return InMemoryLoopResult(
                     final_output=final_output,
                     steps_executed=steps_executed,
                     finish_reason="error",
@@ -121,7 +126,7 @@ class AgentLoop:
                     },
                 )
                 ctx = ctx.advance_step()
-                return LoopResult(
+                return InMemoryLoopResult(
                     final_output=final_output,
                     steps_executed=steps_executed,
                     finish_reason="stop",
@@ -164,7 +169,7 @@ class AgentLoop:
                 "steps_executed": steps_executed,
             },
         )
-        return LoopResult(
+        return InMemoryLoopResult(
             final_output=final_output,
             steps_executed=steps_executed,
             finish_reason="max_steps",

@@ -34,7 +34,7 @@ from agentos.interface.routes.sessions import (
     _attachment_extension,
     _build_inline_attachments,
 )
-from agentos.runtime.task_loop_runner import TaskLoopRunner, _with_attachment_note
+from agentos.runtime.persistent_agent_loop import PersistentAgentLoop, _with_attachment_note
 
 # ── 最小桩：只实现被测函数用到的能力 ──────────────────────────────────────
 
@@ -385,7 +385,7 @@ def test_attachment_note_lists_every_attachment() -> None:
     attachments = [_doc("id-a", "a.md"), _doc("id-b", "b.md"), _doc("id-c", "c.md")]
     snapshot = SimpleNamespace(max_bytes=1024, allowed_extensions=None, native_images_enabled=True)
 
-    note = TaskLoopRunner._attachment_note(attachments, snapshot)
+    note = PersistentAgentLoop._attachment_note(attachments, snapshot)
 
     assert note is not None
     for attachment in attachments:
