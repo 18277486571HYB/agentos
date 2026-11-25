@@ -907,6 +907,13 @@ my-plugin.zip
 - 发现结果记录在 `plugin.metadata.discovered_tools`，卸载时据此下线对应工具；
 - 需要鉴权的 MCP 服务端可在插件 `metadata.mcp_headers` 里配置静态请求头，它会随工具写入 `tool_registry` 并在执行时带上。建议只放低权限令牌。
 
+**会话复用**：Worker 内持有进程级 `McpConnectionPool`，按 `(endpoint, mcp_headers)` 复用已握手的 MCP 会话。不复用时一次 `tools/call` 要发四个 HTTP 请求（`initialize` / `notifications/initialized` / 调用本身 / SDK 校验 `outputSchema` 补发的 `tools/list`）；复用后稳态每次调用只发一个 `tools/call`。隔离与边界：
+
+- 不同租户或不同凭据各自建连，不共享会话；
+- 池容量默认 64 条，超出直接报错而不是无限建连；
+- 空闲 120 秒且无人使用的会话关闭，下次调用重新握手；
+- 连接中断的会话在下一次调用时就地替换，只影响自己的 key，其它租户调用不受影响。
+
 `AGENTOS_PLUGIN_REQUIRE_REVIEW=true` 时走四眼原则：上传只写 `pending_review`，必须由管理员调用 `POST /v1/plugins/{id}/approve` 才能安装。上传者身份记入 `signed_by` 与 metadata 的 `uploaded_by`，审批人记入服务日志，便于审计「谁上传、谁批准」。
 
 ### 内置只读插件 `com.chatmov.builtin.admin`（0.19.0 新增）
@@ -1334,3 +1341,4 @@ AgentOS 自己的权限管理，与 chat-auth 的业务授权无关：chat-auth 
 | 0.33.0 | 2026-11-01 | **详情页按请求统计工具**。`GET /v1/admin/events/{id}` 新增 `task_tools`（本次请求里每个工具各被调用的次数、成功/失败/未知）与 `task_tool_total`，数据来自同一会话事件，不额外查库；顶部聚合面板与控制台页面同时收敛，工具统计改为「点开某条日志看本次请求」 |
 | 0.34.0 | 2026-11-01 | **商业化三项补齐**。① 插件生产级治理：上传/安装校验 `entry_endpoint` scheme 白名单（`inprocess` 仅平台租户）、拒绝本机/私网/元数据地址（可用 `AGENTOS_PLUGIN_ENDPOINT_ALLOWLIST` 放行）、声明上限（工具 64 / schema 32 KiB / scopes 64 等）、安装前重算 `manifest_hash` 防篡改；新增 `POST /v1/plugins/{id}/approve` 与 `AGENTOS_PLUGIN_REQUIRE_REVIEW` 审核流，上传者写入 `signed_by` / `uploaded_by`。② 运行参数与批量输入商业级上限：`runtime_policy` 的步数、单步 tokens、工具超时、上下文窗口/摘要/检索参数都有领域层上限（越界 422），Session 的 `instructions` / `title` / `tool_names` 与任务分页参数同样受限。③ 套餐配额闭环：新增 `GET /v1/usage/quota`；`quota.token_limit_per_hour` / `quota.tool_calls_limit_per_hour` / `quota.max_inflight_tasks` 三个租户设置键（0 表示不限制），超限提交返回 429 + `Retry-After`；在途任务数直接统计 `tasks` 表未结束任务，跨副本一致，不使用进程内信号量 |
 | 0.35.0 | 2026-11-24 | **外部插件改用 MCP 协议**（破坏性变更）。删除自研 capability gRPC 执行链（`GrpcToolWorkerExecutor` / `GrpcChannelManager` / `ExecutionCapability` / `AGENTOS_CAPABILITY_SIGNING_SECRET`），外部插件的 `entry_endpoint` 改为 **MCP Streamable HTTP 地址**（`http(s)://`），Worker 用标准 MCP 客户端完成 `initialize` → `tools/call`。插件安装时连服务端 `tools/list` 拉取真实工具定义写入 `tool_registry`，manifest 无需再声明工具；发现结果记录在 `plugin.metadata.discovered_tools`，卸载据此下线工具。需要鉴权的服务端可配置 `metadata.mcp_headers`。scheme 白名单收敛为 `inprocess://` / `http(s)://`；`inprocess://` 内置工具与全部授权闸门不变 |
+| 0.36.0 | 2026-11-25 | **MCP 会话连接池**。Worker 内新增进程级 `McpConnectionPool`，按 `(endpoint, mcp_headers)` 复用已握手的会话：无池时一次 `tools/call` 产生四个 HTTP 请求（`initialize` / `notifications/initialized` / 调用 / SDK 校验 `outputSchema` 补发的 `tools/list`），复用后稳态只发一个。默认 64 条上限，空闲 120 秒回收，断连会话在下一次调用就地替换；不同凭据不共享会话。插件安装时的 `tools/list` 发现也可复用同一池 |
