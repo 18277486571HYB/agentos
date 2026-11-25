@@ -5,10 +5,9 @@
 - ``inprocess://xxx`` → 进程内内置工具，委托 ``InProcessToolExecutor``；
 - ``http://`` / ``https://`` → 第三方 MCP 服务端，按 MCP Streamable HTTP 协议调用。
 
-一次工具调用建立一次 MCP 会话：``initialize`` → ``tools/call`` → 关闭。
-会话不跨调用复用，因为 MCP 会话状态与租户、超时生命周期绑定，复用会让一个
-租户的连接故障影响其他租户；建立会话的成本主要由本地 HTTP/2 连接决定，
-相对模型推理耗时可以忽略。
+外部调用优先走 ``McpConnectionPool``：会话按 ``(endpoint, headers)`` 复用，
+稳态下每次 ``tools/call`` 只产生一个 HTTP 请求。未注入连接池时退化为
+“一次调用一个会话”，供单测和一次性脚本使用。
 
 ``McpToolLister`` 用于插件安装时拉取服务端的 ``tools/list``，把它写入
 ``tool_registry``，避免 manifest 手写工具定义与真实服务漂移。
@@ -23,14 +22,17 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
-import httpx
-
 from agentos.application.ports.tool_executor import (
     ToolExecutorError,
     ToolTimeoutError,
 )
 from agentos.domain.inline_attachment import InlineAttachment
 from agentos.domain.loop import ToolCall, ToolResult
+from agentos.infrastructure.mcp.pool import (
+    McpConnectionPool,
+    endpoint_url,
+    open_http_client,
+)
 from agentos.infrastructure.tools.inprocess_executor import (
     InProcessToolExecutor,
     is_inprocess,
@@ -41,47 +43,9 @@ LOGGER = logging.getLogger(__name__)
 # 工具元数据里可选的 MCP 请求头，用于传给需要鉴权的第三方 MCP 服务端。
 # 建议只放低权限令牌；该值随工具定义进入 tool_registry，不做加密存储。
 _HEADERS_METADATA_KEY = "mcp_headers"
-_DEFAULT_HTTP_TIMEOUT = 30.0
 
 
-@asynccontextmanager
-async def _http_client(
-    headers: dict[str, str] | None,
-    factory: Any = None,
-) -> AsyncIterator[httpx.AsyncClient | None]:
-    """提供一次 MCP 会话使用的 HTTP 客户端。
-
-    没有自定义头也没有测试工厂时返回 None，让 MCP SDK 用它自带的默认客户端
-    （含推荐超时与重定向策略）；否则创建客户端并在退出时关闭。
-    """
-    if factory is not None:
-        client = factory()
-    elif headers:
-        client = httpx.AsyncClient(
-            headers=headers,
-            timeout=httpx.Timeout(_DEFAULT_HTTP_TIMEOUT, read=_DEFAULT_HTTP_TIMEOUT * 10),
-            follow_redirects=False,
-        )
-    else:
-        yield None
-        return
-    try:
-        yield client
-    finally:
-        await client.aclose()
-
-
-def _endpoint_url(endpoint: str) -> str:
-    """把插件端点规范成 MCP 客户端可用的 URL。"""
-    value = (endpoint or "").strip()
-    if not value.startswith(("http://", "https://")):
-        raise ToolExecutorError(
-            f"不支持的插件端点 {value!r}：外部插件必须是 MCP Streamable HTTP 地址"
-        )
-    return value
-
-
-def _headers_from_metadata(metadata: dict[str, Any] | None) -> dict[str, str] | None:
+def headers_from_metadata(metadata: dict[str, Any] | None) -> dict[str, str] | None:
     """从工具元数据取出静态请求头；结构非法时忽略，不让调用因此失败。"""
     if not metadata:
         return None
@@ -109,17 +73,21 @@ def _result_text(result: Any) -> str:
 class McpToolExecutor:
     """按端点分派：内置工具走进程内，外部插件走 MCP Streamable HTTP。
 
+    ``pool`` 提供会话复用（生产环境由 Worker 装配并在退出时关闭）；
+    为 None 时每次调用建立独立会话，用于单测与一次性脚本。
     ``client_factory`` 是 MCP SDK 暴露的 HTTP 客户端扩展点，仅用于测试替换
-    传输层（例如把请求路由到进程内的 ASGI MCP 服务端）；生产环境保持 None。
+    传输层（例如把请求路由到进程内的 ASGI MCP 服务端）。
     """
 
     def __init__(
         self,
         inprocess_executor: InProcessToolExecutor | None = None,
         *,
+        pool: McpConnectionPool | None = None,
         client_factory: Any = None,
     ) -> None:
         self._inprocess_executor = inprocess_executor
+        self._pool = pool
         self._client_factory = client_factory
 
     def _default_inprocess_executor(self) -> InProcessToolExecutor:
@@ -162,7 +130,7 @@ class McpToolExecutor:
             arguments=dict(call.args or {}),
             endpoint=endpoint,
             timeout_seconds=timeout_seconds,
-            headers=_headers_from_metadata(metadata),
+            headers=headers_from_metadata(metadata),
         )
         text = _result_text(result)
         if getattr(result, "isError", False):
@@ -182,29 +150,13 @@ class McpToolExecutor:
         timeout_seconds: float,
         headers: dict[str, str] | None,
     ) -> Any:
-        """建立一次 MCP 会话并调用 tools/call。"""
-        url = _endpoint_url(endpoint)
+        """调用 tools/call；优先复用连接池里的会话。"""
+        url = endpoint_url(endpoint)
         try:
-            from mcp import ClientSession
-            from mcp.client.streamable_http import streamable_http_client
-        except ImportError as exc:
-            raise ToolExecutorError(
-                "mcp 客户端未安装，无法调用外部工具插件（pip install -e .[mcp]）"
-            ) from exc
-
-        async def _invoke() -> Any:
-            async with _http_client(headers, self._client_factory) as client:
-                async with streamable_http_client(url, http_client=client) as (
-                    read_stream,
-                    write_stream,
-                    _,
-                ):
-                    async with ClientSession(read_stream, write_stream) as session:
-                        await session.initialize()
-                        return await session.call_tool(tool_name, arguments)
-
-        try:
-            return await asyncio.wait_for(_invoke(), timeout=timeout_seconds)
+            return await asyncio.wait_for(
+                self._invoke(url, tool_name, arguments, headers),
+                timeout=timeout_seconds,
+            )
         except TimeoutError as exc:
             raise ToolTimeoutError(
                 f"MCP 工具 {tool_name!r} 调用超时（{timeout_seconds}s）"
@@ -219,13 +171,59 @@ class McpToolExecutor:
             )
             raise ToolExecutorError(f"MCP 工具 {tool_name!r} 执行失败：{exc}") from exc
 
+    async def _invoke(
+        self,
+        url: str,
+        tool_name: str,
+        arguments: dict[str, Any],
+        headers: dict[str, str] | None,
+    ) -> Any:
+        if self._pool is not None:
+            async with self._pool.session(url, headers) as session:
+                return await session.call_tool(tool_name, arguments)
+        async with self._ephemeral_session(url, headers) as session:
+            return await session.call_tool(tool_name, arguments)
+
+    @asynccontextmanager
+    async def _ephemeral_session(
+        self, url: str, headers: dict[str, str] | None
+    ) -> AsyncIterator[Any]:
+        """没有连接池时的降级路径：一次调用一个会话。"""
+        try:
+            from mcp import ClientSession
+            from mcp.client.streamable_http import streamable_http_client
+        except ImportError as exc:
+            raise ToolExecutorError(
+                "mcp 客户端未安装，无法调用外部工具插件（pip install -e .[mcp]）"
+            ) from exc
+
+        async with open_http_client(headers, self._client_factory) as client:
+            async with streamable_http_client(url, http_client=client) as (
+                read_stream,
+                write_stream,
+                _,
+            ):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+                    yield session
+
 
 class McpToolLister:
-    """插件安装时拉取 MCP 服务端的工具清单。"""
+    """插件安装时拉取 MCP 服务端的工具清单。
 
-    def __init__(self, *, timeout_seconds: float = 30.0, client_factory: Any = None) -> None:
+    ``pool`` 非空时复用池内会话；否则建立一次性会话（安装是低频操作）。
+    """
+
+    def __init__(
+        self,
+        *,
+        timeout_seconds: float = 30.0,
+        client_factory: Any = None,
+        pool: McpConnectionPool | None = None,
+    ) -> None:
         self._timeout_seconds = timeout_seconds
         self._client_factory = client_factory
+        self._pool = pool
 
     async def list_tools(
         self,
@@ -234,28 +232,11 @@ class McpToolLister:
         headers: dict[str, str] | None = None,
     ) -> list[dict[str, Any]]:
         """返回 ``tools/list`` 声明的工具定义（name / description / input_schema）。"""
-        url = _endpoint_url(endpoint)
+        url = endpoint_url(endpoint)
         try:
-            from mcp import ClientSession
-            from mcp.client.streamable_http import streamable_http_client
-        except ImportError as exc:
-            raise ToolExecutorError(
-                "mcp 客户端未安装，无法拉取插件工具清单（pip install -e .[mcp]）"
-            ) from exc
-
-        async def _fetch() -> Any:
-            async with _http_client(headers, self._client_factory) as client:
-                async with streamable_http_client(url, http_client=client) as (
-                    read_stream,
-                    write_stream,
-                    _,
-                ):
-                    async with ClientSession(read_stream, write_stream) as session:
-                        await session.initialize()
-                        return await session.list_tools()
-
-        try:
-            listed = await asyncio.wait_for(_fetch(), timeout=self._timeout_seconds)
+            listed = await asyncio.wait_for(
+                self._fetch(url, headers), timeout=self._timeout_seconds
+            )
         except TimeoutError as exc:
             raise ToolExecutorError(f"MCP 服务端 {url} 的 tools/list 超时") from exc
         except ToolExecutorError:
@@ -276,3 +257,33 @@ class McpToolLister:
                 }
             )
         return definitions
+
+    async def _fetch(self, url: str, headers: dict[str, str] | None) -> Any:
+        if self._pool is not None:
+            async with self._pool.session(url, headers) as session:
+                return await session.list_tools()
+
+        async with self._ephemeral_listing(url, headers) as session:
+            return await session.list_tools()
+
+    @asynccontextmanager
+    async def _ephemeral_listing(
+        self, url: str, headers: dict[str, str] | None
+    ) -> AsyncIterator[Any]:
+        try:
+            from mcp import ClientSession
+            from mcp.client.streamable_http import streamable_http_client
+        except ImportError as exc:
+            raise ToolExecutorError(
+                "mcp 客户端未安装，无法拉取插件工具清单（pip install -e .[mcp]）"
+            ) from exc
+
+        async with open_http_client(headers, self._client_factory) as client:
+            async with streamable_http_client(url, http_client=client) as (
+                read_stream,
+                write_stream,
+                _,
+            ):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+                    yield session

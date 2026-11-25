@@ -385,7 +385,7 @@ async def run_worker(config: AppConfig) -> None:
                     task.cancel()
                 await asyncio.gather(*background_tasks, return_exceptions=True)
 
-        # 外部客户端关闭顺序：ES → HTTP → gRPC → RabbitMQ → PostgreSQL。
+        # 外部客户端关闭顺序：ES → HTTP → MCP 连接池 → RabbitMQ → PostgreSQL。
         if es_client is not None:
             try:
                 await es_client.close()
@@ -396,6 +396,11 @@ async def run_worker(config: AppConfig) -> None:
                 await http_client.aclose()
             except Exception:
                 LOGGER.exception("关闭 HTTP 客户端失败")
+        if _mcp_pool is not None:
+            try:
+                await _mcp_pool.close()
+            except Exception:
+                LOGGER.exception("关闭 MCP 连接池失败")
         if queue_producer is not None:
             try:
                 await queue_producer.shutdown()
@@ -551,9 +556,11 @@ def _build_tool_executor(
     统一走 RuntimeToolExecutor：
       - 内置工具（inprocess://）→ InProcessToolExecutor（进程内）
       - 外部插件（http:// / https://）→ McpToolExecutor（MCP Streamable HTTP）
+    外部插件的会话由进程级 ``McpConnectionPool`` 复用，退出时统一关闭；
     mcp 依赖缺失时不阻断启动，仅在真正调用外部插件时由执行器报出明确错误。
     """
     from agentos.application.runtime_tool_executor import RuntimeToolExecutor
+    from agentos.infrastructure.mcp.pool import McpConnectionPool
     from agentos.infrastructure.mcp.tool_executor import McpToolExecutor
     from agentos.infrastructure.tools.admin_tools import (
         set_uow_factory as set_admin_uow_factory,
@@ -589,7 +596,11 @@ def _build_tool_executor(
         InlineAttachmentResolverFactory(),
         artifact_sink_factory=sink_factory,
     )
-    endpoint_executor = McpToolExecutor(inprocess_executor=inprocess_executor)
+    global _mcp_pool
+    _mcp_pool = McpConnectionPool()
+    endpoint_executor = McpToolExecutor(
+        inprocess_executor=inprocess_executor, pool=_mcp_pool
+    )
     # 策略检查与配额：策略引擎判定工具可用性 / 配额；配额限额来自租户设置，
     # 未配置时为 0（不限制）。配置后才真正阻断超额调用。
     from agentos.application.policy_engine import PolicyEngine
@@ -604,6 +615,10 @@ def _build_tool_executor(
             limits_resolver=quota_limits_resolver,
         ),
     )
+
+
+# 进程级 MCP 连接池：Worker 退出时由 run_worker 统一关闭。
+_mcp_pool: Any = None
 
 
 def _build_context_adapters(
