@@ -50,6 +50,12 @@ from agentos.domain.runtime_policy import parse_runtime_policy
 from agentos.domain.usage import UsageCategory, UsageRecord
 from agentos.runtime.context import AgentContext
 from agentos.runtime.loop import AgentLoop
+from agentos.runtime.tool_search import (
+    TOOL_SEARCH_NAME,
+    fit_within_budget,
+    format_results,
+    search_definition,
+)
 
 if TYPE_CHECKING:
     from agentos.application.context_engine import ContextEngine as AppContextEngine
@@ -403,6 +409,9 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         execution_error: BaseException | None = None
         tool_diagnostics = ToolLoopDiagnostics()
         repeat_detected = False
+        # 检索命中的工具名。初始为 None：只有真的触发预算截断时才从事件流重建，
+        # 未超预算的会话不为这个特性多付一次历史读取。
+        discovered_tools: set[str] | None = None
 
         # 原生图片通道：首轮把图片附件随用户消息发给模型；若模型以「请求形态错」
         # 拒绝（4xx），去掉图片重试一次，并把原因回喂模型，让它改用 document 工具。
@@ -461,18 +470,39 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 # 加载本次通用 Agent 配置允许的工具 schema，注入给模型。
                 # 每轮都按当前授权状态重新过滤（闸门 2）：会话创建后被撤销的
                 # 工具在下一轮就不再注入，无需重建会话。
-                tools = await self._load_tool_definitions(
+                tools, truncated = await self._load_tool_definitions(
                     tenant_id=tenant_id,
                     user_id=session_user_id,
                     tool_names=list(agent_config.get("tool_names", [])),
+                    discovered=discovered_tools or (),
+                    budget_bytes=loop_config.tool_injection_budget_bytes,
                 )
+                if truncated and discovered_tools is None:
+                    # 首次触发检索模式：Worker 崩溃重放时，上一轮检索到的工具
+                    # 只剩事件流里的记录，据此重建。重建为空（本会话从未检索过）
+                    # 时沿用第一次的注入结果，不再多查一次注册表。
+                    rebuilt = await self._load_discovered_tool_names(
+                        session_id=session_id, tenant_id=tenant_id
+                    )
+                    if rebuilt:
+                        discovered_tools = rebuilt
+                        tools, _ = await self._load_tool_definitions(
+                            tenant_id=tenant_id,
+                            user_id=session_user_id,
+                            tool_names=list(agent_config.get("tool_names", [])),
+                            discovered=discovered_tools,
+                            budget_bytes=loop_config.tool_injection_budget_bytes,
+                        )
+                    else:
+                        discovered_tools = set()
+                injected_tool_names = frozenset(d.name for d in tools)
 
                 # 如果上一轮已经把 assistant 的 tool_calls 写入事件，但 Worker 在
                 # 写 TOOL_RESULT 前崩溃，ContextEngine 会把这些调用标成 pending。
                 # 必须先补执行并持久化工具结果，再向模型发下一次请求；否则模型会
                 # 收到不完整的 assistant/tool 消息配对。
                 if ctx.pending_tool_calls:
-                    await self._execute_tools(
+                    newly_discovered = await self._execute_tools(
                         run_id=run.id,
                         session_id=session_id,
                         tenant_id=tenant_id,
@@ -493,7 +523,12 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                         principal_scopes=principal_scopes,
                         user_id=session_user_id,
                         session_tool_names=session_tool_names,
+                        injected_tool_names=injected_tool_names,
                     )
+                    if discovered_tools is None:
+                        discovered_tools = set(newly_discovered)
+                    else:
+                        discovered_tools.update(newly_discovered)
                     # 工具恢复不是一次新的模型推理，不消耗 max_steps；补完后回到
                     # 循环顶部，重新从最新事件构建完整上下文。
                     continue
@@ -648,7 +683,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 # Operation.PENDING，再做执行前授权/策略复核，最后写 SUCCESS、FAILED
                 # 或 UNKNOWN 以及 TOOL_RESULT/TOOL_ERROR 事件。执行完成后 while
                 # 继续下一轮，由模型决定重试、换工具还是直接回答用户。
-                await self._execute_tools(
+                newly_discovered = await self._execute_tools(
                     run_id=run.id,
                     session_id=session_id,
                     tenant_id=tenant_id,
@@ -668,7 +703,12 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     principal_scopes=principal_scopes,
                     user_id=session_user_id,
                     session_tool_names=session_tool_names,
+                    injected_tool_names=injected_tool_names,
                 )
+                if discovered_tools is None:
+                    discovered_tools = set(newly_discovered)
+                else:
+                    discovered_tools.update(newly_discovered)
 
             else:
                 finish_reason = "max_steps"
@@ -1270,11 +1310,14 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         principal_scopes: frozenset[str] | None = None,
         user_id: str | None = None,
         session_tool_names: Collection[str] | None = None,
-    ) -> None:
+        injected_tool_names: Collection[str] = (),
+    ) -> list[str]:
         """并发执行所有工具调用，每次调用前写 Operation PENDING，完成后更新终态。
 
         ``user_id`` 透传给执行器做授权复核；``session_tool_names`` 取自本次
         Session 配置，执行器据此拒绝不在会话范围内的工具。
+        ``injected_tool_names`` 是此刻已注入给模型的工具名，供 ``tools.search``
+        跳过重复结果；返回本次检索新命中的工具名，由调用方并入下一轮注入集合。
         """
         completed_ids = completed_tool_call_ids or set()
         skipped_ids = {call.id for call in tool_calls if call.id in completed_ids}
@@ -1302,13 +1345,16 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 principal_scopes=principal_scopes,
                 user_id=user_id,
                 session_tool_names=session_tool_names,
+                injected_tool_names=injected_tool_names,
+                search_top_k=loop_config.tool_search_top_k,
             )
             for index, tc in enumerate(tool_calls)
             if tc.id not in completed_ids
         ]
         if not tasks:
-            return
-        await asyncio.gather(*tasks)
+            return []
+        results = await asyncio.gather(*tasks)
+        return [name for names in results for name in names]
 
     async def _execute_one_tool(
         self,
@@ -1330,8 +1376,13 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         principal_scopes: frozenset[str] | None = None,
         user_id: str | None = None,
         session_tool_names: Collection[str] | None = None,
-    ) -> None:
-        """执行单个工具调用并持久化 Operation 和 TOOL_RESULT 事件。"""
+        injected_tool_names: Collection[str] = (),
+        search_top_k: int = 8,
+    ) -> list[str]:
+        """执行单个工具调用并持久化 Operation 和 TOOL_RESULT 事件。
+
+        返回本次检索新命中的工具名（非检索工具恒为空列表）。
+        """
         operation_id = str(uuid.uuid4())
 
         # 写 Operation PENDING（外部副作用意图记录）
@@ -1362,25 +1413,42 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
 
         # 执行工具（副作用已发出后更新 Operation）
         result: ToolResult | None = None
+        discovered: list[str] = []
         final_op: Operation
         cancellation_requested = False
         try:
-            result = await self._await_with_cancel(
-                self._tool_executor.execute(
-                    tool_call,
-                    tenant_id=tenant_id,
-                    run_id=str(run_id),
-                    step_id=tool_call.id,
-                    timeout_seconds=timeout_seconds,
-                    session_id=str(session_id),
-                    task_id=str(task_id),
-                    attachments=attachments,
-                    principal_scopes=principal_scopes,
-                    user_id=user_id,
-                    session_tool_names=session_tool_names,
-                ),
-                cancel_event,
-            )
+            if tool_call.tool_name == TOOL_SEARCH_NAME:
+                # 检索是 Loop 的元能力，不是租户业务工具：范围由 Loop 用与执行
+                # 闸门相同的主体授权判定，不接受模型指定的范围。
+                result, discovered = await self._await_with_cancel(
+                    self._run_tool_search(
+                        tool_call=tool_call,
+                        tenant_id=tenant_id,
+                        user_id=user_id,
+                        session_tool_names=session_tool_names,
+                        exclude=injected_tool_names,
+                        limit=search_top_k,
+                        timeout_seconds=timeout_seconds,
+                    ),
+                    cancel_event,
+                )
+            else:
+                result = await self._await_with_cancel(
+                    self._tool_executor.execute(
+                        tool_call,
+                        tenant_id=tenant_id,
+                        run_id=str(run_id),
+                        step_id=tool_call.id,
+                        timeout_seconds=timeout_seconds,
+                        session_id=str(session_id),
+                        task_id=str(task_id),
+                        attachments=attachments,
+                        principal_scopes=principal_scopes,
+                        user_id=user_id,
+                        session_tool_names=session_tool_names,
+                    ),
+                    cancel_event,
+                )
             if result is None:
                 raise ToolExecutorError("工具执行未返回结果")
             if result.is_error:
@@ -1404,6 +1472,10 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     "output": result.output,
                     "operation_id": operation_id,
                 }
+                if discovered:
+                    # 检索命中清单写进事件：Worker 崩溃重放时据此重建已发现集合，
+                    # 否则模型的 pending tool_call 会指向本轮未注入的工具。
+                    event_payload["discovered_tools"] = sorted(discovered)
         except _LoopCancelled:
             # 取消底层调用后，副作用结果仍可能未知，先写 UNKNOWN 再停止 Loop。
             cancellation_requested = True
@@ -1522,6 +1594,123 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         if cancellation_requested:
             raise _LoopCancelled
 
+        return discovered
+
+    async def _run_tool_search(
+        self,
+        *,
+        tool_call: ToolCall,
+        tenant_id: str,
+        user_id: str | None,
+        session_tool_names: Collection[str] | None,
+        exclude: Collection[str],
+        limit: int,
+        timeout_seconds: float,
+    ) -> tuple[ToolResult, list[str]]:
+        """执行一次 ``tools.search``：范围内检索并返回（结果, 新命中工具名）。
+
+        检索范围恒为「会话范围 ∧ 主体当前授权」——与执行闸门同一判据，
+        保证搜得到的工具都调得动，检索不可能扩权。范围外关键词由仓储层
+        的 ``names = ANY($2)`` 过滤兜底。
+        """
+        query = str(tool_call.args.get("query", "")).strip()
+        if not query:
+            return (
+                ToolResult(
+                    tool_call_id=tool_call.id,
+                    output="query 不能为空：用一句话描述你要做的事。",
+                    error=None,
+                ),
+                [],
+            )
+
+        # 会话范围是可检索的上限；会话未配置范围（底层排障路径）时直接拒绝，
+        # 避免退化为全表检索。
+        if session_tool_names is None or user_id is None:
+            return (
+                ToolResult(
+                    tool_call_id=tool_call.id,
+                    output="当前会话没有配置工具范围，检索不可用。",
+                    error=None,
+                ),
+                [],
+            )
+
+        scope = [name for name in session_tool_names if isinstance(name, str)]
+        if not scope:
+            return (
+                ToolResult(tool_call_id=tool_call.id, output="没有可检索的工具。", error=None),
+                [],
+            )
+
+        uow = self._uow_factory()
+        try:
+            async with uow as u:
+                allowed = await asyncio.wait_for(
+                    u.tool_auth.authorized_names(tenant_id, user_id, scope),
+                    timeout_seconds,
+                )
+                candidates = [name for name in scope if name in allowed]
+                if not candidates:
+                    return (
+                        ToolResult(
+                            tool_call_id=tool_call.id,
+                            output="没有可检索的工具。",
+                            error=None,
+                        ),
+                        [],
+                    )
+                hits = await asyncio.wait_for(
+                    u.tools.search(
+                        tenant_id,
+                        names=candidates,
+                        exclude=list(exclude),
+                        query=query,
+                        limit=limit,
+                    ),
+                    timeout_seconds,
+                )
+        except TimeoutError as exc:
+            raise ToolExecutorError(
+                f"工具 {TOOL_SEARCH_NAME!r} 执行超时（{timeout_seconds}s）"
+            ) from exc
+
+        names = [tool.name for tool in hits]
+        return (
+            ToolResult(
+                tool_call_id=tool_call.id,
+                output=format_results(hits),
+                error=None,
+            ),
+            names,
+        )
+
+    async def _load_discovered_tool_names(
+        self,
+        *,
+        session_id: uuid.UUID,
+        tenant_id: str,
+    ) -> set[str]:
+        """从事件流重建本 Session 此前检索命中的工具名。
+
+        只解析 ``tool_name == tools.search`` 的 TOOL_RESULT 事件的
+        ``discovered_tools`` 字段；该字段在检索工具的输出里同步写入，
+        不需要新的事件类型。未触发过检索的会话得到空集。
+        """
+        uow = self._uow_factory()
+        async with uow as u:
+            events = await u.events.load_session_events(session_id, tenant_id)
+        discovered: set[str] = set()
+        for event in events:
+            if event.event_type != EventType.TOOL_RESULT:
+                continue
+            if str(event.payload.get("tool_name", "")) != TOOL_SEARCH_NAME:
+                continue
+            names = event.payload.get("discovered_tools")
+            if isinstance(names, list):
+                discovered.update(str(name) for name in names if isinstance(name, str))
+        return discovered
+
     async def _finish_run(
         self,
         *,
@@ -1560,17 +1749,30 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         tenant_id: str,
         user_id: str,
         tool_names: list[str],
-    ) -> list[Any]:
-        """从工具注册表加载该用户当前可用的工具 schema，返回 ToolDefinition 列表。
+        discovered: Collection[str] = (),
+        budget_bytes: int | None = None,
+    ) -> tuple[list[Any], bool]:
+        """从注册表加载当前可用工具的定义，返回（定义列表，是否因预算截断）。
 
         两道过滤都只是跳过、不抛错，避免单个工具问题中断整个推理：
         工具不存在或非 ACTIVE 时跳过；已不在该用户授权范围内时也跳过
         （闸门 2：按当时授权状态实时过滤，撤销后下一轮即失效）。
+
+        注入受 ``tool_injection_budget_bytes`` 约束：装得下就全量注入，行为与
+        引入预算前一致；装不下时按配置顺序填满预算，并追加 ``tools.search``，
+        由模型按关键词检索其余工具。``discovered`` 是此前检索命中的工具，无论
+        预算如何都会注入——模型已经选中它们，再让它搜一遍只是浪费一步。
         """
         from agentos.runtime.model_gateway import ToolDefinition
 
         if not tool_names:
-            return []
+            return [], False
+
+        budget = (
+            budget_bytes
+            if budget_bytes is not None
+            else LoopConfig().tool_injection_budget_bytes
+        )
 
         uow = self._uow_factory()
         async with uow as u:
@@ -1578,28 +1780,40 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
             allowed = await u.tool_auth.authorized_names(tenant_id, user_id, tool_names)
 
         callable_tools = [t for t in tools if t.is_callable]
+        permitted = [t for t in callable_tools if t.name in allowed]
+        selected, truncated = fit_within_budget(permitted, budget)
+
+        if truncated:
+            chosen = {t.name for t in selected}
+            # 检索命中的工具无条件追加：它们可能正好是被预算挡在外面的那些。
+            selected = selected + [
+                t for t in permitted if t.name in discovered and t.name not in chosen
+            ]
+
         definitions = [
             ToolDefinition(
                 name=t.name,
                 description=t.description,
                 input_schema=t.schema.input_schema,
             )
-            for t in callable_tools
-            if t.name in allowed
+            for t in selected
         ]
+        if truncated:
+            definitions.append(search_definition())
 
         if len(definitions) < len(tool_names):
             injected = {d.name for d in definitions}
             missing = set(tool_names) - injected
             unauthorized = {t.name for t in callable_tools if t.name not in allowed}
             LOGGER.warning(
-                "部分工具本轮未注入",
+                "部分工具本轮未注入" if not truncated else "工具注入超出预算，改用检索",
                 extra={
                     "unavailable_tools": sorted(missing - unauthorized),
                     "unauthorized_tools": sorted(unauthorized),
+                    "search_mode": truncated,
                     "tenant_id": tenant_id,
                     "user_id": user_id,
                 },
             )
 
-        return definitions
+        return definitions, truncated

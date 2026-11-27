@@ -31,6 +31,8 @@ MAX_CONTEXT_SUMMARY_INPUT_TOKENS = 2_000_000
 MAX_CONTEXT_RETRIEVAL_TOP_K = 50
 MAX_CONTEXT_RECENT_WINDOW = 200
 MAX_REPEAT_TOOL_CALL_THRESHOLD = 50
+MAX_TOOL_INJECTION_BUDGET_BYTES = 1_048_576
+MAX_TOOL_SEARCH_TOP_K = 50
 
 
 class MessageRole(StrEnum):
@@ -273,6 +275,11 @@ class LoopConfig:
     context_retrieval_top_k: int = 10
     context_recent_window: int = 20
     repeat_tool_call_threshold: int = 3
+    # 工具定义注入预算：按序列化后的字节数计，不用字符数近似 token。
+    # 会话可用工具的总定义体积超过预算时，只注入能吃下的部分，其余由
+    # ``tools.search`` 按关键词检索后追加；未超预算时全量注入，行为不变。
+    tool_injection_budget_bytes: int = 65_536
+    tool_search_top_k: int = 8
 
     @property
     def context_input_budget_tokens(self) -> int:
@@ -426,4 +433,24 @@ class LoopConfig:
             raise ValueError(
                 "repeat_tool_call_threshold 不能超过 "
                 f"{MAX_REPEAT_TOOL_CALL_THRESHOLD}，当前值：{self.repeat_tool_call_threshold}"
+            )
+        if self.tool_injection_budget_bytes < 1:
+            raise ValueError(
+                "tool_injection_budget_bytes 必须 >= 1，"
+                f"当前值：{self.tool_injection_budget_bytes}"
+            )
+        if self.tool_injection_budget_bytes > MAX_TOOL_INJECTION_BUDGET_BYTES:
+            raise ValueError(
+                "tool_injection_budget_bytes 不能超过 "
+                f"{MAX_TOOL_INJECTION_BUDGET_BYTES}，"
+                f"当前值：{self.tool_injection_budget_bytes}"
+            )
+        if self.tool_search_top_k < 1:
+            raise ValueError(
+                f"tool_search_top_k 必须 >= 1，当前值：{self.tool_search_top_k}"
+            )
+        if self.tool_search_top_k > MAX_TOOL_SEARCH_TOP_K:
+            raise ValueError(
+                "tool_search_top_k 不能超过 "
+                f"{MAX_TOOL_SEARCH_TOP_K}，当前值：{self.tool_search_top_k}"
             )

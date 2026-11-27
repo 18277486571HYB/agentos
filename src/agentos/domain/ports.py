@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Collection
 from datetime import datetime
 from typing import Protocol, runtime_checkable
 
@@ -470,6 +470,24 @@ class ToolRepository(Protocol):
 
     async def list_by_names(self, names: list[str], tenant_id: str) -> list[Tool]:
         """批量按名称查询 ACTIVE 工具，用于推理前加载工具 schema。"""
+        ...
+
+    async def search(
+        self,
+        tenant_id: str,
+        *,
+        names: Collection[str],
+        exclude: Collection[str],
+        query: str,
+        limit: int,
+    ) -> list[Tool]:
+        """在给定工具名集合内做关键词全文检索。
+
+        ``names`` 是调用方已判定的可检索范围（会话范围 ∧ 主体授权），收窄在这里
+        是为了让「搜得到的工具」恒为「调得动的工具」的子集——检索不能扩权。
+        ``exclude`` 是已注入的工具名，避免重复返回。只做关键词匹配（全文检索 +
+        子串兜底），不做语义/向量检索。
+        """
         ...
 
     async def list(

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Collection
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,7 @@ _SQL_GET_RAW = _load_sql("tool_get_raw.sql")
 _SQL_GET_BY_NAME = _load_sql("tool_get_by_name.sql")
 _SQL_GET_ANY_BY_NAME = _load_sql("tool_get_any_by_name.sql")
 _SQL_LIST_BY_NAMES = _load_sql("tool_list_by_names.sql")
+_SQL_SEARCH = _load_sql("tool_search.sql")
 _SQL_LIST = _load_sql("tool_list.sql")
 _SQL_COUNT = _load_sql("tool_count.sql")
 _SQL_UPSERT = _load_sql("tool_upsert.sql")
@@ -154,6 +156,26 @@ class PostgresToolRepository:
 
     async def list_by_names(self, names: list[str], tenant_id: str) -> list[Tool]:
         rows = await self._conn.fetch(_SQL_LIST_BY_NAMES, names, tenant_id)
+        return [_row_to_tool(r) for r in rows]
+
+    async def search(
+        self,
+        tenant_id: str,
+        *,
+        names: Collection[str],
+        exclude: Collection[str],
+        query: str,
+        limit: int,
+    ) -> list[Tool]:
+        rows = await self._conn.fetch(
+            _SQL_SEARCH,
+            tenant_id,
+            list(names),
+            list(exclude),
+            query,
+            _like_pattern(query),
+            limit,
+        )
         return [_row_to_tool(r) for r in rows]
 
     async def list(
