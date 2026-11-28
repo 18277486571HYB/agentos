@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections.abc import Collection
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -257,15 +258,23 @@ class ContextEngine:
             return self._fallback_current_input(current_input)
 
         compaction_event, uncovered_events = self._split_at_last_compaction(all_events)
-        # 失败任务的中间步骤先剔除：它们不推进对话，却是大段检索/工具原文。
-        uncovered_events = self._drop_failed_task_steps(uncovered_events)
-        legacy_task_ids = self._legacy_task_ids(uncovered_events)
-        recent_tail, older_history_events = self._split_recent_tail(
+        # 摘要事件单独注入；最近窗口原文优先保留。其它事件仍可作为语义检索
+        # 候选，即使它们已经被摘要覆盖，检索可以补回精确事实。
+        recent_tail, _ = self._split_recent_tail(
             uncovered_events,
             loop_config.context_recent_window,
-            legacy_task_ids,
-            max_tokens=loop_config.context_recent_tokens,
+            self._legacy_task_ids(uncovered_events),
+            max_tokens=self._recent_window_budget(loop_config),
         )
+        recent_sequences = {event.sequence for event in recent_tail if event.sequence is not None}
+        retrieval_candidates = [
+            event
+            for event in all_events
+            if event.event_type != EventType.CONTEXT_COMPACTED
+            and event.sequence not in recent_sequences
+        ]
+        legacy_task_ids = self._legacy_task_ids(retrieval_candidates)
+        older_history_events = retrieval_candidates
 
         merged = await self._select_window_events(
             older_history_events=older_history_events,
@@ -279,6 +288,7 @@ class ContextEngine:
             tenant_id=tenant_id,
             query=query,
             loop_config=loop_config,
+            excluded_sequences=recent_sequences,
         )
 
         messages: list[ModelMessage] = []
@@ -377,6 +387,15 @@ class ContextEngine:
             loop_config=loop_config,
         )
 
+        summary_budget = self._summary_budget(loop_config)
+        summary_tokens = estimate_tokens(summary)
+        if summary_tokens > summary_budget:
+            raise ContextCompressionError(
+                f"历史摘要约 {summary_tokens} token，超过摘要预算 {summary_budget}",
+                stage="summary_budget",
+                attempts=attempts,
+            )
+
         # 摘要后前缀由「上一条摘要 + 这段历史」变成「新摘要」，先确认它确实
         # 把上下文压进了窗口，再落库：否则下一轮还会重复压缩同一段历史。
         projected_tokens = (
@@ -435,6 +454,7 @@ class ContextEngine:
         tenant_id: str,
         query: str,
         loop_config: LoopConfig,
+        excluded_sequences: Collection[int] = frozenset(),
     ) -> list[AgentEvent]:
         """按语义检索整个会话历史中的相关事件；检索失败时退回完整较早历史。
 
@@ -474,8 +494,21 @@ class ContextEngine:
         # 压缩摘要由 build_context 单独放在消息前缀中；检索结果不能再次带入，
         # 否则同一条 CONTEXT_COMPACTED 会占用两份上下文预算。
         retrieved = [
-            event for event in retrieved if event.event_type != EventType.CONTEXT_COMPACTED
+            event
+            for event in retrieved
+            if event.event_type != EventType.CONTEXT_COMPACTED
+            and event.sequence not in excluded_sequences
         ]
+        # 检索预算只控制最终可放入上下文的历史体积；候选召回仍由 top_k 控制。
+        retrieval_tokens = 0
+        bounded: list[AgentEvent] = []
+        for event in retrieved:
+            event_tokens = _event_tokens(event, legacy_task_ids)
+            if retrieval_tokens + event_tokens > self._retrieval_budget(loop_config):
+                break
+            bounded.append(event)
+            retrieval_tokens += event_tokens
+        retrieved = bounded
         return self._merge_events(retrieved, recent_tail)
 
     async def _summarize(
@@ -750,6 +783,30 @@ class ContextEngine:
             and event.task_id not in user_task_ids
             and str(event.payload.get("input_message", ""))
         }
+
+    @staticmethod
+    def _summary_budget(loop_config: LoopConfig) -> int:
+        return (
+            loop_config.context_summary_budget_tokens
+            if loop_config.context_summary_budget_tokens > 0
+            else min(10_000, loop_config.context_input_budget_tokens)
+        )
+
+    @staticmethod
+    def _retrieval_budget(loop_config: LoopConfig) -> int:
+        return (
+            loop_config.context_retrieval_budget_tokens
+            if loop_config.context_retrieval_budget_tokens > 0
+            else min(16_000, loop_config.context_input_budget_tokens)
+        )
+
+    @staticmethod
+    def _recent_window_budget(loop_config: LoopConfig) -> int | None:
+        return (
+            loop_config.context_recent_window_budget_tokens
+            if loop_config.context_recent_window_budget_tokens > 0
+            else loop_config.context_recent_tokens
+        )
 
     @staticmethod
     def _split_at_last_compaction(

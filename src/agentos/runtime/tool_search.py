@@ -16,6 +16,7 @@ import json
 from collections.abc import Iterable
 from typing import Any
 
+from agentos.domain.loop import LoopConfig
 from agentos.domain.tool import Tool
 from agentos.runtime.model_gateway import ToolDefinition
 
@@ -46,6 +47,17 @@ def search_definition() -> ToolDefinition:
         description=TOOL_SEARCH_DESCRIPTION,
         input_schema=TOOL_SEARCH_SCHEMA,
     )
+
+
+def format_results(tools: list[Tool]) -> str:
+    """把命中工具渲染成给模型看的文本；不返回 schema，完整定义下一轮注入。"""
+    if not tools:
+        return "没有匹配的工具。可以换一组关键词再试，或直接用现有工具完成。"
+    lines = ["匹配到以下工具，下一轮可直接调用："]
+    for tool in tools:
+        description = " ".join(tool.description.split())
+        lines.append(f"- {tool.name}：{description}" if description else f"- {tool.name}")
+    return "\n".join(lines)
 
 
 def definition_bytes(name: str, description: str, input_schema: dict[str, Any]) -> int:
@@ -86,12 +98,10 @@ def fit_within_budget(
     return selected, truncated
 
 
-def format_results(tools: list[Tool]) -> str:
-    """把命中工具渲染成给模型看的文本；不返回 schema，完整定义下一轮注入。"""
-    if not tools:
-        return "没有匹配的工具。可以换一组关键词再试，或直接用现有工具完成。"
-    lines = ["匹配到以下工具，下一轮可直接调用："]
-    for tool in tools:
-        description = " ".join(tool.description.split())
-        lines.append(f"- {tool.name}：{description}" if description else f"- {tool.name}")
-    return "\n".join(lines)
+def search_top_k(loop_config: LoopConfig) -> int:
+    return loop_config.tool_search_top_k
+
+
+def budget_or_default(value: int, default: int) -> int:
+    return value if value > 0 else default
+

@@ -33,6 +33,9 @@ MAX_CONTEXT_RECENT_WINDOW = 200
 MAX_REPEAT_TOOL_CALL_THRESHOLD = 50
 MAX_TOOL_INJECTION_BUDGET_BYTES = 1_048_576
 MAX_TOOL_SEARCH_TOP_K = 50
+MAX_CONTEXT_SUMMARY_BUDGET_TOKENS = 64_000
+MAX_CONTEXT_RETRIEVAL_BUDGET_TOKENS = 128_000
+MAX_CONTEXT_RECENT_WINDOW_BUDGET_TOKENS = 128_000
 
 
 class MessageRole(StrEnum):
@@ -280,6 +283,10 @@ class LoopConfig:
     # ``tools.search`` 按关键词检索后追加；未超预算时全量注入，行为不变。
     tool_injection_budget_bytes: int = 65_536
     tool_search_top_k: int = 8
+    # 上下文历史分区预算；0 表示由总输入预算与其它固定部分动态计算。
+    context_summary_budget_tokens: int = 0
+    context_retrieval_budget_tokens: int = 0
+    context_recent_window_budget_tokens: int = 0
 
     @property
     def context_input_budget_tokens(self) -> int:
@@ -454,3 +461,22 @@ class LoopConfig:
                 "tool_search_top_k 不能超过 "
                 f"{MAX_TOOL_SEARCH_TOP_K}，当前值：{self.tool_search_top_k}"
             )
+        for name, value, maximum in (
+            (
+                "context_summary_budget_tokens",
+                self.context_summary_budget_tokens,
+                MAX_CONTEXT_SUMMARY_BUDGET_TOKENS,
+            ),
+            (
+                "context_retrieval_budget_tokens",
+                self.context_retrieval_budget_tokens,
+                MAX_CONTEXT_RETRIEVAL_BUDGET_TOKENS,
+            ),
+            (
+                "context_recent_window_budget_tokens",
+                self.context_recent_window_budget_tokens,
+                MAX_CONTEXT_RECENT_WINDOW_BUDGET_TOKENS,
+            ),
+        ):
+            if value < 0 or value > maximum:
+                raise ValueError(f"{name} 必须在 0..{maximum} 范围内，当前值：{value}")
