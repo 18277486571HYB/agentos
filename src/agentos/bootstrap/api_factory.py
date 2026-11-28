@@ -23,6 +23,10 @@ from typing import TYPE_CHECKING, Any, cast
 import asyncpg  # type: ignore[import-untyped]
 from fastapi import FastAPI
 
+from agentos.application.agent_event_store import (
+    ElasticsearchAgentEventStoreReader,
+    FallbackAgentEventStoreReader,
+)
 from agentos.application.context_engine import ContextEngine
 from agentos.application.run_repository import RunNotFoundError, RunRepository
 from agentos.application.run_service import RunApplicationService
@@ -71,9 +75,9 @@ _API_VERSION = "0.27.0"
 
 
 class _PoolEventReader:
-    """Pool-level read-only wrapper for PostgresEventStore.
+    """Pool-level read-only wrapper for PostgresAgentEventStore.
 
-    PostgresEventStore is connection-scoped (bound to a UoW transaction connection)
+    PostgresAgentEventStore is connection-scoped (bound to a UoW transaction connection)
     and cannot accept a pool directly.  This wrapper acquires and releases a
     connection per call; it is used only by ElasticsearchContextRetriever to
     hydrate PG payloads for ES-matched events, never inside a transaction.
@@ -89,23 +93,32 @@ class _PoolEventReader:
         *,
         after_sequence: int | None = None,
     ) -> list[AgentEvent]:
-        from agentos.infrastructure.postgres.event_store import PostgresEventStore
+        from agentos.infrastructure.postgres.event_store import PostgresAgentEventStore
 
         async with self._pool.acquire() as conn:
             from agentos.infrastructure.postgres.tenant_session import tenant_transaction
 
             async with tenant_transaction(conn):
-                store = PostgresEventStore(conn)
+                store = PostgresAgentEventStore(conn)
                 return await store.load_session_events(
                     session_id, tenant_id, after_sequence=after_sequence
                 )
+    async def latest_sequence(self, session_id: uuid.UUID, tenant_id: str) -> int | None:
+        from agentos.infrastructure.postgres.event_store import PostgresAgentEventStore
+
+        async with self._pool.acquire() as conn:
+            from agentos.infrastructure.postgres.tenant_session import tenant_transaction
+
+            async with tenant_transaction(conn):
+                store = PostgresAgentEventStore(conn)
+                return await store.latest_sequence(session_id, tenant_id)
 
 
 async def _build_production_context_adapters(
     config: AppConfig,
     pool: asyncpg.Pool,
     uow_pool_provider: Callable[[], asyncpg.Pool],
-) -> tuple[Any, Any, Any, Any, Any]:
+) -> tuple[Any, Any, Any, Any, Any, Any]:
     """Assemble production context adapters backed by New API.
 
     The caller owns the lifecycle of the shared HTTP and Elasticsearch clients.
@@ -134,6 +147,10 @@ async def _build_production_context_adapters(
             api_key=config.es_api_key or None,
         )
         pg_event_store = _PoolEventReader(pool)
+        es_event_store = ElasticsearchAgentEventStoreReader(
+            es_client, index_name=config.es_index_name
+        )
+        context_event_reader = FallbackAgentEventStoreReader(es_event_store, pg_event_store)
         usage_recorder = UsageLedger(
             cast(UoWFactory, lambda: PostgresUnitOfWork(uow_pool_provider))
         )
@@ -147,7 +164,14 @@ async def _build_production_context_adapters(
             embedding_model=config.embedding_model,
             reranker_model=config.reranker_model or None,
         )
-        return retriever, ai_adapter.compressor, usage_recorder, httpx_client, es_client
+        return (
+            retriever,
+            ai_adapter.compressor,
+            usage_recorder,
+            httpx_client,
+            es_client,
+            context_event_reader,
+        )
     except Exception:
         if es_client is not None:
             await es_client.close()
@@ -294,11 +318,13 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             usage_recorder,
             _httpx_client,
             _es_client,
+            context_event_reader,
         ) = await _build_production_context_adapters(config, pool, tenant_pools.pool_for_current)
 
         def _context_engine_factory(event_store: EventStore) -> ContextEngine:
             return ContextEngine(
-                event_store=event_store,
+                event_reader=context_event_reader,
+                event_writer=event_store,
                 retriever=context_retriever,
                 compressor=context_compressor,
                 usage_recorder=usage_recorder,

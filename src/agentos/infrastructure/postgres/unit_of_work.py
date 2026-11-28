@@ -24,7 +24,7 @@ import asyncpg  # type: ignore[import-untyped]
 from agentos.infrastructure.postgres.admin_query_repository import PostgresAdminQueryRepository
 from agentos.infrastructure.postgres.approval_repository import PostgresApprovalRepository
 from agentos.infrastructure.postgres.artifact_repository import PostgresArtifactRepository
-from agentos.infrastructure.postgres.event_store import PostgresEventStore
+from agentos.infrastructure.postgres.event_store import PostgresAgentEventStore
 from agentos.infrastructure.postgres.operation_repository import PostgresOperationRepository
 from agentos.infrastructure.postgres.outbox_repository import PostgresOutboxRepository
 from agentos.infrastructure.postgres.plugin_repository import PostgresPluginRepository
@@ -62,7 +62,7 @@ class PostgresUnitOfWork:
         self.sessions: PostgresSessionRepository
         self.tasks: PostgresTaskRepository
         self.runs: PostgresRunRepository
-        self.events: PostgresEventStore
+        self.events: PostgresAgentEventStore
         self.approvals: PostgresApprovalRepository
         self.artifacts: PostgresArtifactRepository
         self.usage: PostgresUsageRepository
@@ -88,7 +88,7 @@ class PostgresUnitOfWork:
         self.sessions = PostgresSessionRepository(self._conn)
         self.tasks = PostgresTaskRepository(self._conn)
         self.runs = PostgresRunRepository(conn=self._conn)
-        self.events = PostgresEventStore(self._conn)
+        self.events = PostgresAgentEventStore(self._conn)
         self.approvals = PostgresApprovalRepository(self._conn)
         self.artifacts = PostgresArtifactRepository(self._conn)
         self.usage = PostgresUsageRepository(self._conn)

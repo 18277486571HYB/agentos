@@ -37,6 +37,9 @@ from agentos.domain.loop import (
     ToolResult,
 )
 from agentos.domain.ports import (
+    AgentEventStore,
+    AgentEventStoreReader,
+    AgentEventStoreWriter,
     ApprovalRepository,
     ArtifactRepository,
     Clock,
@@ -114,6 +117,9 @@ __all__ = [
     "SessionRepository",
     "TaskRepository",
     "RunRepository",
+    "AgentEventStore",
+    "AgentEventStoreReader",
+    "AgentEventStoreWriter",
     "EventStore",
     "ApprovalRepository",
     "ArtifactRepository",

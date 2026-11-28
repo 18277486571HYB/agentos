@@ -19,14 +19,15 @@ class EventIndexerUnavailableError(EventIndexerError):
     """索引依赖暂时不可用时抛出的错误，可由 Worker 降级处理。"""
 
 
-# 只对这几类事件建立检索索引，生命周期事件不需要语义检索
+# 参与上下文读模型的事件；无对话内容的生命周期事件不需要索引。
 INDEXABLE_EVENT_TYPES = frozenset(
-    [
+    {
         "user_message",
         "model_response",
         "tool_result",
         "tool_error",
-    ]
+        "context_compacted",
+    }
 )
 
 

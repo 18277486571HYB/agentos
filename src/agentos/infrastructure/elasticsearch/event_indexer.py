@@ -33,12 +33,12 @@ _INDEX_NAME = "agentos_events"
 
 
 def _event_to_content(event: AgentEvent) -> str:
-    """从事件 payload 中提取可检索的纯文本内容。"""
+    """从事件 payload 中提取可检索文本；无文本的生命周期事件保留结构化投影。"""
     payload = event.payload
     etype = event.event_type.value
-    if etype == "user_message":
-        return str(payload.get("content", ""))
-    if etype == "model_response":
+    if etype == "context_compacted":
+        return str(payload.get("summary", ""))
+    if etype in {"user_message", "model_response"}:
         return str(payload.get("content", ""))
     if etype == "tool_result":
         tool_name = payload.get("tool_name", "")
@@ -67,11 +67,14 @@ def _build_doc(event: AgentEvent, vector: list[float] | None) -> dict[str, Any]:
         "session_id": str(event.session_id),
         "tenant_id": event.tenant_id,
         "sequence": event.sequence,
+        "task_id": str(event.task_id) if event.task_id is not None else None,
         "event_type": event.event_type.value,
+        "schema_version": event.schema_version,
         "role": _event_role(event),
         "step_index": event.step_index,
         "correlation_id": event.correlation_id,
         "occurred_at": event.occurred_at.isoformat(),
+        "payload": event.payload,
         # BM25 全文检索字段
         "content": _event_to_content(event),
     }
@@ -137,7 +140,9 @@ class ElasticsearchEventIndexer:
                 "tenant_id": {"type": "keyword"},
                 "session_id": {"type": "keyword"},
                 "sequence": {"type": "long"},
+                "task_id": {"type": "keyword"},
                 "event_type": {"type": "keyword"},
+                "schema_version": {"type": "integer"},
                 "role": {"type": "keyword"},
                 "step_index": {"type": "integer"},
                 "correlation_id": {"type": "keyword"},
@@ -149,6 +154,7 @@ class ElasticsearchEventIndexer:
                     "similarity": "cosine",
                 },
                 "occurred_at": {"type": "date"},
+                "payload": {"type": "object", "enabled": True},
             }
         }
         try:
@@ -224,26 +230,24 @@ class ElasticsearchEventIndexer:
             return  # 非检索类型，静默跳过
 
         content = _event_to_content(event)
-        if not content:
-            return  # 内容为空，无需索引
-
         vector: list[float] | None = None
-        try:
-            if isinstance(self._embedding, UsageAwareEmbeddingPort):
-                vector, usage = await self._embedding.embed_with_usage(content)
-                await self._record_usage(
-                    usage,
-                    event=event,
-                    correlation_id=f"embedding:event:{event.id}",
+        if content:
+            try:
+                if isinstance(self._embedding, UsageAwareEmbeddingPort):
+                    vector, usage = await self._embedding.embed_with_usage(content)
+                    await self._record_usage(
+                        usage,
+                        event=event,
+                        correlation_id=f"embedding:event:{event.id}",
+                    )
+                else:
+                    vector = await self._embedding.embed(content)
+            except EmbeddingError as exc:
+                LOGGER.warning(
+                    "事件 %s 的 Embedding 不可用，写入 content-only 文档以保留 BM25 检索：%s",
+                    event.id,
+                    exc,
                 )
-            else:
-                vector = await self._embedding.embed(content)
-        except EmbeddingError as exc:
-            LOGGER.warning(
-                "事件 %s 的 Embedding 不可用，写入 content-only 文档以保留 BM25 检索：%s",
-                event.id,
-                exc,
-            )
         if (
             vector is not None
             and self._embedding_dims is not None

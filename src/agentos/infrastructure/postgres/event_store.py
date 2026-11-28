@@ -1,4 +1,4 @@
-"""PostgresEventStore：基于 asyncpg 实现 EventStore Port（append-only 事件流）。
+"""PostgresAgentEventStore：基于 asyncpg 实现 EventStore Port（append-only 事件流）。
 
 规则：
 - 所有 SQL 从 sql/ 目录加载，禁止在 Python 中硬编码 SQL。
@@ -32,6 +32,7 @@ def _load_sql(name: str) -> str:
 _SQL_INSERT = _load_sql("event_insert.sql")
 _SQL_LIST = _load_sql("event_list.sql")
 _SQL_MAX_SEQUENCE = _load_sql("event_max_sequence.sql")
+_SQL_LATEST_SEQUENCE = _load_sql("event_latest_sequence.sql")
 _SQL_LOCK_SESSION = _load_sql("session_lock.sql")
 _SQL_SELECT_BY_ID = _load_sql("event_select_by_id.sql")
 
@@ -63,8 +64,8 @@ def _row_to_event(row: asyncpg.Record) -> AgentEvent:
     )
 
 
-class PostgresEventStore:
-    """asyncpg 实现的 EventStore。接受 Connection，由 UnitOfWork 管理事务。
+class PostgresAgentEventStore:
+    """绑定当前 asyncpg 事务连接的 AgentEventStore 实现。
 
     sequence 由此类在事务内计算：先锁定所属 Session 行，再 SELECT MAX(sequence)，最后 INSERT。
     调用方必须在 UnitOfWork 事务内调用 append()，否则锁和 SELECT + INSERT 不在同一事务，
@@ -132,3 +133,8 @@ class PostgresEventStore:
         """加载 Session 事件流，可从指定 sequence 后分页加载。"""
         rows = await self._conn.fetch(_SQL_LIST, session_id, tenant_id, after_sequence)
         return [_row_to_event(r) for r in rows]
+
+    async def latest_sequence(self, session_id: uuid.UUID, tenant_id: str) -> int | None:
+        row = await self._conn.fetchrow(_SQL_LATEST_SEQUENCE, session_id, tenant_id)
+        value = row["max_sequence"] if row is not None else None
+        return int(value) if value is not None else None

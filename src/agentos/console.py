@@ -183,11 +183,13 @@ async def _open_runtime(config: AppConfig) -> _ConsoleRuntime:
             usage_recorder,
             http_client,
             es_client,
+            context_event_reader,
         ) = await _build_production_context_adapters(config, pool, tenant_pools.pool_for_current)
 
         def context_engine_factory(event_store: EventStore) -> ContextEngine:
             return ContextEngine(
-                event_store=event_store,
+                event_reader=context_event_reader,
+                event_writer=event_store,
                 retriever=retriever,
                 compressor=compressor,
                 usage_recorder=usage_recorder,

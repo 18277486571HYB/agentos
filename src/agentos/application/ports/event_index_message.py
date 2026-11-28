@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from agentos.application.ports.event_indexer import INDEXABLE_EVENT_TYPES
 from agentos.domain.event import AgentEvent
 
 
@@ -26,7 +25,13 @@ class EventIndexMessage:
         """从已持久化事件构造消息；生命周期事件不允许进入索引队列。"""
         if event.sequence is None:
             raise ValueError("事件必须先持久化并获得 sequence 才能建立索引消息")
-        if event.event_type.value not in INDEXABLE_EVENT_TYPES:
+        if event.event_type.value not in {
+            "user_message",
+            "model_response",
+            "tool_result",
+            "tool_error",
+            "context_compacted",
+        }:
             raise ValueError(f"事件类型 {event.event_type.value} 不允许建立索引消息")
         return cls(
             event_id=event.id,

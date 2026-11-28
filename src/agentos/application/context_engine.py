@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from agentos.application.ports.context_compressor import ContextCompressorPort
     from agentos.application.ports.context_retriever import ContextRetrieverPort
     from agentos.application.ports.usage import UsageRecorder
-    from agentos.domain.ports import EventStore
+    from agentos.domain.ports import AgentEventStoreReader, AgentEventStoreWriter
 
 LOGGER = logging.getLogger(__name__)
 
@@ -132,13 +132,15 @@ class ContextEngine:
 
     def __init__(
         self,
-        event_store: EventStore,
+        event_reader: AgentEventStoreReader,
         retriever: ContextRetrieverPort,
         compressor: ContextCompressorPort | None = None,
         usage_recorder: UsageRecorder | None = None,
         compressor_model: str | None = None,
+        event_writer: AgentEventStoreWriter | None = None,
     ) -> None:
-        self._store = event_store
+        self._event_reader = event_reader
+        self._event_writer = event_writer or event_reader
         self._retriever = retriever
         self._compressor = compressor
         self._usage_recorder = usage_recorder
@@ -183,7 +185,7 @@ class ContextEngine:
         event_history = (
             list(events)
             if events is not None
-            else await self._store.load_session_events(session_id, tenant_id)
+            else await self._event_reader.load_session_events(session_id, tenant_id)
         )
         messages = await self.build_context(
             session_id=session_id,
@@ -239,7 +241,7 @@ class ContextEngine:
         all_events = (
             list(events)
             if events is not None
-            else await self._store.load_session_events(session_id, tenant_id)
+            else await self._event_reader.load_session_events(session_id, tenant_id)
         )
         all_events.sort(key=lambda event: event.sequence or 0)
         if not all_events:
@@ -315,7 +317,7 @@ class ContextEngine:
         all_events = (
             list(events)
             if events is not None
-            else await self._store.load_session_events(session_id, tenant_id)
+            else await self._event_reader.load_session_events(session_id, tenant_id)
         )
         all_events.sort(key=lambda event: event.sequence or 0)
         if not all_events:
@@ -399,7 +401,7 @@ class ContextEngine:
                 "summary_attempts": attempts,
             },
         )
-        await self._store.append(compaction_event)
+        await self._event_writer.append(compaction_event)
         LOGGER.info(
             "上下文历史已压缩",
             extra={

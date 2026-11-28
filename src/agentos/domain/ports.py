@@ -214,11 +214,8 @@ class RunRepository(Protocol):
 
 
 @runtime_checkable
-class EventStore(Protocol):
-    """AgentEvent append-only 存储端口。
-
-    事件一旦写入永不修改；sequence 和 version 校验防止并发乱序写入。
-    """
+class AgentEventStoreWriter(Protocol):
+    """AgentEvent 的持久化写入能力。"""
 
     async def append(
         self, event: AgentEvent, *, expected_sequence: int | None = None
@@ -227,8 +224,13 @@ class EventStore(Protocol):
         ...
 
     async def get_by_id(self, event_id: uuid.UUID, tenant_id: str) -> AgentEvent | None:
-        """按事件 ID 和租户读取单条事件，供索引消费者重载事实源。"""
+        """按事件 ID 和租户读取单条事实事件。"""
         ...
+
+
+@runtime_checkable
+class AgentEventStoreReader(Protocol):
+    """AgentEvent 的会话读取能力；可由高速读库或事实库实现。"""
 
     async def load_session_events(
         self,
@@ -237,8 +239,23 @@ class EventStore(Protocol):
         *,
         after_sequence: int | None = None,
     ) -> list[AgentEvent]:
-        """加载 Session 的事件流，可从指定 sequence 后分页加载。"""
+        """加载 Session 事件流，可从指定 sequence 后分页加载。"""
         ...
+
+    async def latest_sequence(self, session_id: uuid.UUID, tenant_id: str) -> int | None:
+        """返回 Session 当前最后一个事件 sequence；没有事件时返回 None。"""
+        ...
+
+
+@runtime_checkable
+class AgentEventStore(AgentEventStoreWriter, AgentEventStoreReader, Protocol):
+    """AgentEvent 的统一业务存储能力，组合读与写两个端口。"""
+
+    pass
+
+
+# 临时兼容仓库内旧类型注解；新代码统一使用 AgentEventStore。
+EventStore = AgentEventStore
 
 
 @runtime_checkable

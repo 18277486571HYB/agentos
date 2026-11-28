@@ -13,6 +13,10 @@ from typing import Any, cast
 
 import asyncpg  # type: ignore[import-untyped]
 
+from agentos.application.agent_event_store import (
+    ElasticsearchAgentEventStoreReader,
+    FallbackAgentEventStoreReader,
+)
 from agentos.application.context_engine import ContextEngine
 from agentos.application.ports.context_retriever import ContextRetrieverPort
 from agentos.application.ports.event_indexer import EventIndexerUnavailableError
@@ -55,18 +59,27 @@ class _PoolEventReader:
         *,
         after_sequence: int | None = None,
     ) -> list[AgentEvent]:
-        from agentos.infrastructure.postgres.event_store import PostgresEventStore
+        from agentos.infrastructure.postgres.event_store import PostgresAgentEventStore
 
         async with self._pool.acquire() as conn:
             from agentos.infrastructure.postgres.tenant_session import tenant_transaction
 
             async with tenant_transaction(conn):
-                store = PostgresEventStore(conn)
+                store = PostgresAgentEventStore(conn)
                 return await store.load_session_events(
                     session_id,
                     tenant_id,
                     after_sequence=after_sequence,
                 )
+    async def latest_sequence(self, session_id: uuid.UUID, tenant_id: str) -> int | None:
+        from agentos.infrastructure.postgres.event_store import PostgresAgentEventStore
+
+        async with self._pool.acquire() as conn:
+            from agentos.infrastructure.postgres.tenant_session import tenant_transaction
+
+            async with tenant_transaction(conn):
+                store = PostgresAgentEventStore(conn)
+                return await store.latest_sequence(session_id, tenant_id)
 
 
 async def _validate_embedding_for_worker(event_indexer: Any) -> bool:
@@ -651,6 +664,10 @@ def _build_context_adapters(
         api_key=config.es_api_key or None,
     )
     pg_reader = _PoolEventReader(pool)
+    es_event_store = ElasticsearchAgentEventStoreReader(
+        es_client, index_name=config.es_index_name
+    )
+    context_event_reader = FallbackAgentEventStoreReader(es_event_store, pg_reader)
     usage_recorder = UsageLedger(cast(UoWFactory, lambda: PostgresUnitOfWork(pool)))
     retriever: ContextRetrieverPort = ElasticsearchContextRetriever(
         es_client=es_client,
@@ -673,7 +690,8 @@ def _build_context_adapters(
 
     def context_engine_factory(event_store: Any) -> ContextEngine:
         return ContextEngine(
-            event_store=event_store,
+            event_reader=context_event_reader,
+            event_writer=event_store,
             retriever=retriever,
             compressor=compressor,
             usage_recorder=usage_recorder,
