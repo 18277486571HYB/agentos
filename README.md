@@ -123,7 +123,7 @@ uv run mypy src
 4. 组装 `Session instructions`（首条 system）→ 最新摘要 → 中间历史 → 最近窗口 → 当前问题。所有被选中的消息**原文发送**。
 5. 估算总 token（平台基础提示词 + Session 指令 + 历史 + 当前问题 + 附件清单）超过输入预算时直接抛 `ContextCompressionError(stage="budget")`，不发送超窗请求，也不做有损兜底。
 
-历史超过软阈值时，`maybe_compress()` 用便宜模型（`AGENTOS_COMPRESSOR_MODEL`，缺省 `codex/deepseek-flash`）生成摘要：输入 = 上一条 compaction 的摘要 + 其后的完整中间历史，因此多次压缩是累积的，早期事实不会逐轮流失。摘要契约要求固定五个 Markdown 二级分节（目标 / 关键事实 / 工具与结果 / 错误与未解决 / 下一步），并携带 `max_tokens` 与 `max_chars` 硬限制；空内容、超长、格式不合格、被输出长度截断（`finish_reason=length`）、Provider 可重试错误都会重试有限次（`context_compression_max_attempts`，缺省 3），耗尽后抛错。压缩成功后追加 `CONTEXT_COMPACTED` 事件并在离开 UoW 前提交，原始事件仍完整保存在事实源中。摘要后若估算体积仍超输入预算，同样显式失败，不会退回到裁剪。
+历史超过软阈值时，`compress_context()` 用便宜模型（`AGENTOS_COMPRESSOR_MODEL`，缺省 `codex/deepseek-flash`）生成摘要：输入 = 上一条 compaction 的摘要 + 其后的完整中间历史，因此多次压缩是累积的，早期事实不会逐轮流失。摘要契约要求固定五个 Markdown 二级分节（目标 / 关键事实 / 工具与结果 / 错误与未解决 / 下一步），并携带 `max_tokens` 与 `max_chars` 硬限制；空内容、超长、格式不合格、被输出长度截断（`finish_reason=length`）、Provider 可重试错误都会重试有限次（`context_compression_max_attempts`，缺省 3），耗尽后抛错。压缩成功后追加 `CONTEXT_COMPACTED` 事件并在离开 UoW 前提交，原始事件仍完整保存在事实源中。摘要后若估算体积仍超输入预算，同样显式失败，不会退回到裁剪。
 
 失败任务的中间步骤在切窗口前剔除：它们常是成批的检索/工具结果，对后续对话没有推进作用，却足以把预算吃满。
 

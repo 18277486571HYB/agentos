@@ -934,7 +934,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 ) + estimate_tokens(
                     attachment_note or ""
                 )
-                compression = await engine.maybe_compress(
+                compression = await engine.compress_context(
                     session_id=session_id,
                     tenant_id=tenant_id,
                     query=input_message or "",
@@ -944,7 +944,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     extra_tokens=reserved_tokens,
                 )
                 if compression is not None:
-                    # 摘要事件必须落到事实源，否则 UoW 退出时的回滚会把它抹掉。
+                    # 假设 1 2 3 4 5 6 六个事件 这里前四个被摘要后 只取 5和6 的事件 和摘要事件7
                     # 提交后直接用内存快照更新，避免再次完整读取整个 Session。
                     await u.commit()
                     cutoff = compression.compressed_to_sequence

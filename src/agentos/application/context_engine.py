@@ -298,7 +298,7 @@ class ContextEngine:
         self._enforce_budget(messages, loop_config)
         return messages
 
-    async def maybe_compress(
+    async def compress_context(
         self,
         *,
         session_id: uuid.UUID,

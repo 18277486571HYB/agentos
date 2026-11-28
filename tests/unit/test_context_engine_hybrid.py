@@ -481,7 +481,7 @@ async def test_invalid_tool_pairing_raises_instead_of_dropping() -> None:
 
 
 @pytest.mark.asyncio
-async def test_maybe_compress_writes_accumulable_summary_event() -> None:
+async def test_compress_context_writes_accumulable_summary_event() -> None:
     """越过软阈值时写入 CONTEXT_COMPACTED，payload 记录来源区间供审计。"""
     events: list[AgentEvent] = []
     sequence = 1
@@ -510,7 +510,7 @@ async def test_maybe_compress_writes_accumulable_summary_event() -> None:
     engine = ContextEngine(store, _Retriever(), compressor)
     loop_config = _tight_window()
 
-    compressed = await engine.maybe_compress(
+    compressed = await engine.compress_context(
         session_id=SESSION_ID,
         tenant_id="tenant-a",
         query="结论",
@@ -544,7 +544,7 @@ async def test_second_compression_includes_previous_summary() -> None:
     compressor = _Compressor()
     engine = ContextEngine(store, _Retriever(), compressor)
 
-    compressed = await engine.maybe_compress(
+    compressed = await engine.compress_context(
         session_id=SESSION_ID,
         tenant_id="tenant-a",
         query="继续",
@@ -563,7 +563,7 @@ async def test_second_compression_includes_previous_summary() -> None:
 
 
 @pytest.mark.asyncio
-async def test_maybe_compress_skips_below_trigger() -> None:
+async def test_compress_context_skips_below_trigger() -> None:
     events = [
         _event(1, EventType.USER_MESSAGE, payload={"content": "你好"}),
         _event(2, EventType.MODEL_RESPONSE, payload={"content": "在"}),
@@ -573,7 +573,7 @@ async def test_maybe_compress_skips_below_trigger() -> None:
     compressor = _Compressor()
     engine = ContextEngine(store, _Retriever(), compressor)
 
-    compressed = await engine.maybe_compress(
+    compressed = await engine.compress_context(
         session_id=SESSION_ID,
         tenant_id="tenant-a",
         query="继续",
@@ -606,7 +606,7 @@ async def test_missing_compressor_raises_unavailable() -> None:
     engine = ContextEngine(_Store(events), _Retriever())
 
     with pytest.raises(ContextCompressionError) as excinfo:
-        await engine.maybe_compress(
+        await engine.compress_context(
             session_id=SESSION_ID,
             tenant_id="tenant-a",
             query="结论",
@@ -641,7 +641,7 @@ async def test_compressor_failure_propagates_and_writes_nothing() -> None:
     engine = ContextEngine(store, _Retriever(), compressor)
 
     with pytest.raises(ContextCompressionError):
-        await engine.maybe_compress(
+        await engine.compress_context(
             session_id=SESSION_ID,
             tenant_id="tenant-a",
             query="结论",
@@ -675,7 +675,7 @@ async def test_summary_that_does_not_fit_the_budget_raises() -> None:
     engine = ContextEngine(store, _Retriever(), _Compressor())
 
     with pytest.raises(ContextCompressionError) as excinfo:
-        await engine.maybe_compress(
+        await engine.compress_context(
             session_id=SESSION_ID,
             tenant_id="tenant-a",
             query="最近一轮",
