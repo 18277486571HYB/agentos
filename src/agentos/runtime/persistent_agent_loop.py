@@ -48,6 +48,7 @@ from agentos.domain.operation import Operation
 from agentos.domain.run import AgentRun, AgentStep, RunStatus
 from agentos.domain.runtime_policy import parse_runtime_policy
 from agentos.domain.usage import UsageCategory, UsageRecord
+from agentos.prompts import load_base_agent_prompt
 from agentos.runtime.context import AgentContext
 from agentos.runtime.loop import AgentLoop
 from agentos.runtime.tool_search import (
@@ -186,6 +187,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         self._token_stream_publisher = token_stream_publisher
         self._settings_resolver = settings_resolver
         self._default_settings = default_settings
+        self._platform_instructions = load_base_agent_prompt()
         self._context_engine_factory: Callable[[EventStore], AppContextEngine] | None = None
 
     def set_context_engine_factory(
@@ -928,6 +930,8 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 engine = self._context_engine_factory(u.events)
                 events = await u.events.load_session_events(session_id, tenant_id)
                 reserved_tokens = estimate_tokens(instructions) + estimate_tokens(
+                    self._platform_instructions
+                ) + estimate_tokens(
                     attachment_note or ""
                 )
                 compressed = await engine.maybe_compress(
@@ -946,6 +950,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     events = await u.events.load_session_events(session_id, tenant_id)
                 context = await engine.build(
                     instructions=instructions,
+                    platform_instructions=self._platform_instructions,
                     model_config={},
                     loop_config=loop_config,
                     run_id=run_id,
@@ -966,10 +971,11 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
             async with uow as u:
                 engine = _ApplicationEngine(u.events, _EmptyContextRetriever())
                 reserved_tokens = estimate_tokens(instructions) + estimate_tokens(
-                    attachment_note or ""
-                )
+                    self._platform_instructions
+                ) + estimate_tokens(attachment_note or "")
                 context = await engine.build(
                     instructions=instructions,
+                    platform_instructions=self._platform_instructions,
                     model_config={},
                     loop_config=loop_config,
                     run_id=run_id,

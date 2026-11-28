@@ -112,16 +112,19 @@ def _compaction_covered_sequence(event: AgentEvent | None) -> int | None:
 
 
 def _with_instructions(
-    instructions: str, messages: tuple[ModelMessage, ...] | list[ModelMessage]
+    platform_instructions: str,
+    instructions: str,
+    messages: tuple[ModelMessage, ...] | list[ModelMessage],
 ) -> tuple[ModelMessage, ...]:
-    """把 Session 指令作为首条 system 消息放在上下文最前面。
-
-    上下文是从事件流派生出来的，而指令只存在于 Session 配置里；不在这里
-    拼进去，模型收到的就只有对话历史，角色设定与行为约束全部失效。
-    """
-    if not instructions.strip():
-        return tuple(messages)
-    return (ModelMessage(role=MessageRole.SYSTEM, content=instructions), *messages)
+    """按优先级把平台规则和 Session 指令放在历史前面。"""
+    prefix: list[ModelMessage] = []
+    if platform_instructions.strip():
+        prefix.append(
+            ModelMessage(role=MessageRole.SYSTEM, content=platform_instructions.strip())
+        )
+    if instructions.strip():
+        prefix.append(ModelMessage(role=MessageRole.SYSTEM, content=instructions.strip()))
+    return tuple(prefix) + tuple(messages)
 
 
 class ContextEngine:
@@ -155,6 +158,7 @@ class ContextEngine:
         events: list[AgentEvent] | None = None,
         task_id: uuid.UUID | None = None,
         reserved_tokens: int = 0,
+        platform_instructions: str = "",
     ) -> AgentContext:
         """构造一次模型调用实际使用的运行时上下文。
 
@@ -163,7 +167,8 @@ class ContextEngine:
         和恢复所需的工具调用状态组装到 ``AgentContext`` 中。
 
         参数说明：
-        - ``instructions``：Session 级 Agent 行为规则，最终作为首条 system 消息；
+        - ``instructions``：Session 级 Agent 行为规则，作为第二条 system 消息；
+        - ``platform_instructions``：AgentOS 平台基础规则，作为第一条 system 消息；
         - ``model_config``：本次模型配置，保留在接口中供上下文适配器使用；
         - ``loop_config``：上下文窗口、输入预算、最近轮次等运行策略；
         - ``run_id``：本次 AgentRun 的 ID，写入返回的运行时上下文；
@@ -188,7 +193,9 @@ class ContextEngine:
             events=event_history,
             current_input=current_input,
         )
-        final_messages = _with_instructions(instructions, messages)
+        final_messages = _with_instructions(
+            platform_instructions, instructions, messages
+        )
         self._enforce_budget(
             list(final_messages),
             loop_config,

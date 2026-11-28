@@ -778,6 +778,48 @@ async def test_instructions_are_sent_as_first_system_message() -> None:
 
 
 @pytest.mark.asyncio
+async def test_platform_instructions_precede_session_instructions() -> None:
+    """平台规则和 Session 规则分层，平台规则始终在前。"""
+    events = [_event(1, EventType.USER_MESSAGE, payload={"content": "你好"})]
+    engine = ContextEngine(_Store(events), _Retriever())
+
+    context = await engine.build(
+        platform_instructions="平台规则",
+        instructions="本次会话规则",
+        model_config={},
+        loop_config=LoopConfig(),
+        run_id=uuid.uuid4(),
+        tenant_id="tenant-a",
+        session_id=SESSION_ID,
+        query="你好",
+    )
+
+    assert [(message.role, message.content) for message in context.messages[:2]] == [
+        (MessageRole.SYSTEM, "平台规则"),
+        (MessageRole.SYSTEM, "本次会话规则"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_blank_platform_and_session_instructions_are_omitted() -> None:
+    events = [_event(1, EventType.USER_MESSAGE, payload={"content": "你好"})]
+    engine = ContextEngine(_Store(events), _Retriever())
+
+    context = await engine.build(
+        platform_instructions="  ",
+        instructions="\n",
+        model_config={},
+        loop_config=LoopConfig(),
+        run_id=uuid.uuid4(),
+        tenant_id="tenant-a",
+        session_id=SESSION_ID,
+        query="你好",
+    )
+
+    assert all(message.role != MessageRole.SYSTEM for message in context.messages)
+
+
+@pytest.mark.asyncio
 async def test_empty_instructions_add_no_system_message() -> None:
     """未配置指令时不插入空 system 消息，避免污染上下文。"""
     events = [_event(1, EventType.USER_MESSAGE, payload={"content": "你好"})]

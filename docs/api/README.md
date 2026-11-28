@@ -253,7 +253,7 @@ running → completed / failed
 
 AgentOS 只提供**一个通用 Agent 能力**：会话的全部行为由 `instructions` / `model_config` / `tool_names` / `runtime_policy` 决定，不存在 Agent 与版本发布这一层。`tool_names` 里的工具必须是当前用户可用集合的子集，否则整体 403 并列出未授权工具名。
 
-`instructions` 为会话的通用系统指令，可选，缺省为空。它不写入事件流，而是在**每一轮**推理时作为首条 `system` 消息置于上下文最前面；留空则不添加该消息。`model_config`、`tool_names`、`runtime_policy` 与 `PATCH /v1/sessions/{session_id}/config` 语义一致。
+`instructions` 为会话的通用系统指令，可选，缺省为空。它不写入事件流，而是在**每一轮**推理时作为第二条 `system` 消息置于 AgentOS 平台基础提示词之后；平台基础提示词从独立打包资源 `agentos/prompts/base_agent.txt` 读取，规定通用 Agent 的工具调用、事实性和安全边界，Session 指令不能覆盖它。留空则不添加 Session 指令消息。`model_config`、`tool_names`、`runtime_policy` 与 `PATCH /v1/sessions/{session_id}/config` 语义一致。平台基础提示词与 Session 指令都会计入上下文输入预算。
 
 **响应（201）**：`SessionResponse`。
 
