@@ -83,6 +83,20 @@ def _build_doc(event: AgentEvent, vector: list[float] | None) -> dict[str, Any]:
         document["content_vector"] = vector
     return document
 
+def _mapping_index_type(
+    mapping_response: dict[str, Any],
+    index_name: str,
+) -> str | None:
+    index_mapping = mapping_response.get(index_name, {})
+    mappings = index_mapping.get("mappings", {})
+    properties = mappings.get("properties", {})
+    vector_mapping = properties.get("content_vector", {})
+    index_options = vector_mapping.get("index_options", {})
+
+    if isinstance(index_options, dict):
+        return index_options.get("type")
+
+    return None
 
 def _mapping_dims(mapping_response: dict[str, Any], index_name: str) -> int | None:
     """从 ES mapping 响应读取 dense_vector 维度。"""
@@ -152,6 +166,11 @@ class ElasticsearchEventIndexer:
                     "dims": self._embedding_dims,
                     "index": True,
                     "similarity": "cosine",
+                    "index_options": {
+                        "type": "hnsw",
+                        "m": 16,
+                        "ef_construction": 100,
+                    }
                 },
                 "occurred_at": {"type": "date"},
                 "payload": {"type": "object", "enabled": True},
@@ -167,6 +186,16 @@ class ElasticsearchEventIndexer:
                 if actual_dims != self._embedding_dims:
                     raise EventIndexerError(
                         f"ES 向量维度不匹配：mapping={actual_dims}，配置={self._embedding_dims}"
+                    )
+                actual_type = _mapping_index_type(
+                    mapping_response,
+                    write_index,
+                )
+                if actual_type != "hnsw":
+                    raise EventIndexerError(
+                        f"ES 向量索引算法不匹配："
+                        f"实际={actual_type}，要求=hnsw；"
+                        "请创建新的版本化索引并迁移数据"
                     )
 
             aliases = {}
