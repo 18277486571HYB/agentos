@@ -24,6 +24,7 @@ from agentos.domain.plugin import Plugin, PluginManifest, PluginStatus
 from agentos.domain.tool import RiskLevel, Tool, ToolOrigin, ToolSchema, ToolStatus
 from agentos.infrastructure.tools.admin_tools import ADMIN_TOOLS
 from agentos.infrastructure.tools.builtin_tools import register_all_builtin_tools
+from agentos.infrastructure.tools.history_tools import HISTORY_RETRIEVAL_TOOL
 from agentos.infrastructure.tools.ops_tools import OPS_TOOLS
 
 if TYPE_CHECKING:
@@ -33,6 +34,14 @@ LOGGER = logging.getLogger(__name__)
 
 # 内置插件定义（tool input_schema 已内联）
 _BUILTIN_PLUGINS = [
+    {
+        "name": "com.chatmov.builtin.history",
+        "display_name": "历史检索工具",
+        "version": "1.0.0",
+        "description": "在当前会话历史中检索与当前问题相关的参考事件",
+        "entry_endpoint": "inprocess://history",
+        "tools": [HISTORY_RETRIEVAL_TOOL],
+    },
     {
         "name": "com.chatmov.builtin.document",
         "display_name": "文档处理插件",

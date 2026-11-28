@@ -679,6 +679,11 @@ def _build_context_adapters(
         embedding_model=config.embedding_model,
         reranker_model=config.reranker_model or None,
     )
+    # 内置工具是模块级函数，没有依赖容器：按 ops_tools.set_uow_factory 的既有
+    # 方式注入这个进程共享的历史检索器，工具本体仍走普通 inprocess 调用链。
+    from agentos.infrastructure.tools.history_tools import set_retriever
+
+    set_retriever(retriever)
     indexer = ElasticsearchEventIndexer(
         es_client=es_client,
         embedding_port=embedding,

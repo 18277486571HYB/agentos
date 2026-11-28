@@ -33,7 +33,7 @@ PolicyEngine 与 QuotaService 自 0.28.0 起真正接入工具执行链（工具
 
 ## 工程规则
 
-每个 AI 编码子步骤开始前，必须阅读并遵守[项目 Skill](.agents/skills/agentos-python-engineering/SKILL.md)。
+每个 AI 编码子步骤开始前，必须阅读并遵守[项目 Skill](AGENTS.md)。
 
 最重要的规则如下：
 
@@ -667,7 +667,7 @@ uv run --extra queue pytest -q tests/integration
 ## 仓库结构
 
 ```text
-.agents/skills/agentos-python-engineering/SKILL.md  项目级 AI 工程规范
+AGENTS.md  项目级 AI 工程规范
 src/agentos/bootstrap/                            配置与依赖组装
 src/agentos/interface/                            未来的 HTTP/SSE 与 DTO 边界
 src/agentos/application/                          用例与事务边界
