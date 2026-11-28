@@ -195,7 +195,7 @@ class ContextEngine:
         event_history = (
             list(events)
             if events is not None
-            else await self._event_reader.load_session_events(session_id, tenant_id)
+            else []
         )
         messages = await self.build_context(
             session_id=session_id,
@@ -237,22 +237,27 @@ class ContextEngine:
     ) -> list[ModelMessage]:
         """构造发送给模型的消息列表，不包含独立的 ``tools`` 参数。
 
-        处理顺序是：从事件流恢复历史、排除已被摘要覆盖的旧原文、保留最近
-        对话、按当前问题检索全会话相关事件、补上当前输入，最后校验消息配对
-        和输入预算。``events`` 是可选的事件快照；不传时由 EventStore 读取。
+        事件会被分成三类，最终按「摘要 → 检索历史 → 最近窗口 → 当前输入」组装：
+
+        1. **摘要事件**：最新的 ``CONTEXT_COMPACTED``，代表它覆盖的早期历史，
+           直接作为一条 system 消息注入；摘要事件本身不参加语义检索。
+        2. **最近窗口**：摘要之后最新的若干完整对话轮次，优先保留原文；这些事件
+           已经在最终上下文中，因此从语义检索候选中排除，避免重复占用预算。
+        3. **检索候选**：除摘要事件和最近窗口以外的所有历史事件。包括摘要覆盖的
+           原始事件，语义检索仍可以从中找回当前问题需要的精确事实。
+
+        ``events`` 是调用方已经读取的事件快照；传入时不会再次读取事件存储。
+        调用方不传快照时使用空历史，适用于已经在外层完成事件读取的上下文组装。
+        最后会校验工具消息配对和总输入预算。
 
         参数说明：
         - ``session_id`` / ``tenant_id``：限定历史事件的会话和租户范围；
-        - ``query``：全历史语义检索使用的查询文本；
-        - ``loop_config``：最近窗口、检索数量和输入预算策略；
-        - ``events``：可选的事件快照，传入后不再重复读取 EventStore；
+        - ``query``：用于检索历史的当前问题文本；
+        - ``loop_config``：最近窗口、检索数量和分区预算策略；
+        - ``events``：可选的事件快照；
         - ``current_input``：本轮用户输入，若事件流中尚未包含则追加一条 user 消息。
         """
-        all_events = (
-            list(events)
-            if events is not None
-            else await self._event_reader.load_session_events(session_id, tenant_id)
-        )
+        all_events = list(events) if events is not None else []
         all_events.sort(key=lambda event: event.sequence or 0)
         if not all_events:
             return self._fallback_current_input(current_input)
