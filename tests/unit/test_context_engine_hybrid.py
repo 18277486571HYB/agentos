@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from typing import Any
 
 import pytest
 
@@ -478,6 +479,35 @@ async def test_invalid_tool_pairing_raises_instead_of_dropping() -> None:
             query="",
             loop_config=LoopConfig(),
         )
+
+
+@pytest.mark.asyncio
+async def test_retrieved_compaction_event_is_not_added_twice() -> None:
+    """摘要由 build_context 单独添加，检索召回的同一摘要必须排除。"""
+    events = [
+        _event(1, EventType.CONTEXT_COMPACTED, payload={"summary": VALID_SUMMARY}),
+        _event(2, EventType.USER_MESSAGE, payload={"content": "旧问题" * 900}),
+        _event(3, EventType.USER_MESSAGE, payload={"content": "当前问题"}),
+    ]
+
+    class _RetrieverWithCompaction(_Retriever):
+        async def retrieve(self, **kwargs: Any) -> list[AgentEvent]:
+            del kwargs
+            return [events[0], events[1]]
+
+    engine = ContextEngine(_Store(events), _RetrieverWithCompaction())
+    context = await engine.build(
+        instructions="",
+        model_config={},
+        loop_config=_tight_window(),
+        run_id=uuid.uuid4(),
+        tenant_id="tenant-a",
+        session_id=SESSION_ID,
+        query="当前问题",
+        current_input="当前问题",
+        events=events,
+    )
+    assert [message.content for message in context.messages].count(VALID_SUMMARY.strip()) == 1
 
 
 @pytest.mark.asyncio

@@ -471,8 +471,11 @@ class ContextEngine:
             LOGGER.warning("历史上下文检索失败，退回完整较早历史：%s", exc)
             return self._merge_events(older_history_events, recent_tail)
 
-        # 检索覆盖整个会话历史；摘要只是默认背景，不应阻止按当前问题找回
-        # 已被摘要覆盖的精确原文。结果随后与最近原文按 sequence 去重合并。
+        # 压缩摘要由 build_context 单独放在消息前缀中；检索结果不能再次带入，
+        # 否则同一条 CONTEXT_COMPACTED 会占用两份上下文预算。
+        retrieved = [
+            event for event in retrieved if event.event_type != EventType.CONTEXT_COMPACTED
+        ]
         return self._merge_events(retrieved, recent_tail)
 
     async def _summarize(
