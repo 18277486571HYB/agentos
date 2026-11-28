@@ -4,7 +4,7 @@ import uuid
 
 import pytest
 
-from agentos.application.context_engine import ContextEngine
+from agentos.application.context_engine import ContextCompressionResult, ContextEngine
 from agentos.application.ports.context_compressor import CompressionOutcome
 from agentos.domain.errors import ContextCompressionError
 from agentos.domain.event import AgentEvent, EventType
@@ -519,10 +519,10 @@ async def test_maybe_compress_writes_accumulable_summary_event() -> None:
         events=events,
     )
 
-    assert compressed is True
-    assert len(store.appended) == 1
+    assert isinstance(compressed, ContextCompressionResult)
+    assert compressed.event is store.appended[0]
+    assert compressed.compressed_to_sequence == 6
     compaction = store.appended[0]
-    assert compaction.event_type == EventType.CONTEXT_COMPACTED
     assert compaction.payload["summary"] == VALID_SUMMARY.strip()
     assert compaction.payload["compressed_from_sequence"] == 1
     assert compaction.payload["compressed_to_sequence"] == 6
@@ -553,7 +553,7 @@ async def test_second_compression_includes_previous_summary() -> None:
         events=events,
     )
 
-    assert compressed is True
+    assert isinstance(compressed, ContextCompressionResult)
     first_call = compressor.calls[0]
     assert first_call[0].role == MessageRole.SYSTEM
     assert VALID_SUMMARY.strip() in first_call[0].content
@@ -581,7 +581,7 @@ async def test_maybe_compress_skips_below_trigger() -> None:
         events=events,
     )
 
-    assert compressed is False
+    assert compressed is None
     assert compressor.calls == []
     assert store.appended == []
 

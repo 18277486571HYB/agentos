@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from agentos.domain.context_summary import validate_summary
@@ -37,6 +37,15 @@ LOGGER = logging.getLogger(__name__)
 
 # 可压缩历史少于这么多条消息时摘要没有收益，直接交给预算检查。
 _MIN_COMPRESSIBLE_MESSAGES = 2
+
+
+@dataclass(frozen=True, slots=True)
+class ContextCompressionResult:
+    """一次成功压缩的事实：新摘要事件与其覆盖边界。"""
+
+    event: AgentEvent
+    compressed_to_sequence: int
+
 
 
 def _event_to_message(event: AgentEvent, *, legacy_user: bool = False) -> ModelMessage | None:
@@ -299,20 +308,19 @@ class ContextEngine:
         current_input: str | None = None,
         events: list[AgentEvent] | None = None,
         extra_tokens: int = 0,
-    ) -> bool:
-        """按完整历史体积判断是否需要生成并持久化新的历史摘要。
+    ) -> ContextCompressionResult | None:
+        """按完整历史体积判断并追加历史摘要。
+
+        事件快照由调用方传入时，压缩会返回刚持久化的摘要事件；调用方提交
+        当前事务后可直接在内存中更新快照，避免再次完整读取 Session。
 
         参数说明：
         - ``session_id`` / ``tenant_id``：摘要事件所属的会话和租户；
         - ``query``：当前问题，供本轮历史体积和后续检索语义使用；
         - ``loop_config``：摘要触发阈值、最近窗口和摘要模型预算；
         - ``current_input``：本轮用户输入，计入压缩前后的输入预算；
-        - ``events``：可选的事件快照，不传时从 EventStore 读取；
-        - ``extra_tokens``：instructions、附件说明等本轮额外挂载文本的 token 数，
-          虽然这些文本不在历史事件中，仍必须计入压缩判断和摘要后的预算校验。
-
-        返回 ``True`` 表示追加了 ``CONTEXT_COMPACTED`` 事件；调用方必须提交
-        当前事务，否则摘要事件会回滚，下一轮还会重复压缩同一段历史。
+        - ``events``：可选的事件快照，不传时从事件读取端口加载；
+        - ``extra_tokens``：instructions、附件说明等本轮额外挂载文本的 token 数。
         """
         all_events = (
             list(events)
@@ -321,7 +329,7 @@ class ContextEngine:
         )
         all_events.sort(key=lambda event: event.sequence or 0)
         if not all_events:
-            return False
+            return None
 
         compaction_event, uncovered_events = self._split_at_last_compaction(all_events)
         uncovered_events = self._drop_failed_task_steps(uncovered_events)
@@ -340,7 +348,7 @@ class ContextEngine:
             max_tokens=recent_cap,
         )
         if not older_history_events:
-            return False
+            return None
 
         original_tokens = (
             self._history_tokens(compaction_event, uncovered_events, legacy_task_ids)
@@ -348,11 +356,11 @@ class ContextEngine:
             + extra_tokens
         )
         if original_tokens <= loop_config.context_compression_trigger_tokens:
-            return False
+            return None
 
         compress_messages = self._messages_for(older_history_events, legacy_task_ids)
         if len(compress_messages) < _MIN_COMPRESSIBLE_MESSAGES:
-            return False
+            return None
 
         if self._compressor is None:
             raise ContextCompressionError(
@@ -401,7 +409,7 @@ class ContextEngine:
                 "summary_attempts": attempts,
             },
         )
-        await self._event_writer.append(compaction_event)
+        persisted_event = await self._event_writer.append(compaction_event)
         LOGGER.info(
             "上下文历史已压缩",
             extra={
@@ -411,7 +419,10 @@ class ContextEngine:
                 "summary_attempts": attempts,
             },
         )
-        return True
+        return ContextCompressionResult(
+            event=persisted_event,
+            compressed_to_sequence=older_history_events[-1].sequence or 0,
+        )
 
     async def _select_window_events(
         self,
