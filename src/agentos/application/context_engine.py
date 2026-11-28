@@ -1000,14 +1000,20 @@ def _pack_chunks(
     返回的每个 chunk 都不会拆开一组 assistant tool_calls 与其 tool 结果。
     ``_summarize()`` 会依次执行：
     ``上一轮摘要 + chunk-1 → 新摘要``，再用 ``新摘要 + chunk-2`` 继续处理。
-    如果某个不可拆单元自身超过 ``limit_tokens``，这里不会偷偷截断，后续摘要
-    模型或预算校验会明确暴露问题。
+    如果某个不可拆单元自身超过 ``limit_tokens``，会在分块阶段显式失败，
+    不会向摘要模型发送必然超预算的请求。
     """
     chunks: list[list[ModelMessage]] = []
     current: list[ModelMessage] = []
     size = base_tokens
     for unit in _message_units(messages):
         unit_tokens = sum(message_tokens(message) for message in unit)
+        if unit_tokens + base_tokens > limit_tokens:
+            raise ContextCompressionError(
+                f"单个不可拆历史消息组约 {unit_tokens + base_tokens} token，"
+                f"超过摘要模型输入预算 {limit_tokens}",
+                stage="summarize",
+            )
         if current and size + unit_tokens > limit_tokens:
             chunks.append(current)
             current, size = [], base_tokens
