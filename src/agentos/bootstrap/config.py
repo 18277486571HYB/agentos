@@ -18,6 +18,10 @@ _DEFAULT_DATABASE_POOL_MIN = 2
 _DEFAULT_DATABASE_POOL_MAX = 10
 _DEFAULT_ES_INDEX_NAME = "agentos_events"
 _DEFAULT_ES_WRITE_INDEX_NAME = "agentos_events_v1"
+# 事件正文的建索引分析器。默认 ik_max_word 以正确切分中文；
+# 'simple'/'standard' 会把中文按单字切，BM25 几乎失去区分度。
+# 未安装 analysis-ik 的环境建索引时会明确失败，这比静默退回单字切分安全。
+_DEFAULT_ES_CONTENT_ANALYZER = "ik_max_word"
 _DEFAULT_EMBEDDING_MODEL = "text-embedding-v1"
 _DEFAULT_EMBEDDING_DIMS = 1536
 _DEFAULT_CONTEXT_RETRIEVAL_TOP_K = 10
@@ -120,6 +124,7 @@ class AppConfig:
     es_api_key: str = ""
     es_index_name: str = _DEFAULT_ES_INDEX_NAME
     es_write_index_name: str = _DEFAULT_ES_WRITE_INDEX_NAME
+    es_content_analyzer: str = _DEFAULT_ES_CONTENT_ANALYZER
     # 检索和重排
     embedding_model: str = _DEFAULT_EMBEDDING_MODEL
     embedding_dims: int = _DEFAULT_EMBEDDING_DIMS
@@ -253,6 +258,9 @@ class AppConfig:
             es_index_name=source.get("AGENTOS_ES_INDEX_NAME", _DEFAULT_ES_INDEX_NAME),
             es_write_index_name=source.get(
                 "AGENTOS_ES_WRITE_INDEX_NAME", _DEFAULT_ES_WRITE_INDEX_NAME
+            ),
+            es_content_analyzer=source.get(
+                "AGENTOS_ES_CONTENT_ANALYZER", _DEFAULT_ES_CONTENT_ANALYZER
             ),
             embedding_model=source.get("AGENTOS_EMBEDDING_MODEL", _DEFAULT_EMBEDDING_MODEL),
             embedding_dims=_read_int(
@@ -395,6 +403,8 @@ class AppConfig:
             raise ConfigurationError(
                 "AGENTOS_ES_INDEX_NAME 和 AGENTOS_ES_WRITE_INDEX_NAME 不能为空"
             )
+        if not self.es_content_analyzer.strip():
+            raise ConfigurationError("AGENTOS_ES_CONTENT_ANALYZER 不能为空")
         if self.environment not in {"local", "test"} and not self.chat_auth_url.strip():
             raise ConfigurationError("AGENTOS_CHAT_AUTH_URL 必须配置")
         if not self.ai_adapter.strip():

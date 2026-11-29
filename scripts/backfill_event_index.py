@@ -185,6 +185,7 @@ async def _run(args: argparse.Namespace) -> int:
                             cast(UoWFactory, lambda: PostgresUnitOfWork(pool))
                         ),
                         embedding_model=config.embedding_model,
+                        content_analyzer=config.es_content_analyzer,
                     )
                     await indexer.ensure_index(
                         read_alias=config.es_index_name,

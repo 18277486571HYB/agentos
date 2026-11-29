@@ -31,6 +31,10 @@ LOGGER = logging.getLogger(__name__)
 # ES 索引名，生产环境可通过配置覆盖
 _INDEX_NAME = "agentos_events"
 
+# 建索引与查询用不同粒度：建索引取最大切分提高召回，查询取粗粒度减少噪声。
+# 这是 IK 的推荐组合；其它分析器只声明 analyzer，不猜查询侧策略。
+_SEARCH_ANALYZER_BY_INDEX_ANALYZER = {"ik_max_word": "ik_smart"}
+
 
 def _event_to_content(event: AgentEvent) -> str:
     """从事件 payload 中提取可检索文本；无文本的生命周期事件保留结构化投影。"""
@@ -83,6 +87,7 @@ def _build_doc(event: AgentEvent, vector: list[float] | None) -> dict[str, Any]:
         document["content_vector"] = vector
     return document
 
+
 def _mapping_index_type(
     mapping_response: dict[str, Any],
     index_name: str,
@@ -97,6 +102,22 @@ def _mapping_index_type(
         return index_options.get("type")
 
     return None
+
+
+def _mapping_content_analyzer(
+    mapping_response: dict[str, Any],
+    index_name: str,
+) -> str | None:
+    """从 ES mapping 响应读取 content 字段的建索引分析器；未显式声明时为 None。"""
+    index_mapping = mapping_response.get(index_name)
+    if not isinstance(index_mapping, dict):
+        index_mapping = next(iter(mapping_response.values()), {})
+    mappings = index_mapping.get("mappings", {}) if isinstance(index_mapping, dict) else {}
+    properties = mappings.get("properties", {}) if isinstance(mappings, dict) else {}
+    content_mapping = properties.get("content", {}) if isinstance(properties, dict) else {}
+    analyzer = content_mapping.get("analyzer") if isinstance(content_mapping, dict) else None
+    return analyzer if isinstance(analyzer, str) else None
+
 
 def _mapping_dims(mapping_response: dict[str, Any], index_name: str) -> int | None:
     """从 ES mapping 响应读取 dense_vector 维度。"""
@@ -128,6 +149,7 @@ class ElasticsearchEventIndexer:
         embedding_dims: int | None = None,
         usage_recorder: UsageRecorder | None = None,
         embedding_model: str | None = None,
+        content_analyzer: str | None = None,
     ) -> None:
         self._es = es_client
         self._embedding = embedding_port
@@ -135,6 +157,18 @@ class ElasticsearchEventIndexer:
         self._embedding_dims = embedding_dims
         self._usage_recorder = usage_recorder
         self._embedding_model = embedding_model
+        self._content_analyzer = content_analyzer
+
+    def _content_mapping(self) -> dict[str, Any]:
+        """content 字段 mapping：分析器由配置决定，未配置时沿用 ES 默认。"""
+        mapping: dict[str, Any] = {"type": "text"}
+        if not self._content_analyzer:
+            return mapping
+        mapping["analyzer"] = self._content_analyzer
+        search_analyzer = _SEARCH_ANALYZER_BY_INDEX_ANALYZER.get(self._content_analyzer)
+        if search_analyzer is not None:
+            mapping["search_analyzer"] = search_analyzer
+        return mapping
 
     async def ensure_index(
         self,
@@ -160,7 +194,7 @@ class ElasticsearchEventIndexer:
                 "role": {"type": "keyword"},
                 "step_index": {"type": "integer"},
                 "correlation_id": {"type": "keyword"},
-                "content": {"type": "text"},
+                "content": self._content_mapping(),
                 "content_vector": {
                     "type": "dense_vector",
                     "dims": self._embedding_dims,
@@ -170,7 +204,7 @@ class ElasticsearchEventIndexer:
                         "type": "hnsw",
                         "m": 16,
                         "ef_construction": 100,
-                    }
+                    },
                 },
                 "occurred_at": {"type": "date"},
                 "payload": {"type": "object", "enabled": True},
@@ -197,6 +231,17 @@ class ElasticsearchEventIndexer:
                         f"实际={actual_type}，要求=hnsw；"
                         "请创建新的版本化索引并迁移数据"
                     )
+                if self._content_analyzer:
+                    actual_analyzer = _mapping_content_analyzer(
+                        mapping_response,
+                        write_index,
+                    )
+                    if actual_analyzer != self._content_analyzer:
+                        raise EventIndexerError(
+                            f"ES 正文分析器不匹配：实际={actual_analyzer}，"
+                            f"配置={self._content_analyzer}；"
+                            "分析器无法原地修改，请创建新的版本化索引并迁移数据"
+                        )
 
             aliases = {}
             try:

@@ -691,6 +691,7 @@ def _build_context_adapters(
         embedding_dims=config.embedding_dims,
         usage_recorder=usage_recorder,
         embedding_model=config.embedding_model,
+        content_analyzer=config.es_content_analyzer,
     )
 
     def context_engine_factory(event_store: Any) -> ContextEngine:
