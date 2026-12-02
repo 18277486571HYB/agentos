@@ -16,7 +16,7 @@
 WITH latest AS (
     SELECT DISTINCT ON (t.name)
            t.id, t.tenant_id, t.name, t.display_name, t.description,
-           t.version, t.status, t.risk_level, t.origin, t.visibility,
+           t.version, t.status, t.risk_level, t.origin,
            t.input_schema, t.output_schema, t.schema_version,
            t.runtime_endpoint, t.metadata, t.created_at, t.updated_at,
            to_tsvector('simple',
@@ -36,7 +36,7 @@ WITH latest AS (
     ORDER BY t.name, t.version DESC
 )
 SELECT id, tenant_id, name, display_name, description, version, status,
-       risk_level, origin, visibility, input_schema, output_schema, schema_version,
+       risk_level, origin, input_schema, output_schema, schema_version,
        runtime_endpoint, metadata, created_at, updated_at
 FROM latest
 WHERE document @@ websearch_to_tsquery('simple', $4)

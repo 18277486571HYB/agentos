@@ -39,6 +39,26 @@ _TERMINAL_SESSION_STATUSES: frozenset[SessionStatus] = frozenset({SessionStatus.
 
 
 @dataclass(frozen=True, slots=True)
+class SessionViewerScope:
+    """查询会话时的数据可见范围。
+
+    可见性按会话所属账号的当前部门判定：本人创建的一律可见，其余要求所属部门
+    落在 {@code dept_ids} 内。调岗后历史会话的可见性会随账号当前部门变化——
+    这里不做创建时快照，是因为会话数据目前没有独立的部门归属列，先以最小改动
+    堵住「同租户任意账号可列出全员会话」的越权。
+    """
+
+    user_id: str
+    unrestricted: bool
+    dept_ids: tuple[str, ...] = ()
+
+    @classmethod
+    def owner_only(cls, user_id: str) -> SessionViewerScope:
+        """没有授权副本时的兜底：只能看自己创建的会话。"""
+        return cls(user_id=user_id, unrestricted=False)
+
+
+@dataclass(frozen=True, slots=True)
 class Session:
     """Agent 的长期持久工作空间。
 

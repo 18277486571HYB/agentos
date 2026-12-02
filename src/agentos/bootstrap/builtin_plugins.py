@@ -20,6 +20,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from agentos.application.permission_catalog import tool_permission_code
 from agentos.domain.plugin import Plugin, PluginManifest, PluginStatus
 from agentos.domain.tool import RiskLevel, Tool, ToolOrigin, ToolSchema, ToolStatus
 from agentos.infrastructure.tools.admin_tools import ADMIN_TOOLS
@@ -456,7 +457,7 @@ async def _ensure_plugin_installed(uow: UnitOfWork, plugin_def: dict) -> None:
         version=version,
         description=plugin_def["description"],
         tools=tool_names,
-        required_scopes=[],
+        required_permissions=[],
         entry_endpoint=plugin_def["entry_endpoint"],
         manifest_hash=manifest_hash,
     )
@@ -527,6 +528,8 @@ async def _ensure_tools_registered(uow: UnitOfWork, plugin_def: dict, version: s
             existing_tool is not None
             and existing_tool.schema.input_schema == tool_def.get("input_schema", {})
             and existing_tool.description == tool_def["description"]
+            and existing_tool.metadata.get("required_permissions")
+            == [tool_permission_code(tool_def["name"])]
         ):
             continue
         schema = ToolSchema(
@@ -546,7 +549,10 @@ async def _ensure_tools_registered(uow: UnitOfWork, plugin_def: dict, version: s
             risk_level=RiskLevel.LOW,
             schema=schema,
             runtime_endpoint=plugin_def["entry_endpoint"],
-            metadata={"builtin": True},
+            metadata={
+                "builtin": True,
+                "required_permissions": [tool_permission_code(tool_def["name"])],
+            },
             created_at=existing_tool.created_at if existing_tool is not None else now,
             updated_at=now,
             origin=ToolOrigin.BUILTIN,

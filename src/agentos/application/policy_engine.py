@@ -7,7 +7,7 @@
 - 不持有任何全局可变状态；每次调用是独立的无状态决策。
 
 **本引擎不做风险审批**。工具能否被调用只由可见范围与用户授权决定
-（``visibility`` + ``os_tool_grants``，见 ``grant_authorized_names.sql``）；
+（见 ``grant_authorized_names.sql``）；
 ``risk_level`` 只用于展示与后续可能接入的交互式确认，不构成准入条件。
 """
 

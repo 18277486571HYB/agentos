@@ -22,17 +22,21 @@ from agentos.domain.admin_view import (
 )
 from agentos.domain.approval import Approval
 from agentos.domain.artifact import Artifact
+from agentos.domain.authorization_snapshot import (
+    AuthorizationSnapshotState,
+    AuthorizationSnapshotSubject,
+)
 from agentos.domain.event import AgentEvent
 from agentos.domain.loop import DeltaCallback, LoopConfig, ModelResponse, ToolCall, ToolResult
 from agentos.domain.operation import Operation
 from agentos.domain.plugin import Plugin, PluginStatus
 from agentos.domain.ports_settings import SettingsRepository
 from agentos.domain.run import AgentRun, AgentStep
-from agentos.domain.session import Session
+from agentos.domain.session import Session, SessionViewerScope
 from agentos.domain.task import RecoveryClaim, Task, TaskStatus
 from agentos.domain.tenant import Tenant
-from agentos.domain.tool import Tool, ToolOrigin, ToolStatus, ToolVisibility
-from agentos.domain.tool_authorization import ToolGrant, ToolGrantAction
+from agentos.domain.tool import Tool, ToolOrigin, ToolStatus
+from agentos.domain.tool_authorization import ToolGrantAction
 from agentos.domain.usage import (
     CostReconciliationItem,
     ToolUsageSummary,
@@ -115,14 +119,27 @@ class SessionRepository(Protocol):
         """新增或更新 Session（幂等）。"""
         ...
 
-    async def list_by_tenant(
+    async def list_visible(
         self,
         tenant_id: str,
+        scope: SessionViewerScope,
         *,
+        system_code: str,
         limit: int = 50,
         offset: int = 0,
     ) -> list[Session]:
-        """分页列出租户下的 Session，按 created_at 降序。"""
+        """分页列出查看者可见的 Session，按 created_at 降序。"""
+        ...
+
+    async def is_visible(
+        self,
+        session_id: uuid.UUID,
+        tenant_id: str,
+        scope: SessionViewerScope,
+        *,
+        system_code: str,
+    ) -> bool:
+        """查看者是否可以看到该 Session；会话不存在时返回 False。"""
         ...
 
 
@@ -442,6 +459,61 @@ class PluginRepository(Protocol):
 
 
 @runtime_checkable
+class AuthorizationSnapshotRepository(Protocol):
+    """本地授权快照的查询与原子替换端口。"""
+
+    async def state(self, tenant_id: str, system_code: str) -> AuthorizationSnapshotState | None:
+        """返回当前已提交快照状态。"""
+        ...
+
+    async def authorized_permissions(
+        self,
+        tenant_id: str,
+        user_id: str,
+        permission_codes: list[str],
+        system_code: str,
+    ) -> set[str]:
+        """返回当前 READY 快照中用户具备的权限码。"""
+        ...
+
+    async def all_grants(
+        self,
+        tenant_id: str,
+        system_code: str,
+    ) -> list[tuple[str, str]]:
+        """返回当前 READY 快照的完整授权行（user_id, permission_code）。"""
+        ...
+
+    async def all_subjects(
+        self,
+        tenant_id: str,
+        system_code: str,
+    ) -> list[AuthorizationSnapshotSubject]:
+        """返回当前 READY 快照的全部数据可见范围（回填进程内缓存用）。"""
+        ...
+
+    async def subject(
+        self,
+        tenant_id: str,
+        system_code: str,
+        user_id: str,
+    ) -> AuthorizationSnapshotSubject | None:
+        """返回单个用户的数据可见范围；无配置时为空。"""
+        ...
+
+    async def replace_snapshot(
+        self,
+        tenant_id: str,
+        system_code: str,
+        version: int,
+        grants: list[tuple[str, str]],
+        subjects: list[AuthorizationSnapshotSubject],
+    ) -> None:
+        """在当前事务中原子替换授权展开结果与数据可见范围。"""
+        ...
+
+
+@runtime_checkable
 class ToolRepository(Protocol):
     """工具注册表持久化端口。"""
 
@@ -540,43 +612,39 @@ class ToolRepository(Protocol):
 
 @runtime_checkable
 class ToolAuthorizationRepository(Protocol):
-    """OS 基座工具授权端口：谁可以使用哪些内部工具。
+    """OS 基座工具授权端口：工具侧的范围配置与执行期判定。
 
     授权键是工具名而非工具 id：工具版本升级或内置工具重同步换 id 后授权仍然有效。
+    用户侧的权限不落在这里——它来自 chat-auth 的授权副本。
     """
 
-    async def list_grants(
-        self,
-        tenant_id: str,
-        *,
-        user_id: str | None = None,
-        tool_name: str | None = None,
-    ) -> list[ToolGrant]:
-        """列出授权行，可按用户、按工具名收窄。"""
+    async def authorized_names(
+        self, tenant_id: str, user_id: str, names: list[str], *, system_code: str
+    ) -> set[str]:
+        """按默认拒绝的判定公式，返回 names 中该用户确实可用的工具名。
+
+        ``system_code`` 用于读取 chat-auth 同步来的授权副本（数据可见范围）。
+        """
         ...
 
-    async def upsert_grant(
-        self,
-        tenant_id: str,
-        user_id: str,
-        tool_name: str,
-        *,
-        granted_by: str = "",
-        reason: str = "",
+    async def list_dept_scope(self, tenant_id: str, name: str) -> list[str]:
+        """返回某工具限定的部门集合；空列表表示不限定部门。"""
+        ...
+
+    async def replace_dept_scope(
+        self, tenant_id: str, name: str, dept_ids: list[str]
     ) -> None:
-        """授予某用户使用某个内部工具的权限（幂等）。"""
+        """整体替换某工具的部门范围；传空列表表示取消限定。"""
         ...
 
-    async def delete_grant(self, tenant_id: str, user_id: str, tool_name: str) -> bool:
-        """撤销授权；返回 True 表示确实存在并被删除。"""
+    async def list_role_scope(self, tenant_id: str, name: str) -> list[str]:
+        """返回某工具限定的角色编码；空列表表示不限定角色。"""
         ...
 
-    async def authorized_names(self, tenant_id: str, user_id: str, names: list[str]) -> set[str]:
-        """按默认拒绝的判定公式，返回 names 中该用户确实可用的工具名。"""
-        ...
-
-    async def set_visibility(self, tenant_id: str, name: str, visibility: ToolVisibility) -> int:
-        """改写某工具名在租户下的可见范围；返回受影响行数。"""
+    async def replace_role_scope(
+        self, tenant_id: str, name: str, role_codes: list[str]
+    ) -> None:
+        """整体替换某工具的角色范围；传空列表表示取消限定。"""
         ...
 
     async def record_audit(
@@ -640,6 +708,7 @@ class UnitOfWork(Protocol):
     operations: OperationRepository
     tools: ToolRepository
     tool_auth: ToolAuthorizationRepository
+    authorization_snapshot: AuthorizationSnapshotRepository
     plugins: PluginRepository
     settings: SettingsRepository
     outbox: OutboxPort

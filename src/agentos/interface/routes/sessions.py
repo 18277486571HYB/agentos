@@ -15,7 +15,7 @@ import uuid
 from collections.abc import AsyncIterator
 from typing import Annotated, Any, cast
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
 
 from agentos.capability.attachment_catalog import DEFAULT_CATALOG
@@ -26,51 +26,18 @@ from agentos.domain.errors import (
 )
 from agentos.domain.inline_attachment import InlineAttachment
 from agentos.domain.ports_settings import SettingsResolver, SettingsSnapshot
+from agentos.interface.auth_deps import PrincipalDep
 from agentos.interface.dto import (
     CreateSessionRequest,
     SessionResponse,
     TaskResponse,
     UpdateSessionConfigRequest,
 )
-from agentos.security.ports import Principal
+from agentos.interface.permission_guard import require_permission
 
 LOGGER = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/v1", tags=["Session 与 Task"])
-
-
-# ---------------------------------------------------------------------------
-# 认证依赖
-# ---------------------------------------------------------------------------
-
-
-async def get_principal(request: Request) -> Principal:
-    from agentos.security.ports import AuthenticationError
-
-    auth_header = request.headers.get("Authorization", "")
-    if not auth_header.startswith("Bearer "):
-        raise AuthenticationError("缺少 Authorization: Bearer <token> 请求头")
-    token = auth_header[len("Bearer ") :]
-    verifier = request.app.state.container.token_verifier
-    principal = await verifier.verify(token)
-    # 入口限流：按已验证租户取令牌（未配置限流时零开销放行）。
-    from agentos.bootstrap.rate_limit_runtime import get_rate_limiter
-    from agentos.infrastructure.throttling.dependency import enforce
-
-    enforce(principal, get_rate_limiter())
-    # 租户状态：被暂停/删除的租户不得继续调用业务接口（管理面另有入口）。
-    from agentos.interface.platform_auth import ensure_tenant_active
-
-    await ensure_tenant_active(request, principal.tenant_id)
-    # RLS 配合：把已认证租户绑定到请求协程，后续本请求内所有 UoW 事务
-    # 自动注入 app.tenant_id；contextvar 随请求任务生死，无需显式清理。
-    from agentos.infrastructure.postgres.tenant_context import bind_tenant
-
-    bind_tenant(principal.tenant_id)
-    return principal
-
-
-PrincipalDep = Annotated[Principal, Depends(get_principal)]
 
 
 # ---------------------------------------------------------------------------
@@ -228,6 +195,7 @@ def _fallback_settings(request: Request) -> SettingsSnapshot:
 
 @router.post(
     "/sessions",
+    dependencies=[require_permission("agentos:api:session:create")],
     status_code=201,
     summary="创建 Session",
     description=(
@@ -264,6 +232,7 @@ async def create_session(
 
 @router.get(
     "/sessions/{session_id}",
+    dependencies=[require_permission("agentos:api:session:read")],
     summary="查询 Session",
     description="按 session_id 查询；跨租户访问返回 404。",
     response_model=SessionResponse,
@@ -283,6 +252,7 @@ async def get_session(
 
 @router.patch(
     "/sessions/{session_id}/config",
+    dependencies=[require_permission("agentos:api:session:update")],
     summary="更新 Session 运行配置",
     description=(
         "更新 Session 的指令、模型、工具与运行策略；标题与历史消息保持不变。"
@@ -324,6 +294,7 @@ async def update_session_config(
 
 @router.post(
     "/sessions/{session_id}/tasks",
+    dependencies=[require_permission("agentos:api:task:create")],
     status_code=202,
     summary="提交 Task",
     description=(
@@ -358,7 +329,6 @@ async def submit_task(
             session_id=session_id,
             input_message=text or "请分析这些文档",
             attachments=attachments,
-            principal_scopes=principal.scopes,
         )
     except NotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -371,6 +341,7 @@ async def submit_task(
 
 @router.get(
     "/sessions/{session_id}/tasks",
+    dependencies=[require_permission("agentos:api:task:read")],
     summary="列出 Session 的 Task",
     description="分页列出 Session 下的所有 Task，按 created_at 降序。",
     response_model=list[TaskResponse],
@@ -397,6 +368,7 @@ async def list_tasks(
 
 @router.delete(
     "/sessions/{session_id}/tasks/{task_id}",
+    dependencies=[require_permission("agentos:api:task:delete")],
     summary="取消 Task",
     description="取消 PENDING / RUNNING / WAITING / PAUSED 状态的 Task；已终态时返回 409。",
     response_model=TaskResponse,
@@ -591,6 +563,7 @@ async def _event_stream(
 
 @router.get(
     "/sessions/{session_id}/events/history",
+    dependencies=[require_permission("agentos:api:session:read")],
     summary="按序查询 Session 的已落库事件",
     description=(
         "以 JSON 数组一次性返回 Session 的事件，供控制台从事实源重建历史对话。\n\n"
@@ -618,6 +591,7 @@ async def list_session_events(
 
 @router.get(
     "/sessions/{session_id}/events",
+    dependencies=[require_permission("agentos:api:session:stream")],
     summary="订阅 Session SSE 事件流",
     description=(
         "以 SSE（Server-Sent Events）格式订阅 Session 的事件流。\n\n"

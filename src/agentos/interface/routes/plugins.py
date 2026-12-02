@@ -107,7 +107,9 @@ class UploadPluginRequest(BaseModel):
     version: str = "1.0.0"
     description: str = ""
     tools: list[ToolDefinitionInput] = Field(default_factory=list)
-    required_scopes: list[str] = Field(default_factory=list)
+    required_permissions: list[str] = Field(
+        default_factory=list, description="调用插件工具所需的 AgentOS 用户权限码"
+    )
     entry_endpoint: str = Field(
         ...,
         description=(
@@ -148,7 +150,7 @@ class PluginPackagePreview(BaseModel):
     version: str
     description: str
     entry_endpoint: str
-    required_scopes: list[str]
+    required_permissions: list[str]
     tools: list[PackageToolPreview]
     manifest_file: str
     ignored_files: list[str] = Field(
@@ -233,7 +235,7 @@ def _preview_response(package: PluginPackage) -> PluginPackagePreview:
         version=package.version,
         description=package.description,
         entry_endpoint=package.entry_endpoint,
-        required_scopes=list(package.required_scopes),
+        required_permissions=list(package.required_permissions),
         tools=[
             PackageToolPreview(
                 name=tool["name"],
@@ -266,7 +268,7 @@ async def upload_plugin(
             version=body.version,
             description=body.description,
             tools=[t.model_dump() for t in body.tools],
-            required_scopes=body.required_scopes,
+            required_permissions=body.required_permissions,
             entry_endpoint=body.entry_endpoint,
             metadata=body.metadata,
             actor=principal.user_id,
@@ -309,7 +311,7 @@ async def upload_plugin_package(
             version=package.version,
             description=package.description,
             tools=package.tools,
-            required_scopes=package.required_scopes,
+            required_permissions=package.required_permissions,
             entry_endpoint=package.entry_endpoint,
             metadata={
                 "package": True,

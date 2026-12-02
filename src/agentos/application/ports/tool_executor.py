@@ -52,7 +52,6 @@ class ToolExecutorPort(Protocol):
         session_id: str | None = None,
         task_id: str | None = None,
         attachments: list[InlineAttachment] | None = None,
-        principal_scopes: frozenset[str] | None = None,
         user_id: str | None = None,
         session_tool_names: Collection[str] | None = None,
     ) -> ToolResult:
@@ -67,7 +66,7 @@ class ToolExecutorPort(Protocol):
         是 Runtime 注入的可信执行上下文；模型不能自行伪造。``user_id`` 用于
         复核当前用户授权，``session_tool_names`` 用于复核会话允许的工具范围。
 
-        ``principal_scopes`` 是提交者令牌的权限集合，用于校验插件工具声明的
-        required_scopes；None 表示调用方未提供权限，不做该项校验。
+        工具调用授权只由 required_permissions + 本地权限快照判定；令牌里的
+        权限清单不参与，那条链路已废弃（角色与权限分配全部在 chat-auth 内部完成）。
         """
         ...

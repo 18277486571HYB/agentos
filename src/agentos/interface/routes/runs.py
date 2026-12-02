@@ -10,11 +10,11 @@
 from __future__ import annotations
 
 import uuid
-from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request
 
 from agentos.application.run_service import RunApplicationService
+from agentos.interface.auth_deps import PrincipalDep
 from agentos.interface.dto import (
     CreateRunRequest,
     CreateStepRequest,
@@ -22,7 +22,7 @@ from agentos.interface.dto import (
     StepResponse,
     UpdateRunStatusRequest,
 )
-from agentos.security.ports import Principal
+from agentos.interface.permission_guard import require_permission
 
 router = APIRouter(prefix="/v1", tags=["Agent 运行"])
 
@@ -30,34 +30,6 @@ router = APIRouter(prefix="/v1", tags=["Agent 运行"])
 # ---------------------------------------------------------------------------
 # 认证依赖：从 Authorization 头提取并验证 Bearer Token
 # ---------------------------------------------------------------------------
-
-
-async def get_principal(request: Request) -> Principal:
-    """从 Authorization: Bearer <token> 提取 Principal。
-
-    认证失败时抛出 AuthenticationError，由全局错误处理器映射为 401。
-    """
-    from agentos.security.ports import AuthenticationError
-
-    auth_header = request.headers.get("Authorization", "")
-    if not auth_header.startswith("Bearer "):
-        raise AuthenticationError("缺少 Authorization: Bearer <token> 请求头")
-    token = auth_header[len("Bearer ") :]
-    verifier = request.app.state.container.token_verifier
-    principal = await verifier.verify(token)
-    # 入口限流 + RLS 配合（见 sessions.py 同名依赖的说明）。
-    from agentos.bootstrap.rate_limit_runtime import get_rate_limiter
-    from agentos.infrastructure.postgres.tenant_context import bind_tenant
-    from agentos.infrastructure.throttling.dependency import enforce
-    from agentos.interface.platform_auth import ensure_tenant_active
-
-    enforce(principal, get_rate_limiter())
-    await ensure_tenant_active(request, principal.tenant_id)
-    bind_tenant(principal.tenant_id)
-    return principal
-
-
-PrincipalDep = Annotated[Principal, Depends(get_principal)]
 
 
 # ---------------------------------------------------------------------------
@@ -83,6 +55,7 @@ def _get_service(request: Request) -> RunApplicationService:
 
 @router.post(
     "/runs",
+    dependencies=[require_permission("agentos:api:run:create")],
     status_code=201,
     summary="创建 AgentRun",
     description=(
@@ -109,6 +82,7 @@ async def create_run(
 
 @router.get(
     "/runs/{run_id}",
+    dependencies=[require_permission("agentos:api:run:read")],
     summary="查询 AgentRun",
     description=(
         "按 `run_id` 查询指定运行。\n\n- 跨租户访问时返回 404，不暴露其他租户的资源存在性。"
@@ -128,6 +102,7 @@ async def get_run(
 
 @router.patch(
     "/runs/{run_id}/status",
+    dependencies=[require_permission("agentos:api:run:update")],
     summary="更新 AgentRun 状态",
     description=(
         "迁移运行的生命周期状态。\n\n"
@@ -160,6 +135,7 @@ async def update_run_status(
 
 @router.post(
     "/runs/{run_id}/steps",
+    dependencies=[require_permission("agentos:api:run:update")],
     status_code=201,
     summary="创建 AgentStep",
     description=(
@@ -189,6 +165,7 @@ async def create_step(
 
 @router.get(
     "/runs/{run_id}/steps",
+    dependencies=[require_permission("agentos:api:run:read")],
     summary="列出 AgentRun 的所有步骤",
     description=("返回指定运行下的全部步骤，按 `step_index` 升序排列。\n\n- 跨租户访问返回 404。"),
     response_model=list[StepResponse],

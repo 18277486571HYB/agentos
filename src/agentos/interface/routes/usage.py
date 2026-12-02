@@ -24,39 +24,15 @@ import uuid
 from datetime import datetime
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from agentos.application.usage_query_service import UsageQueryService
 from agentos.domain.usage import UsageCategory, UsageRecord, UsageSummary
-from agentos.security.ports import Principal
+from agentos.interface.auth_deps import PrincipalDep
+from agentos.interface.permission_guard import require_permission
 
 router = APIRouter(prefix="/v1", tags=["用量计量"])
-
-
-async def get_principal(request: Request) -> Principal:
-    """从 Authorization: Bearer <token> 提取 Principal（与 runs 路由同一套语义）。"""
-    from agentos.security.ports import AuthenticationError
-
-    auth_header = request.headers.get("Authorization", "")
-    if not auth_header.startswith("Bearer "):
-        raise AuthenticationError("缺少 Authorization: Bearer <token> 请求头")
-    token = auth_header[len("Bearer ") :]
-    verifier = request.app.state.container.token_verifier
-    principal = await verifier.verify(token)
-
-    from agentos.bootstrap.rate_limit_runtime import get_rate_limiter
-    from agentos.infrastructure.postgres.tenant_context import bind_tenant
-    from agentos.infrastructure.throttling.dependency import enforce
-    from agentos.interface.platform_auth import ensure_tenant_active
-
-    enforce(principal, get_rate_limiter())
-    await ensure_tenant_active(request, principal.tenant_id)
-    bind_tenant(principal.tenant_id)
-    return principal
-
-
-PrincipalDep = Annotated[Principal, Depends(get_principal)]
 
 
 def _get_service(request: Request) -> UsageQueryService:
@@ -212,6 +188,7 @@ class QuotaResponse(BaseModel):
 
 @router.get(
     "/usage/summary",
+    dependencies=[require_permission("agentos:api:usage:read")],
     summary="租户用量汇总",
     description=(
         "返回指定窗口内的模型 token 与 New API 权威费用、按模型明细，以及工具调用次数。\n\n"
@@ -240,6 +217,7 @@ async def get_usage_summary(
 
 @router.get(
     "/usage/records",
+    dependencies=[require_permission("agentos:api:usage:read")],
     summary="租户用量明细",
     description=(
         "按时间倒序返回用量事实记录，可按 `category` 与 `tool_name` 过滤。\n\n"
@@ -289,6 +267,7 @@ async def list_usage_records(
 
 @router.get(
     "/usage/quota",
+    dependencies=[require_permission("agentos:api:usage:read")],
     summary="租户配额状态",
     description=(
         "返回当前租户的配额上限、已用量与剩余量。\n\n"

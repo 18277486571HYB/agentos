@@ -27,6 +27,7 @@ from collections.abc import Callable, Collection
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Protocol
 
+from agentos.application.permission_catalog import tool_permission_code
 from agentos.application.plugin_governance import (
     compute_manifest_hash,
     validate_plugin_declaration,
@@ -89,7 +90,7 @@ class PluginService:
         version: str,
         description: str,
         tools: list[dict[str, Any]],
-        required_scopes: list[str],
+        required_permissions: list[str],
         entry_endpoint: str,
         metadata: dict[str, Any] | None = None,
         actor: str | None = None,
@@ -107,7 +108,7 @@ class PluginService:
             manifest_name=manifest_name,
             entry_endpoint=entry_endpoint,
             tool_definitions=tool_definitions,
-            required_scopes=required_scopes,
+            required_permissions=required_permissions,
             endpoint_allowlist=self._endpoint_allowlist,
         )
         manifest_hash = compute_manifest_hash(
@@ -123,7 +124,7 @@ class PluginService:
             version=version,
             description=description,
             tools=[item["name"] for item in tool_definitions],
-            required_scopes=required_scopes,
+            required_permissions=required_permissions,
             entry_endpoint=entry_endpoint,
             manifest_hash=manifest_hash,
             tool_definitions=tuple(tool_definitions),
@@ -273,13 +274,9 @@ class PluginService:
                 else None
             ),
         )
-        definitions = [
-            _normalize_tool_definition(item) for item in discovered if item.get("name")
-        ]
+        definitions = [_normalize_tool_definition(item) for item in discovered if item.get("name")]
         if not definitions:
-            raise InvalidArgumentError(
-                f"MCP 服务端 {endpoint} 未返回任何工具，拒绝安装空插件"
-            )
+            raise InvalidArgumentError(f"MCP 服务端 {endpoint} 未返回任何工具，拒绝安装空插件")
         return definitions
 
     async def uninstall_plugin(self, *, plugin_id: uuid.UUID, tenant_id: str) -> Plugin:
@@ -353,8 +350,7 @@ def _build_tools(plugin: Plugin, definitions: list[dict[str, Any]]) -> list[Tool
 
     ``definitions`` 对内置插件来自 manifest 声明，对外部 MCP 插件来自
     服务端 ``tools/list``；两者形状一致（name / description / input_schema）。
-    ``required_scopes`` 写进工具 metadata：执行期据此判定调用方是否具备
-    插件声明的权限（见 RuntimeToolExecutor）。
+    插件声明的 ``required_permissions`` 与工具自身权限码一起写进 metadata；
     ``origin=EXTERNAL`` 标记工具来源，管理端据此区分内置工具与插件工具。
     ``plugin_id`` 写进 metadata：卸载时按插件精确定位工具，避免同名工具串扰。
     """
@@ -365,9 +361,7 @@ def _build_tools(plugin: Plugin, definitions: list[dict[str, Any]]) -> list[Tool
             tenant_id=plugin.tenant_id,
             name=tool_name,
             display_name=tool_name,
-            description=str(
-                definition.get("description") or f"由插件 {plugin.manifest.name} 提供"
-            ),
+            description=str(definition.get("description") or f"由插件 {plugin.manifest.name} 提供"),
             version=plugin.manifest.version,
             risk_level=RiskLevel(_normalize_risk_level(definition.get("risk_level"))),
             schema=ToolSchema(
@@ -376,7 +370,11 @@ def _build_tools(plugin: Plugin, definitions: list[dict[str, Any]]) -> list[Tool
             ),
             runtime_endpoint=plugin.manifest.entry_endpoint,
             metadata={
-                "required_scopes": list(plugin.manifest.required_scopes),
+                "required_permissions": list(
+                    dict.fromkeys(
+                        [*plugin.manifest.required_permissions, tool_permission_code(tool_name)]
+                    )
+                ),
                 "plugin_id": str(plugin.id),
                 "plugin_name": plugin.manifest.name,
                 **(

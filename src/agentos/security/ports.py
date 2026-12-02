@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from enum import Enum, StrEnum
+from enum import StrEnum
 from typing import Protocol, runtime_checkable
 
 # ──────────────────────────────────────────────
@@ -107,36 +107,6 @@ class AppIdentity:
     is_active: bool
 
 
-class PermissionEffect(Enum):
-    """权限决策结果。"""
-
-    ALLOW = "allow"
-    DENY = "deny"
-
-
-@dataclass(frozen=True, slots=True)
-class PlatformPermission:
-    """平台层权限声明（来自 chat-auth 权限注册）。"""
-
-    code: str
-    """权限码，格式：{app_id}.{group}.{action}，例如 agentos.run.create"""
-    app_id: str
-    group_name: str
-    effect: PermissionEffect = PermissionEffect.ALLOW
-
-
-@dataclass(frozen=True, slots=True)
-class ResourceAuthorization:
-    """资源级授权决策结果，用于审计和策略记录。"""
-
-    principal: Principal
-    resource_type: str
-    resource_id: str
-    action: str
-    effect: PermissionEffect
-    reason: str
-
-
 # ──────────────────────────────────────────────
 # 错误类型
 # ──────────────────────────────────────────────
@@ -186,8 +156,7 @@ class TenantScopeResolver(Protocol):
         principal: Principal,
         requested_tenant_id: str | None,
         policy: TenantScopePolicy,
-    ) -> TenantScope:
-        ...
+    ) -> TenantScope: ...
 
 
 @runtime_checkable
@@ -202,22 +171,4 @@ class AuthorizationService(Protocol):
         action: str,
         resource_type: str,
         resource_id: str | None = None,
-    ) -> None:
-        ...
-
-
-@runtime_checkable
-class PermissionChecker(Protocol):
-    """查询调用方是否持有指定平台权限的端口接口。"""
-
-    async def has_permission(
-        self,
-        principal: Principal,
-        permission_code: str,
-    ) -> bool:
-        """返回 True 表示有权，False 表示无权。网络失败时 fail closed 返回 False。"""
-        ...
-
-    async def list_permissions(self, principal: Principal) -> list[PlatformPermission]:
-        """返回 principal 在当前租户下的全部平台权限列表。"""
-        ...
+    ) -> None: ...

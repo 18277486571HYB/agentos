@@ -16,7 +16,7 @@ from typing import Any
 
 import asyncpg  # type: ignore[import-untyped]
 
-from agentos.domain.session import Session, SessionStatus
+from agentos.domain.session import Session, SessionStatus, SessionViewerScope
 
 _SQL_DIR = Path(__file__).parent / "sql"
 
@@ -29,6 +29,7 @@ _SQL_SELECT = _load_sql("session_select.sql")
 _SQL_SELECT_FOR_UPDATE = _load_sql("session_select_for_update.sql")
 _SQL_INSERT = _load_sql("session_insert.sql")
 _SQL_LIST = _load_sql("session_list.sql")
+_SQL_VISIBLE = _load_sql("session_visible.sql")
 
 
 def _utc(dt: datetime | None) -> datetime | None:
@@ -85,12 +86,42 @@ class PostgresSessionRepository:
             session.updated_at,
         )
 
-    async def list_by_tenant(
+    async def list_visible(
         self,
         tenant_id: str,
+        scope: SessionViewerScope,
         *,
+        system_code: str,
         limit: int = 50,
         offset: int = 0,
     ) -> list[Session]:
-        rows = await self._conn.fetch(_SQL_LIST, tenant_id, limit, offset)
+        rows = await self._conn.fetch(
+            _SQL_LIST,
+            tenant_id,
+            scope.user_id,
+            scope.unrestricted,
+            list(scope.dept_ids),
+            system_code,
+            limit,
+            offset,
+        )
         return [_row_to_session(r) for r in rows]
+
+    async def is_visible(
+        self,
+        session_id: uuid.UUID,
+        tenant_id: str,
+        scope: SessionViewerScope,
+        *,
+        system_code: str,
+    ) -> bool:
+        visible = await self._conn.fetchval(
+            _SQL_VISIBLE,
+            session_id,
+            tenant_id,
+            scope.user_id,
+            scope.unrestricted,
+            list(scope.dept_ids),
+            system_code,
+        )
+        return bool(visible)

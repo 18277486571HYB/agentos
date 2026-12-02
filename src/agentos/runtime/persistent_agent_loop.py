@@ -147,7 +147,6 @@ class PersistentLoopRequest:
     lease_worker_id: str | None = None
     fencing_token: int | None = None
     attachments: list[InlineAttachment] | None = None
-    principal_scopes: frozenset[str] | None = None
 
 
 class _LoopCancelled(Exception):
@@ -330,7 +329,6 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
             lease_worker_id=request.lease_worker_id,
             fencing_token=request.fencing_token,
             attachments=request.attachments,
-            principal_scopes=request.principal_scopes,
         )
 
     async def _run_task(
@@ -345,7 +343,6 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         lease_worker_id: str | None = None,
         fencing_token: int | None = None,
         attachments: list[InlineAttachment] | None = None,
-        principal_scopes: frozenset[str] | None = None,
     ) -> PersistentLoopResult:
         """执行一个完整 Task 的 Agent Loop，返回执行结果。
 
@@ -369,8 +366,6 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         ``attachments`` 是随任务消息内联传入的附件，只在本次执行的内存中存在；
         工具按 ID 读取字节，任务结束即释放，不落库不落盘。
 
-        ``principal_scopes`` 是提交者令牌的权限集合；None 表示不校验，
-        非 None 时插件工具声明的 required_scopes 必须为其子集。
         """
         if lease_check is not None:
             await lease_check()
@@ -522,7 +517,6 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                         lease_worker_id=lease_worker_id,
                         fencing_token=fencing_token,
                         attachments=attachments,
-                        principal_scopes=principal_scopes,
                         user_id=session_user_id,
                         session_tool_names=session_tool_names,
                         injected_tool_names=injected_tool_names,
@@ -702,7 +696,6 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     lease_worker_id=lease_worker_id,
                     fencing_token=fencing_token,
                     attachments=attachments,
-                    principal_scopes=principal_scopes,
                     user_id=session_user_id,
                     session_tool_names=session_tool_names,
                     injected_tool_names=injected_tool_names,
@@ -929,10 +922,10 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
             async with uow as u:
                 engine = self._context_engine_factory(u.events)
                 events = await u.events.load_session_events(session_id, tenant_id)
-                reserved_tokens = estimate_tokens(instructions) + estimate_tokens(
-                    self._platform_instructions
-                ) + estimate_tokens(
-                    attachment_note or ""
+                reserved_tokens = (
+                    estimate_tokens(instructions)
+                    + estimate_tokens(self._platform_instructions)
+                    + estimate_tokens(attachment_note or "")
                 )
                 compression = await engine.compress_context(
                     session_id=session_id,
@@ -974,9 +967,11 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
             uow = self._uow_factory()
             async with uow as u:
                 engine = _ApplicationEngine(u.events, _EmptyContextRetriever())
-                reserved_tokens = estimate_tokens(instructions) + estimate_tokens(
-                    self._platform_instructions
-                ) + estimate_tokens(attachment_note or "")
+                reserved_tokens = (
+                    estimate_tokens(instructions)
+                    + estimate_tokens(self._platform_instructions)
+                    + estimate_tokens(attachment_note or "")
+                )
                 context = await engine.build(
                     instructions=instructions,
                     platform_instructions=self._platform_instructions,
@@ -1317,7 +1312,6 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         lease_worker_id: str | None = None,
         fencing_token: int | None = None,
         attachments: list[InlineAttachment] | None = None,
-        principal_scopes: frozenset[str] | None = None,
         user_id: str | None = None,
         session_tool_names: Collection[str] | None = None,
         injected_tool_names: Collection[str] = (),
@@ -1352,7 +1346,6 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 lease_worker_id=lease_worker_id,
                 fencing_token=fencing_token,
                 attachments=attachments,
-                principal_scopes=principal_scopes,
                 user_id=user_id,
                 session_tool_names=session_tool_names,
                 injected_tool_names=injected_tool_names,
@@ -1383,7 +1376,6 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         lease_worker_id: str | None = None,
         fencing_token: int | None = None,
         attachments: list[InlineAttachment] | None = None,
-        principal_scopes: frozenset[str] | None = None,
         user_id: str | None = None,
         session_tool_names: Collection[str] | None = None,
         injected_tool_names: Collection[str] = (),
@@ -1453,7 +1445,6 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                         session_id=str(session_id),
                         task_id=str(task_id),
                         attachments=attachments,
-                        principal_scopes=principal_scopes,
                         user_id=user_id,
                         session_tool_names=session_tool_names,
                     ),
@@ -1779,9 +1770,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
             return [], False
 
         budget = (
-            budget_bytes
-            if budget_bytes is not None
-            else LoopConfig().tool_injection_budget_bytes
+            budget_bytes if budget_bytes is not None else LoopConfig().tool_injection_budget_bytes
         )
 
         uow = self._uow_factory()

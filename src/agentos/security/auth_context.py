@@ -81,18 +81,3 @@ class AuthContextDep:
         if not isinstance(state_auth, AuthContext):
             raise AuthenticationError("AuthContext 未建立，请确认认证中间件已正确加载")
         return state_auth
-
-    @staticmethod
-    def require_permission(
-        auth_context: AuthContext,
-        permission_code: str,
-    ) -> None:
-        """同步检查 principal 的 scopes 是否包含指定权限码（粗粒度快速检查）。
-
-        细粒度权限（平台权限注册表中的 PlatformPermission）需通过
-        PermissionChecker.has_permission() 进行异步查询，不在此处处理。
-        """
-        if permission_code not in auth_context.principal.scopes:
-            from agentos.security.ports import AuthorizationError
-
-            raise AuthorizationError(f"权限不足：缺少 {permission_code!r}，无法执行此操作")

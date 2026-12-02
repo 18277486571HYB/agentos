@@ -1,7 +1,7 @@
 """RuntimeToolExecutor：解析工具定义、校验权限，再分派给真正的执行器。
 
 职责边界：
-- 应用层只做「查注册表 → 校验会话范围与工具授权 → 校验 required_scopes → 分派」，
+- 应用层只做「查注册表 → 校验会话范围与工具授权 → 校验 AgentOS 用户权限快照 → 分派」，
   不引入 MCP 客户端 / SQL。
 - 基础设施层的 ``McpToolExecutor`` 负责 inprocess:// 与 http(s):// 的实际执行
   （内置工具内部再委托 ``InProcessToolExecutor``，外部插件走 MCP Streamable HTTP）。
@@ -80,15 +80,14 @@ class EndpointToolExecutor(Protocol):
 class RuntimeToolExecutor:
     """按注册表里的 runtime_endpoint 分派执行，并强制会话范围与授权。
 
-    ``principal_scopes`` 为 None 表示调用方未提供权限集合（内部调用、旧装配），
-    此时不做 scope 判定——内置工具本身 required_scopes 为空集，判定恒通过，
-    行为与引入该逻辑之前一致；真实请求路径由 API 传入已认证凭据的 scopes。
-
     ``user_id`` 与 ``session_tool_names`` 是 OS 基座授权的执行边界复核：
     - ``session_tool_names`` 非 None 时，工具必须在该会话配置的工具列表内；
-    - ``user_id`` 非 None 时，工具必须仍在 ``grant_authorized_names.sql`` 的
-      可用集合内（覆盖 ACTIVE、租户下线、visibility、os_tool_grants）。
-    两者为 None 时跳过对应检查，仅用于不经过会话配置的底层排障入口。
+    - ``user_id`` 是必填的执行主体；缺失时默认拒绝（fail closed），
+      工具必须仍在 ``grant_authorized_names.sql`` 的可用集合内，且其
+      ``required_permissions`` 必须包含在本地授权快照中。
+
+    令牌里的权限清单不参与工具准入：角色、部门与权限分配全部在 chat-auth
+    内部完成，执行期只认本地授权快照。
     """
 
     def __init__(
@@ -98,12 +97,17 @@ class RuntimeToolExecutor:
         endpoint_executor: EndpointToolExecutor,
         policy_engine: PolicyEngineProtocol | None = None,
         quota_service: QuotaServiceProtocol | None = None,
+        permission_cache: Any | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._endpoint_executor = endpoint_executor
         # 未注入时跳过策略检查（旧装配、纯单测）；Worker 装配点会注入真实实例。
         self._policy_engine = policy_engine
         self._quota_service = quota_service
+        # 进程内授权缓存；未注入时构造一个空实例，等价于「永远未命中、回退查库」。
+        from agentos.application.authorization_cache import AuthorizationSnapshotCache
+
+        self._permission_cache = permission_cache or AuthorizationSnapshotCache()
 
     async def execute(
         self,
@@ -116,11 +120,10 @@ class RuntimeToolExecutor:
         session_id: str | None = None,
         task_id: str | None = None,
         attachments: list[InlineAttachment] | None = None,
-        principal_scopes: frozenset[str] | None = None,
         user_id: str | None = None,
         session_tool_names: Collection[str] | None = None,
     ) -> ToolResult:
-        """解析工具 → 校验会话范围与授权 → 校验 required_scopes → 分派执行。"""
+        """解析工具 → 校验会话范围与授权 → 校验权限快照 → 分派执行。"""
         if session_tool_names is not None and call.tool_name not in session_tool_names:
             raise ToolAuthorizationError(f"工具 {call.tool_name!r} 不在当前会话配置的工具范围内")
 
@@ -128,16 +131,12 @@ class RuntimeToolExecutor:
         if tool is None:
             raise ToolNotFoundError(f"工具 {call.tool_name!r} 不存在或不可调用")
 
-        if user_id is not None:
-            await self._assert_authorized(tenant_id, user_id, call.tool_name)
-
-        if principal_scopes is not None:
-            required = _required_scopes(tool.metadata)
-            if not required.issubset(principal_scopes):
-                missing = sorted(required - principal_scopes)
-                raise ToolAuthorizationError(
-                    f"工具 {call.tool_name!r} 需要权限 {missing}，当前凭据不具备"
-                )
+        if user_id is None:
+            # 默认拒绝：没有执行主体就无法做任何授权判定，宁可拒绝也不放行。
+            # 仅限不经过会话配置的底层排障入口显式绕过（见类 docstring）。
+            raise ToolAuthorizationError(f"工具 {call.tool_name!r} 缺少执行主体，拒绝执行")
+        await self._assert_authorized(tenant_id, user_id, call.tool_name)
+        await self._assert_permission_snapshot(tenant_id, user_id, tool)
 
         await self._apply_policy(tool=tool, tenant_id=tenant_id, run_id=run_id)
 
@@ -174,6 +173,29 @@ class RuntimeToolExecutor:
             allowed = await active.tool_auth.authorized_names(tenant_id, user_id, [tool_name])
         if tool_name not in allowed:
             raise ToolAuthorizationError(f"工具 {tool_name!r} 未获授权或已不在可见范围内，拒绝执行")
+
+    async def _assert_permission_snapshot(self, tenant_id: str, user_id: str, tool: Tool) -> None:
+        """检查 chat-auth 同步到本地的 AgentOS 权限副本；快照缺失时默认拒绝。"""
+        required = _required_permissions(tool.metadata)
+        if not required:
+            raise ToolAuthorizationError(f"工具 {tool.name!r} 未声明 AgentOS 权限，拒绝执行")
+        allowed = self._permission_cache.permissions_for(tenant_id, user_id)
+        if allowed is None:
+            # 缓存未命中（进程刚起 / 新用户）：回退查一次库，并仅供本次判定。
+            # 不回填缓存——回填只由快照同步负责，避免把过期结果写进内存。
+            uow = self._uow_factory()
+            async with uow as active:
+                allowed = frozenset(
+                    await active.authorization_snapshot.authorized_permissions(
+                        tenant_id,
+                        user_id,
+                        sorted(required),
+                        "agentos",
+                    )
+                )
+        if not required.issubset(allowed):
+            missing = sorted(required - allowed)
+            raise ToolAuthorizationError(f"工具 {tool.name!r} 缺少本地授权权限：{missing}")
 
     async def _apply_policy(
         self,
@@ -220,9 +242,9 @@ class RuntimeToolExecutor:
         return await self._quota_service.get_quota_status(tenant_id=tenant_id)
 
 
-def _required_scopes(metadata: dict[str, object]) -> frozenset[str]:
-    """从工具 metadata 读取插件声明的权限集合；缺失或非法视为空集。"""
-    raw = metadata.get("required_scopes")
+def _required_permissions(metadata: dict[str, object]) -> frozenset[str]:
+    """从工具 metadata 读取 AgentOS 用户权限集合；缺失或非法视为空集。"""
+    raw = metadata.get("required_permissions")
     if not isinstance(raw, (list, tuple)):
         return frozenset()
     return frozenset(str(item) for item in raw if isinstance(item, str))

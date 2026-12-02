@@ -16,8 +16,9 @@ from fastapi import APIRouter, HTTPException, Request, Response
 
 from agentos.domain.artifact import ArtifactStatus
 from agentos.domain.errors import NotFoundError, PolicyViolationError
+from agentos.interface.auth_deps import PrincipalDep
 from agentos.interface.dto import ArtifactResponse
-from agentos.interface.routes.sessions import PrincipalDep
+from agentos.interface.permission_guard import require_permission
 
 if TYPE_CHECKING:
     from agentos.application.artifact_service import ArtifactApplicationService
@@ -40,6 +41,7 @@ def _get_artifact_svc(request: Request) -> ArtifactApplicationService:
 
 @router.get(
     "/sessions/{session_id}/tasks/{task_id}/artifacts",
+    dependencies=[require_permission("agentos:api:artifact:read")],
     summary="列出 Task 产出的文件",
     description="列出模型通过内置文档写入工具保存的文件，按创建时间升序。",
     response_model=list[ArtifactResponse],
@@ -64,6 +66,7 @@ async def list_task_artifacts(
 
 @router.get(
     "/sessions/{session_id}/artifacts/{artifact_id}/content",
+    dependencies=[require_permission("agentos:api:artifact:read")],
     summary="读取产物内容",
     description=(
         "返回文件的原始字节，`Content-Disposition: inline`，"

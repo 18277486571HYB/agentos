@@ -29,8 +29,8 @@ class ToolStatus(StrEnum):
 class RiskLevel(StrEnum):
     """工具调用风险等级，只用于展示与排序，不参与准入判定。
 
-    准入只看可见范围与用户授权（``visibility`` + ``os_tool_grants``）；
-    风险等级留给后续「与用户交互式确认」决定是否需要额外提示。
+    准入由权限码与角色/部门范围决定；风险等级留给后续「与用户交互式确认」
+    决定是否需要额外提示。
     """
 
     LOW = "low"  # 只读/幂等操作
@@ -44,17 +44,6 @@ class ToolOrigin(StrEnum):
 
     BUILTIN = "builtin"  # 随代码发布的内置工具，bootstrap 幂等同步，租户不可删除
     EXTERNAL = "external"  # 租户上传插件声明的工具，随插件安装/卸载改变可用性
-
-
-class ToolVisibility(StrEnum):
-    """工具的可见范围，决定是否需要对用户逐个授权。
-
-    PUBLIC 对所有租户用户可见可用；INTERNAL 默认不可见，需 os_tool_grants
-    中存在 (tenant_id, user_id, tool_name) 授权行才可用（默认拒绝）。
-    """
-
-    PUBLIC = "public"
-    INTERNAL = "internal"
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,7 +77,6 @@ class Tool:
     origin: ToolOrigin = ToolOrigin.EXTERNAL
     # 可见范围：INTERNAL 的工具只有被显式授权的用户才能看到并调用。
     # 默认 PUBLIC，保证存量工具升级后行为不变。
-    visibility: ToolVisibility = ToolVisibility.PUBLIC
 
     @classmethod
     def create(
@@ -104,7 +92,6 @@ class Tool:
         runtime_endpoint: str,
         metadata: dict[str, Any] | None = None,
         origin: ToolOrigin = ToolOrigin.EXTERNAL,
-        visibility: ToolVisibility = ToolVisibility.PUBLIC,
     ) -> Tool:
         now = datetime.now(UTC)
         return cls(
@@ -122,7 +109,6 @@ class Tool:
             created_at=now,
             updated_at=now,
             origin=origin,
-            visibility=visibility,
         )
 
     def _with(self, *, status: ToolStatus) -> Tool:
@@ -141,27 +127,6 @@ class Tool:
             created_at=self.created_at,
             updated_at=datetime.now(UTC),
             origin=self.origin,
-            visibility=self.visibility,
-        )
-
-    def with_visibility(self, visibility: ToolVisibility) -> Tool:
-        """调整工具的可见范围；状态、schema 与其它字段保持不变。"""
-        return Tool(
-            id=self.id,
-            tenant_id=self.tenant_id,
-            name=self.name,
-            display_name=self.display_name,
-            description=self.description,
-            version=self.version,
-            status=self.status,
-            risk_level=self.risk_level,
-            schema=self.schema,
-            runtime_endpoint=self.runtime_endpoint,
-            metadata=self.metadata,
-            created_at=self.created_at,
-            updated_at=datetime.now(UTC),
-            origin=self.origin,
-            visibility=visibility,
         )
 
     def publish(self) -> Tool:

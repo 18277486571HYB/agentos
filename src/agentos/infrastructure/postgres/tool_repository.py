@@ -22,7 +22,6 @@ from agentos.domain.tool import (
     ToolOrigin,
     ToolSchema,
     ToolStatus,
-    ToolVisibility,
 )
 
 _SQL_DIR = Path(__file__).parent / "sql"
@@ -96,7 +95,6 @@ def _row_to_tool(row: asyncpg.Record) -> Tool:
         created_at=_as_utc(row["created_at"]),
         updated_at=_as_utc(row["updated_at"]),
         origin=ToolOrigin(str(row["origin"])),
-        visibility=ToolVisibility(str(row["visibility"])),
     )
 
 
@@ -151,7 +149,6 @@ class PostgresToolRepository:
             tool.created_at,
             tool.updated_at,
             tool.origin.value,
-            tool.visibility.value,
         )
 
     async def list_by_names(self, names: list[str], tenant_id: str) -> list[Tool]:

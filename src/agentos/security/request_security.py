@@ -116,8 +116,8 @@ class DefaultTenantScopeResolver:
 class ScopeAuthorizationService:
     """不依赖外部权限服务的最小 scope 授权适配器。"""
 
-    def __init__(self, *, required_scopes: dict[str, str] | None = None) -> None:
-        self._required_scopes = dict(required_scopes or {})
+    def __init__(self, *, required_external_scopes: dict[str, str] | None = None) -> None:
+        self._required_external_scopes = dict(required_external_scopes or {})
 
     async def authorize(
         self,
@@ -129,7 +129,7 @@ class ScopeAuthorizationService:
         resource_id: str | None = None,
     ) -> None:
         del tenant_scope, resource_type, resource_id
-        required = self._required_scopes.get(action)
+        required = self._required_external_scopes.get(action)
         if required is not None and required not in principal.scopes:
             raise AuthorizationError("权限不足")
 
@@ -140,5 +140,5 @@ TenantScopeResolverPort = TenantScopeResolver
 def observability_authorization_service() -> ScopeAuthorizationService:
     """构造默认可观测性授权策略，便于 MCP/外部适配器复用。"""
     return ScopeAuthorizationService(
-        required_scopes={"observability.read": OBSERVABILITY_READ_SCOPE}
+        required_external_scopes={"observability.read": OBSERVABILITY_READ_SCOPE}
     )

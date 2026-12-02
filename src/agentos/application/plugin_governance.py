@@ -69,7 +69,7 @@ def validate_plugin_declaration(
     manifest_name: str,
     entry_endpoint: str,
     tool_definitions: Sequence[Mapping[str, Any]],
-    required_scopes: Sequence[str],
+    required_permissions: Sequence[str],
     endpoint_allowlist: Collection[str] = (),
 ) -> None:
     """校验一次插件上传的全部声明；不合法时抛 ``InvalidArgumentError``。"""
@@ -123,13 +123,14 @@ def validate_plugin_declaration(
                 f"上限 {MAX_TOOL_SCHEMA_BYTES} 字节"
             )
 
-    if len(required_scopes) > MAX_REQUIRED_SCOPES:
+    if len(required_permissions) > MAX_REQUIRED_SCOPES:
         raise InvalidArgumentError(
-            f"required_scopes 过多（{len(required_scopes)} 个），上限 {MAX_REQUIRED_SCOPES} 个"
+            f"required_permissions 过多（{len(required_permissions)} 个），"
+            f"上限 {MAX_REQUIRED_SCOPES} 个"
         )
-    for scope in required_scopes:
-        if len(scope) > MAX_SCOPE_CHARS:
-            raise InvalidArgumentError(f"required_scopes 中的权限码过长：{scope[:32]}…")
+    for permission in required_permissions:
+        if len(permission) > MAX_SCOPE_CHARS:
+            raise InvalidArgumentError(f"required_permissions 中的权限码过长：{permission[:32]}…")
 
 
 def validate_entry_endpoint(

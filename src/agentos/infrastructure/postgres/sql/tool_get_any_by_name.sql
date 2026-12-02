@@ -3,7 +3,7 @@
 --       否则租户下线内置工具后会被当成不存在而重新创建，下线决定被撤销。
 -- 参数：$1=name, $2=tenant_id
 SELECT id, tenant_id, name, display_name, description, version, status,
-       risk_level, origin, visibility, input_schema, output_schema, schema_version,
+       risk_level, origin, input_schema, output_schema, schema_version,
        runtime_endpoint, metadata, created_at, updated_at
 FROM tool_registry
 WHERE name = $1

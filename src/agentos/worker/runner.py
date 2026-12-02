@@ -8,7 +8,8 @@ import logging
 import signal
 import socket
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from typing import Any, cast
 
 import asyncpg  # type: ignore[import-untyped]
@@ -71,6 +72,7 @@ class _PoolEventReader:
                     tenant_id,
                     after_sequence=after_sequence,
                 )
+
     async def latest_sequence(self, session_id: uuid.UUID, tenant_id: str) -> int | None:
         from agentos.infrastructure.postgres.event_store import PostgresAgentEventStore
 
@@ -106,6 +108,8 @@ async def run_worker(config: AppConfig) -> None:
     stream_bus: Any = None
     settings_bus: Any = None
     settings_listen_task: asyncio.Task[Any] | None = None
+    authorization_bus: Any = None
+    authorization_listen_task: asyncio.Task[Any] | None = None
     http_client: Any = None
     es_client: Any = None
     task_consumer: Any = None
@@ -239,10 +243,17 @@ async def run_worker(config: AppConfig) -> None:
         settings_defaults = SettingsDefaults.from_config(config)
         settings_resolver = _build_settings_resolver(pool, settings_defaults)
 
+        # 进程内授权缓存：工具执行器与快照同步服务共享同一实例。
+        # 先于 tool_executor 创建，保证执行期读到的是同步服务写入的那份。
+        from agentos.application.authorization_cache import AuthorizationSnapshotCache
+
+        authorization_cache = AuthorizationSnapshotCache()
+
         tool_executor = _build_tool_executor(
             uow_factory=typed_uow_factory,
             artifact_storage_dir=config.artifact_storage_dir,
             quota_limits_resolver=_quota_limits_resolver(settings_resolver),
+            permission_cache=authorization_cache,
         )
         # Worker 与 API 是不同进程，各自持有设置解析器缓存：必须同样订阅 Redis 失效广播，
         # 否则 PUT /v1/settings 后本进程最长要等 TTL（默认 60s）才收敛。Redis 不可用时静默
@@ -263,6 +274,7 @@ async def run_worker(config: AppConfig) -> None:
             token_stream_publisher=stream_bus,
             settings_resolver=settings_resolver,
             default_settings=settings_defaults.snapshot(DEFAULT_CATALOG),
+            authorization_cache=authorization_cache,
         )
 
         cost_reconciler = _build_cost_reconciler(
@@ -351,6 +363,70 @@ async def run_worker(config: AppConfig) -> None:
             )
             background_tasks.append(settings_listen_task)
 
+        # 授权快照同步：与 API 进程同一份本地副本（都在租户库/主池），Worker
+        # 只读不同步也能读到 API 写入的结果；这里主动同步 + 监听是为了 Worker
+        # 单独部署（API 未起）时授权仍能收敛。
+        if config.chat_auth_url and config.chat_auth_client_id and config.redis_url:
+            from agentos.application.authorization_snapshot_service import (
+                AuthorizationSnapshotSyncService,
+            )
+            from agentos.infrastructure.http.chat_auth_authorization_client import (
+                ChatAuthAuthorizationClient,
+            )
+            from agentos.infrastructure.redis_authorization_change import (
+                RedisAuthorizationChangeBus,
+            )
+
+            auth_client = ChatAuthAuthorizationClient(
+                base_url=config.chat_auth_url,
+                client_id=config.chat_auth_client_id,
+                client_secret=config.chat_auth_client_secret,
+                timeout_seconds=config.auth_http_timeout_seconds,
+            )
+
+            @asynccontextmanager
+            async def _authorization_uow(
+                tenant_id: str,
+            ) -> AsyncIterator[Any]:
+                """按租户取 UoW：分库路由 + RLS 作用域必须在事务期间保持。"""
+                from agentos.infrastructure.postgres.tenant_context import tenant_scope
+
+                with tenant_scope(tenant_id):
+                    async with PostgresUnitOfWork(tenant_pools.pool_for_current) as active:
+                        yield active
+
+            snapshot_sync = AuthorizationSnapshotSyncService(
+                uow_factory=_authorization_uow,
+                client=auth_client,
+                cache=authorization_cache,
+            )
+
+            async def _authorization_tenants() -> list[str]:
+                if tenant_pools.multi_db_enabled:
+                    return [entry[0] for entry in await tenant_pools.known_tenant_pools()]
+                try:
+                    async with PostgresUnitOfWork(control_pool) as uow:
+                        rows = await uow._conn.fetch("SELECT slug FROM tenants")
+                        return [str(row["slug"]) for row in rows]
+                except Exception:
+                    LOGGER.exception("枚举待同步租户失败（Worker 单库模式）")
+                    return []
+
+            for tenant_id in await _authorization_tenants():
+                try:
+                    await snapshot_sync.sync_tenant(tenant_id)
+                except Exception:
+                    LOGGER.exception("授权快照初次同步失败", extra={"tenant_id": tenant_id})
+            authorization_bus = RedisAuthorizationChangeBus(
+                config.redis_url,
+                lambda payload: snapshot_sync.sync_tenant(str(payload.get("tenant_id", ""))),
+                tenants_provider=_authorization_tenants,
+            )
+            authorization_listen_task = asyncio.create_task(
+                authorization_bus.listen(), name="authorization-snapshot-listen"
+            )
+            background_tasks.append(authorization_listen_task)
+
         stop_event = asyncio.Event()
 
         def _handle_signal() -> None:
@@ -382,6 +458,8 @@ async def run_worker(config: AppConfig) -> None:
         # 失效订阅是无限循环，必须先取消再 gather，否则会占满整个关闭超时。
         if settings_listen_task is not None:
             settings_listen_task.cancel()
+        if authorization_listen_task is not None:
+            authorization_listen_task.cancel()
 
         if background_tasks:
             try:
@@ -399,6 +477,11 @@ async def run_worker(config: AppConfig) -> None:
                 await asyncio.gather(*background_tasks, return_exceptions=True)
 
         # 外部客户端关闭顺序：ES → HTTP → MCP 连接池 → RabbitMQ → PostgreSQL。
+        if authorization_bus is not None:
+            try:
+                await authorization_bus.aclose()
+            except Exception:
+                LOGGER.exception("关闭授权变更订阅失败")
         if es_client is not None:
             try:
                 await es_client.close()
@@ -458,6 +541,7 @@ def _build_persistent_agent_loop(
     token_stream_publisher: TokenStreamPublisher | None = None,
     settings_resolver: Any = None,
     default_settings: Any = None,
+    authorization_cache: Any = None,
 ) -> Any:
     """组装 PersistentAgentLoop；publisher 为 None 时走非流式路径。"""
     from agentos.runtime.persistent_agent_loop import PersistentAgentLoop
@@ -471,6 +555,7 @@ def _build_persistent_agent_loop(
         token_stream_publisher=token_stream_publisher,
         settings_resolver=settings_resolver,
         default_settings=default_settings,
+        authorization_cache=authorization_cache,
     )
     runner.set_context_engine_factory(context_engine_factory)
     return runner
@@ -563,6 +648,7 @@ def _build_tool_executor(
     uow_factory: Callable[[], UnitOfWork],
     artifact_storage_dir: str,
     quota_limits_resolver: Callable[[str], Awaitable[Any]] | None = None,
+    permission_cache: Any | None = None,
 ) -> RuntimeToolExecutor:
     """装配工具执行链路：注册表路由 → inprocess:// 或 MCP 插件。
 
@@ -611,9 +697,7 @@ def _build_tool_executor(
     )
     global _mcp_pool
     _mcp_pool = McpConnectionPool()
-    endpoint_executor = McpToolExecutor(
-        inprocess_executor=inprocess_executor, pool=_mcp_pool
-    )
+    endpoint_executor = McpToolExecutor(inprocess_executor=inprocess_executor, pool=_mcp_pool)
     # 策略检查与配额：策略引擎判定工具可用性 / 配额；配额限额来自租户设置，
     # 未配置时为 0（不限制）。配置后才真正阻断超额调用。
     from agentos.application.policy_engine import PolicyEngine
@@ -627,6 +711,7 @@ def _build_tool_executor(
             uow_factory,
             limits_resolver=quota_limits_resolver,
         ),
+        permission_cache=permission_cache,
     )
 
 
@@ -664,9 +749,7 @@ def _build_context_adapters(
         api_key=config.es_api_key or None,
     )
     pg_reader = _PoolEventReader(pool)
-    es_event_store = ElasticsearchAgentEventStoreReader(
-        es_client, index_name=config.es_index_name
-    )
+    es_event_store = ElasticsearchAgentEventStoreReader(es_client, index_name=config.es_index_name)
     context_event_reader = FallbackAgentEventStoreReader(es_event_store, pg_reader)
     usage_recorder = UsageLedger(cast(UoWFactory, lambda: PostgresUnitOfWork(pool)))
     retriever: ContextRetrieverPort = ElasticsearchContextRetriever(

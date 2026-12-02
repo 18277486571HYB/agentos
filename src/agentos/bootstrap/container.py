@@ -27,16 +27,14 @@ if TYPE_CHECKING:
     from agentos.application.tenant_status_guard import TenantStatusGuard
     from agentos.application.usage_query_service import UsageQueryService
     from agentos.bootstrap.platform_plugin_sync import PlatformPluginSync
-    from agentos.bootstrap.tool_visibility_sync import PlatformToolVisibilitySync
     from agentos.domain.ports import EventStore
     from agentos.domain.ports_settings import SettingsResolver, SettingsSnapshot
     from agentos.infrastructure.postgres.unit_of_work import PostgresUnitOfWork
-    from agentos.security.ports import PermissionChecker, TokenVerifier
+    from agentos.security.ports import TokenVerifier
     from agentos.security.request_security import (
         DefaultTenantScopeResolver,
         ScopeAuthorizationService,
     )
-    from agentos.security.resource_authorization import ResourceAuthorizationService
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,8 +44,6 @@ class ApplicationContainer:
     启动时注入实现，测试时可替换为伪实现。
     run_service 是路由层访问 Run 操作的唯一入口，禁止路由直接持有 run_repository。
     uow_factory 是步骤四新增的 UnitOfWork 工厂，供后续应用服务获取事务边界。
-    permission_checker 供用例层细粒度平台权限查询使用。
-    resource_authorization 是资源级授权决策的统一入口。
     context_retriever / context_compressor 是上下文检索与压缩的长生命周期实例。
     context_engine_factory 接受一个 EventStore，返回已注入 retriever/compressor 的 ContextEngine。
     """
@@ -56,8 +52,6 @@ class ApplicationContainer:
     health_service: HealthService
     run_repository: RunRepository | None = None
     token_verifier: TokenVerifier | None = None
-    permission_checker: PermissionChecker | None = None
-    resource_authorization: ResourceAuthorizationService | None = None
     tenant_scope_resolver: DefaultTenantScopeResolver | None = None
     authorization_service: ScopeAuthorizationService | None = None
     run_service: RunApplicationService | None = None
@@ -72,6 +66,10 @@ class ApplicationContainer:
     # 平台设置的解析器（带进程内缓存）与写入/失效总线；数据库就绪后注入。
     settings_resolver: SettingsResolver | None = None
     settings_invalidation_bus: SettingsInvalidationBus | None = None
+    authorization_snapshot_sync: Any | None = None
+    authorization_snapshot_bus: Any | None = None
+    # 进程内授权缓存：接口鉴权与工具准入读它，避免每次请求查库。
+    authorization_cache: Any | None = None
     # settings_service 是路由层访问可变设置的唯一入口，数据库就绪后注入。
     settings_service: SettingsApplicationService | None = None
     # 文件层默认快照：设置解析器缺失或异常时，路由层据此兜底（来自 .env）。
@@ -82,7 +80,6 @@ class ApplicationContainer:
     # 平台插件向租户库的传播器（分库模式）：插件写操作后由路由触发。
     plugin_sync: PlatformPluginSync | None = None
     # 内置工具可见范围的跨库传播器（分库模式）：调整可见范围后由服务触发。
-    tool_visibility_sync: PlatformToolVisibilitySync | None = None
     # 租户状态守卫：entry 校验 suspended/deleted，避免暂停后旧令牌继续可用。
     tenant_status_guard: TenantStatusGuard | None = None
     # 用量计量查询（只读）：token/费用透传 New API，工具只给次数，不做定价。
@@ -96,9 +93,8 @@ def build_container(config: AppConfig) -> ApplicationContainer:
 
     完整注入流程：
     1. api_factory 创建数据库连接池
-    2. 实例化 JwtVerifier / ChatAuthPermissionChecker
-    3. 实例化 ResourceAuthorizationService(permission_checker)
-    4. 用 ApplicationContainer(...) 替换此容器（不可变，需重建）
+    2. 实例化 JwtVerifier
+    3. 用 ApplicationContainer(...) 替换此容器（不可变，需重建）
     """
     config.validate()
     return ApplicationContainer(
@@ -108,8 +104,6 @@ def build_container(config: AppConfig) -> ApplicationContainer:
         ),
         run_repository=None,
         token_verifier=None,
-        permission_checker=None,
-        resource_authorization=None,
         tenant_scope_resolver=None,
         authorization_service=None,
         run_service=None,
@@ -117,6 +111,9 @@ def build_container(config: AppConfig) -> ApplicationContainer:
         context_retriever=None,
         context_compressor=None,
         context_engine_factory=None,
+        authorization_snapshot_sync=None,
+        authorization_snapshot_bus=None,
+        authorization_cache=None,
         settings_resolver=None,
         settings_invalidation_bus=None,
         settings_service=None,

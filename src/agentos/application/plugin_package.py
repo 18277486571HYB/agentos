@@ -53,7 +53,7 @@ class PluginPackage:
     version: str
     description: str
     entry_endpoint: str
-    required_scopes: list[str]
+    required_permissions: list[str]
     tools: list[dict[str, Any]]
     manifest_file: str
     ignored_files: list[str] = field(default_factory=list)
@@ -132,7 +132,7 @@ def parse_plugin_package(data: bytes) -> PluginPackage:
         version=_text(manifest, "version") or "1.0.0",
         description=_text(manifest, "description"),
         entry_endpoint=entry_endpoint,
-        required_scopes=_string_list(manifest, "required_scopes", "requiredScopes"),
+        required_permissions=_string_list(manifest, "required_permissions", "requiredPermissions"),
         tools=tools,
         manifest_file=manifest_path,
         ignored_files=sorted(ignored),

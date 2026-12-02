@@ -55,7 +55,7 @@ class PluginManifest:
     version: str  # 语义版本号
     description: str  # 功能描述
     tools: list[str]  # 此 Plugin 提供的工具名称列表
-    required_scopes: list[str]  # 需要的权限范围
+    required_permissions: list[str]  # 调用该插件工具所需的 AgentOS 用户权限
     entry_endpoint: str  # gRPC/HTTP 运行时端点
     manifest_hash: str  # SHA-256 内容摘要，发布后不可修改
     schema_version: int = 1

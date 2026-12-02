@@ -24,6 +24,9 @@ import asyncpg  # type: ignore[import-untyped]
 from agentos.infrastructure.postgres.admin_query_repository import PostgresAdminQueryRepository
 from agentos.infrastructure.postgres.approval_repository import PostgresApprovalRepository
 from agentos.infrastructure.postgres.artifact_repository import PostgresArtifactRepository
+from agentos.infrastructure.postgres.authorization_snapshot_repository import (
+    PostgresAuthorizationSnapshotRepository,
+)
 from agentos.infrastructure.postgres.event_store import PostgresAgentEventStore
 from agentos.infrastructure.postgres.operation_repository import PostgresOperationRepository
 from agentos.infrastructure.postgres.outbox_repository import PostgresOutboxRepository
@@ -70,6 +73,7 @@ class PostgresUnitOfWork:
         self.outbox: PostgresOutboxRepository
         self.tools: PostgresToolRepository
         self.tool_auth: PostgresToolAuthorizationRepository
+        self.authorization_snapshot: PostgresAuthorizationSnapshotRepository
         self.plugins: PostgresPluginRepository
         self.settings: PostgresSettingsRepository
         self.admin_queries: PostgresAdminQueryRepository
@@ -96,6 +100,7 @@ class PostgresUnitOfWork:
         self.outbox = PostgresOutboxRepository(self._conn)
         self.tools = PostgresToolRepository(self._conn)
         self.tool_auth = PostgresToolAuthorizationRepository(self._conn)
+        self.authorization_snapshot = PostgresAuthorizationSnapshotRepository(self._conn)
         self.plugins = PostgresPluginRepository(self._conn)
         self.settings = PostgresSettingsRepository(self._conn)
         self.admin_queries = PostgresAdminQueryRepository(self._conn)

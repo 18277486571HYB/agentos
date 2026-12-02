@@ -16,39 +16,18 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Annotated, Any, cast
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from agentos.application.approval_service import ApprovalApplicationService
 from agentos.domain.approval import Approval
 from agentos.domain.errors import ConflictError, NotFoundError
-from agentos.security.ports import Principal
+from agentos.interface.auth_deps import PrincipalDep
+from agentos.interface.permission_guard import require_permission
 
 router = APIRouter(prefix="/v1/approvals", tags=["人工审批"])
-
-
-async def get_principal(request: Request) -> Principal:
-    """认证 + 租户绑定 + 租户状态校验（与其它业务路由同口径）。"""
-    from agentos.bootstrap.rate_limit_runtime import get_rate_limiter
-    from agentos.infrastructure.postgres.tenant_context import bind_tenant
-    from agentos.infrastructure.throttling.dependency import enforce
-    from agentos.interface.platform_auth import ensure_tenant_active
-    from agentos.security.ports import AuthenticationError
-
-    auth_header = request.headers.get("Authorization", "")
-    if not auth_header.startswith("Bearer "):
-        raise AuthenticationError("缺少 Authorization: Bearer <token> 请求头")
-    verifier = request.app.state.container.token_verifier
-    principal = cast(Principal, await verifier.verify(auth_header[len("Bearer ") :]))
-    enforce(principal, get_rate_limiter())
-    await ensure_tenant_active(request, principal.tenant_id)
-    bind_tenant(principal.tenant_id)
-    return principal
-
-
-PrincipalDep = Annotated[Principal, Depends(get_principal)]
 
 
 # ── DTO ──────────────────────────────────────────────────────────────────
@@ -99,7 +78,11 @@ def _get_service(request: Request) -> ApprovalApplicationService:
 # ── 路由 ──────────────────────────────────────────────────────────────────
 
 
-@router.get("", response_model=list[ApprovalResponse])
+@router.get(
+    "",
+    dependencies=[require_permission("agentos:api:approval:read")],
+    response_model=list[ApprovalResponse],
+)
 async def list_pending_approvals(
     request: Request,
     principal: PrincipalDep,
@@ -111,7 +94,11 @@ async def list_pending_approvals(
     return [ApprovalResponse.from_domain(a) for a in approvals]
 
 
-@router.get("/{approval_id}", response_model=ApprovalResponse)
+@router.get(
+    "/{approval_id}",
+    dependencies=[require_permission("agentos:api:approval:read")],
+    response_model=ApprovalResponse,
+)
 async def get_approval(
     approval_id: uuid.UUID, request: Request, principal: PrincipalDep
 ) -> ApprovalResponse:
@@ -124,7 +111,11 @@ async def get_approval(
     return ApprovalResponse.from_domain(approval)
 
 
-@router.post("/{approval_id}/decision", response_model=ApprovalResponse)
+@router.post(
+    "/{approval_id}/decision",
+    dependencies=[require_permission("agentos:api:approval:decide")],
+    response_model=ApprovalResponse,
+)
 async def decide_approval(
     approval_id: uuid.UUID,
     body: DecideApprovalRequest,

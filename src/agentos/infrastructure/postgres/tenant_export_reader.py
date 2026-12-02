@@ -48,10 +48,6 @@ _ROWS_SQL: dict[str, str] = {
                created_at, updated_at
           FROM approvals ORDER BY created_at
     """,
-    "tool_grants": """
-        SELECT tenant_id, user_id, tool_name, granted_by, reason, created_at
-          FROM os_tool_grants ORDER BY user_id, tool_name
-    """,
     "settings": """
         SELECT tenant_id, key, value, version, updated_at
           FROM agent_settings ORDER BY key
@@ -72,7 +68,6 @@ _COUNT_SQL = """
       (SELECT count(*) FROM agent_events)     AS events,
       (SELECT count(*) FROM artifacts)        AS artifacts,
       (SELECT count(*) FROM approvals)        AS approvals,
-      (SELECT count(*) FROM os_tool_grants)   AS tool_grants,
       (SELECT count(*) FROM usage_records)    AS usage_records
 """
 

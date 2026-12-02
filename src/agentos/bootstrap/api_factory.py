@@ -103,6 +103,7 @@ class _PoolEventReader:
                 return await store.load_session_events(
                     session_id, tenant_id, after_sequence=after_sequence
                 )
+
     async def latest_sequence(self, session_id: uuid.UUID, tenant_id: str) -> int | None:
         from agentos.infrastructure.postgres.event_store import PostgresAgentEventStore
 
@@ -228,6 +229,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     stream_bus = None
     settings_bus = None
     settings_listen_task = None
+    authorization_bus = None
+    authorization_listen_task = None
 
     LOGGER.info(
         "AgentOS 启动",
@@ -306,12 +309,6 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             pool_manager=tenant_pools,
         )
 
-        # 内置工具的可见范围是平台级的：__platform__ 行在每个库都有一份副本，
-        # 改一次要写到每个库，否则各租户看到互相矛盾的 public/internal。
-        from agentos.bootstrap.tool_visibility_sync import PlatformToolVisibilitySync
-
-        tool_visibility_sync = PlatformToolVisibilitySync(main_pool=pool, pool_manager=tenant_pools)
-
         (
             context_retriever,
             context_compressor,
@@ -340,7 +337,6 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             context_compressor=context_compressor,
             context_engine_factory=_context_engine_factory,
             plugin_sync=platform_plugin_sync,
-            tool_visibility_sync=tool_visibility_sync,
             usage_service=UsageQueryService(uow_factory=typed_uow_factory),
         )
         LOGGER.info(
@@ -396,7 +392,105 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             )
         LOGGER.info("平台设置系统已就绪")
 
-        # 预装内置插件（幂等，已安装时跳过）
+        # 授权快照同步：控制面启动时主动拉取，Redis 通知后由同步服务刷新本地副本。
+        if config.chat_auth_url and config.chat_auth_client_id and config.redis_url:
+            from agentos.application.authorization_snapshot_service import (
+                AuthorizationSnapshotSyncService,
+            )
+            from agentos.infrastructure.http.chat_auth_authorization_client import (
+                ChatAuthAuthorizationClient,
+            )
+            from agentos.infrastructure.redis_authorization_change import (
+                RedisAuthorizationChangeBus,
+            )
+
+            auth_client = ChatAuthAuthorizationClient(
+                base_url=config.chat_auth_url,
+                client_id=config.chat_auth_client_id,
+                client_secret=config.chat_auth_client_secret,
+                timeout_seconds=config.auth_http_timeout_seconds,
+            )
+
+            @asynccontextmanager
+            async def _authorization_uow(
+                tenant_id: str,
+            ) -> AsyncIterator[Any]:
+                """按租户取 UoW：分库路由 + RLS 作用域必须在事务期间保持。"""
+                from agentos.infrastructure.postgres.tenant_context import tenant_scope
+                from agentos.infrastructure.postgres.unit_of_work import PostgresUnitOfWork
+
+                with tenant_scope(tenant_id):
+                    async with PostgresUnitOfWork(tenant_pools.pool_for_current) as active:
+                        yield active
+
+            from agentos.application.authorization_cache import AuthorizationSnapshotCache
+
+            authorization_cache = AuthorizationSnapshotCache()
+            snapshot_sync = AuthorizationSnapshotSyncService(
+                uow_factory=_authorization_uow,
+                client=auth_client,
+                cache=authorization_cache,
+            )
+            # 多库模式枚举目录里的租户库；单库模式 known_tenant_pools() 为空，
+            # 从控制库 tenants 表枚举 slug（都落主池）。不枚举的话启动后本地
+            # 快照为空，所有工具调用默认拒绝。
+
+            async def _authorization_tenants() -> list[str]:
+                if tenant_pools.multi_db_enabled:
+                    return [entry[0] for entry in await tenant_pools.known_tenant_pools()]
+                from agentos.infrastructure.postgres.unit_of_work import PostgresUnitOfWork
+
+                try:
+                    async with PostgresUnitOfWork(pool) as uow:
+                        rows = await uow._conn.fetch("SELECT slug FROM tenants")
+                        return [str(row["slug"]) for row in rows]
+                except Exception:
+                    LOGGER.exception("枚举待同步租户失败（单库模式）")
+                    return []
+
+            for tenant_id in await _authorization_tenants():
+                try:
+                    await snapshot_sync.sync_tenant(tenant_id)
+                except Exception:
+                    LOGGER.exception("授权快照初次同步失败", extra={"tenant_id": tenant_id})
+            authorization_bus = RedisAuthorizationChangeBus(
+                config.redis_url,
+                lambda payload: snapshot_sync.sync_tenant(str(payload.get("tenant_id", ""))),
+                tenants_provider=_authorization_tenants,
+            )
+            authorization_listen_task = asyncio.create_task(
+                authorization_bus.listen(), name="authorization-snapshot-listen"
+            )
+            app.state.container = replace(
+                app.state.container,
+                authorization_snapshot_sync=snapshot_sync,
+                authorization_snapshot_bus=authorization_bus,
+                authorization_cache=authorization_cache,
+            )
+
+            # 权限目录注册：接口权限（扫描路由注解得到）+ 内置工具权限，幂等对账。
+            # 失败不阻断启动——chat-auth 不可用时 AgentOS 仍能以本地快照运行。
+            from agentos.application.permission_registrar import (
+                PermissionRegistrar,
+                unknown_api_permissions,
+            )
+            from agentos.interface.permission_guard import collect_permission_codes
+
+            api_codes = collect_permission_codes(app.routes)
+            unknown = unknown_api_permissions(api_codes)
+            if unknown:
+                # 路由声明了目录里没有的权限码：注册时会缺父级定义，必须先修代码。
+                LOGGER.error("接口权限码未在权限目录中定义", extra={"codes": unknown})
+            try:
+                registrar = PermissionRegistrar(uow_factory=typed_uow_factory, client=auth_client)
+                registered = await registrar.register_builtin_permissions(api_codes)
+                LOGGER.info(
+                    "权限目录注册完成",
+                    extra={"count": registered, "api_permissions": len(api_codes)},
+                )
+            except Exception:
+                LOGGER.exception("权限目录注册失败（chat-auth 不可用或权限码被拒）")
+
         from agentos.bootstrap.builtin_plugins import bootstrap_builtin_plugins
 
         await bootstrap_builtin_plugins(typed_uow_factory)
@@ -464,8 +558,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 TenantBuiltinBootstrap(
                     tenant_pools,
                     platform_plugin_sync=platform_plugin_sync,
-                    tool_visibility_sync=tool_visibility_sync,
-                )
+                        )
                 if provisioner is not None
                 else None
             ),
@@ -511,6 +604,12 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 await tenant_pools.aclose_all()
         except Exception:
             LOGGER.exception("关闭租户连接池失败")
+        if authorization_listen_task is not None:
+            authorization_listen_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await authorization_listen_task
+        if authorization_bus is not None:
+            await authorization_bus.aclose()
         if settings_listen_task is not None:
             settings_listen_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):

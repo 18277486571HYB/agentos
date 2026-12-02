@@ -23,6 +23,8 @@ LOGGER = logging.getLogger(__name__)
 # 机器令牌声明中的 app_id 字段名（与 chat-auth 约定一致）
 _CLAIM_APP_ID = "app_id"
 _CLAIM_IS_MACHINE = "is_machine"
+# 用户令牌的用户标识声明；机器令牌（client_credentials）没有该字段。
+_CLAIM_PRINCIPAL_ID = "principal_id"
 _CLAIM_SCOPES = "scopes"
 # chat-auth 机器令牌（client_credentials）把授权 scope 写在 authorities 列表
 # （见 chat-auth AuthorizationDataConfig.machineTokenCustomizer）；用户令牌用
@@ -157,10 +159,13 @@ def _extract_principal(payload: dict[str, Any]) -> Principal:
     """
     sub: str = payload["sub"]
     app_id: str | None = payload.get(_CLAIM_APP_ID)
-    # chat-auth 的机器令牌（client_credentials）目前只写 app_id/credential_id，
-    # 不写 is_machine；因此 app_id 存在即视为机器令牌。等签发侧补上该 claim 后，
-    # 两者取或，行为不变。
-    is_machine: bool = bool(payload.get(_CLAIM_IS_MACHINE, False)) or bool(app_id)
+    # 用户令牌同时带 app_id（签发应用）和 principal_id（用户身份）；机器令牌只有
+    # app_id。不能用「app_id 存在」判定机器令牌——否则任何指定了登录应用的
+    # 用户令牌都会被误判成机器身份，应用隔离与按用户授权都会失效。
+    has_user_identity = bool(payload.get(_CLAIM_PRINCIPAL_ID))
+    is_machine: bool = bool(payload.get(_CLAIM_IS_MACHINE, False)) or (
+        bool(app_id) and not has_user_identity
+    )
     scopes = _extract_scopes(payload)
 
     # tenant_id 可从独立 claim 或 sub 前缀获取

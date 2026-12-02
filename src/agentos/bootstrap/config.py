@@ -100,6 +100,10 @@ class AppConfig:
     jwt_audience: str = "chatmov-platform"
     jwks_cache_ttl_seconds: int = 300
     auth_http_timeout_seconds: float = 3.0
+    # chat-auth 机器调用：只用于权限目录注册与授权快照同步。
+    chat_auth_client_id: str = ""
+    chat_auth_client_secret: str = ""
+    authorization_sync_interval_seconds: float = 60.0
     # New API
     ai_adapter: str = "new_api"
     new_api_base_url: str = _DEFAULT_NEW_API_BASE_URL
@@ -213,6 +217,11 @@ class AppConfig:
             ),
             auth_http_timeout_seconds=_read_float(
                 source, "AGENTOS_AUTH_HTTP_TIMEOUT_SECONDS", 3.0, minimum=0.1
+            ),
+            chat_auth_client_id=source.get("AGENTOS_CHAT_AUTH_CLIENT_ID", ""),
+            chat_auth_client_secret=source.get("AGENTOS_CHAT_AUTH_CLIENT_SECRET", ""),
+            authorization_sync_interval_seconds=_read_float(
+                source, "AGENTOS_AUTHORIZATION_SYNC_INTERVAL_SECONDS", 60.0, minimum=5.0
             ),
             ai_adapter=source.get("AGENTOS_AI_ADAPTER", "new_api"),
             new_api_base_url=source.get("AGENTOS_NEW_API_BASE_URL", _DEFAULT_NEW_API_BASE_URL),
