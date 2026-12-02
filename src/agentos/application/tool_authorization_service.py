@@ -1,40 +1,36 @@
-"""OS 基座工具授权服务：谁可以使用哪些内部工具。
+"""OS 基座工具授权服务：工具侧的范围配置与执行期判定。
 
-这是 AgentOS 自己的权限管理，与 chat-auth 的业务授权无关：chat-auth 决定
-「这个人能不能进业务系统」，本服务决定「这个人发起的会话能不能用到某个插件」。
+用户侧的权限不在这里。谁拥有哪个权限码由 chat-auth 决定，AgentOS 只保存
+授权副本；本服务维护的是「工具一侧」的约束，并在执行期把两边求交。
 
 判定口径只有一处——``grant_authorized_names.sql``（通过
 ``uow.tool_auth.authorized_names`` 调用）。会话闸门与运行时闸门都走它，避免
 两套逻辑漂移。默认拒绝：
 
     可用 = ① ACTIVE ∧ ② 未被租户下线
-           ∧ ( ③ visibility='public' ∨ ④ 存在 (tenant, user, tool_name) 授权 )
+           ∧ ( ③ 工具未限部门 ∨ 数据范围不限 ∨ 部门有交集 )
+           ∧ ( ④ 工具未限角色 ∨ 角色有交集 )
 
-两道闸门：
+三道闸门：
 - 会话创建/更新（闸门 1）：配置里的工具必须是可用集合的子集，超出即整体拒绝，
   不静默裁剪——用户需要知道哪个工具没被授权。
 - 运行时每轮加载（闸门 2）：按当时授权状态重新过滤，撤销后下一轮即失效。
+- 接口入口（闸门 3）：权限码由 ``permission_guard`` 单独判定。
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING
 
-from agentos.domain.errors import ForbiddenError, InvalidArgumentError, NotFoundError
-from agentos.domain.tool import ToolVisibility
-from agentos.domain.tool_authorization import ToolGrant, ToolGrantAction
+from agentos.application.authorization_cache import AuthorizationSnapshotCache
+from agentos.domain.errors import ForbiddenError, InvalidArgumentError
+from agentos.domain.tool_authorization import SYSTEM_CODE, ToolGrantAction
 
 if TYPE_CHECKING:
     from agentos.domain.ports import UnitOfWork
 
 UowFactory = Callable[[], "UnitOfWork"]
-
-
-class VisibilitySyncPort(Protocol):
-    """把内置工具的平台级可见范围传播到其它库（分库模式专用）。"""
-
-    async def fan_out(self, *, tool_name: str, visibility: ToolVisibility) -> int: ...
 
 
 async def assert_tools_allowed(
@@ -52,7 +48,9 @@ async def assert_tools_allowed(
     wanted = list(dict.fromkeys(tool_names))
     if not wanted:
         return
-    allowed = await uow.tool_auth.authorized_names(tenant_id, user_id, wanted)
+    allowed = await uow.tool_auth.authorized_names(
+        tenant_id, user_id, wanted, system_code=SYSTEM_CODE
+    )
     denied = tuple(name for name in wanted if name not in allowed)
     if denied:
         raise ForbiddenError(
@@ -63,28 +61,80 @@ async def assert_tools_allowed(
 
 
 class ToolAuthorizationService:
-    """OS 基座工具授权：判定、查询与变更（变更写审计）。"""
+    """OS 基座工具授权：判定、查询与变更（变更写审计）。
+
+    判定（``filter_allowed`` / ``assert_tools_allowed``）优先走进程内缓存：
+    用户侧结论来自授权快照缓存，工具侧范围来自本服务维护的范围缓存。
+    未命中（进程刚启动、租户未同步）才回退查库。管理端变更（set_dept_scope /
+    set_role_scope）提交事务后立即刷新缓存，本实例的后续判定马上可见。
+    """
 
     def __init__(
         self,
         *,
         uow_factory: UowFactory,
-        visibility_sync: VisibilitySyncPort | None = None,
+        cache: AuthorizationSnapshotCache | None = None,
     ) -> None:
         self._uow_factory = uow_factory
-        self._visibility_sync = visibility_sync
+        self._cache = cache
 
     # ── 判定 ──────────────────────────────────────────
 
     async def filter_allowed(
         self, *, tenant_id: str, user_id: str, tool_names: list[str]
     ) -> set[str]:
-        """返回 tool_names 中该用户当前确实可用的工具名（运行时闸门）。"""
+        """返回 tool_names 中该用户当前确实可用的工具名（运行时闸门）。
+
+        判定规则与 ``grant_authorized_names.sql`` 一致，只是把「用户侧数据」
+        换成缓存读取；工具侧范围未命中缓存时整单回退查库，保证不会因缓存
+        缺失而放宽。
+        """
         wanted = list(dict.fromkeys(tool_names))
         if not wanted:
             return set()
+
+        if self._cache is not None:
+            cached = await self._filter_allowed_cached(
+                tenant_id, user_id, wanted
+            )
+            if cached is not None:
+                return cached
+
         async with self._uow_factory() as uow:
-            return await uow.tool_auth.authorized_names(tenant_id, user_id, wanted)
+            return await uow.tool_auth.authorized_names(
+                tenant_id, user_id, wanted, system_code=SYSTEM_CODE
+            )
+
+    async def _filter_allowed_cached(
+        self, tenant_id: str, user_id: str, wanted: list[str]
+    ) -> set[str] | None:
+        """缓存路径的完整判定；任一数据未命中即返回 None（回退查库）。
+
+        返回 None 而不是部分结果：判定必须整单要么走缓存、要么走库，
+        两边混用会出现「一部分用旧缓存、一部分用新库」的错位。
+        """
+        assert self._cache is not None
+        subject = self._cache.scope_for(tenant_id, user_id)
+        if subject is None:
+            # 该用户不在快照里：可能是没同步，也可能确实无角色。
+            # 无法区分，回库判定——库里的 SQL 同样会给出拒绝结果。
+            return None
+        if subject.unrestricted:
+            # 数据范围不限时部门闸恒过，但角色闸仍要看配置。
+            pass
+
+        scoped: list[str] = []
+        for name in wanted:
+            scopes = self._cache.tool_scope(tenant_id, name)
+            if scopes is None:
+                return None
+            role_codes, dept_ids = scopes
+            if role_codes and not (role_codes & set(subject.role_codes)):
+                continue
+            if dept_ids and not subject.unrestricted and not (dept_ids & set(subject.dept_ids)):
+                continue
+            scoped.append(name)
+        return set(scoped)
 
     async def ensure_tools_allowed(
         self, *, tenant_id: str, user_id: str, tool_names: list[str]
@@ -97,104 +147,105 @@ class ToolAuthorizationService:
 
     # ── 查询 ──────────────────────────────────────────
 
-    async def list_grants(
-        self,
-        *,
-        tenant_id: str,
-        user_id: str | None = None,
-        tool_name: str | None = None,
-    ) -> list[ToolGrant]:
+    async def list_dept_scope(self, *, tenant_id: str, tool_name: str) -> list[str]:
+        """返回工具的部门范围；空列表表示不限定部门。"""
+        _require(tool_name, "tool_name")
         async with self._uow_factory() as uow:
-            return await uow.tool_auth.list_grants(tenant_id, user_id=user_id, tool_name=tool_name)
+            return await uow.tool_auth.list_dept_scope(tenant_id, tool_name)
 
-    # ── 变更（写审计） ────────────────────────────────
-
-    async def grant(
+    async def set_dept_scope(
         self,
         *,
         tenant_id: str,
-        user_id: str,
         tool_name: str,
+        dept_ids: list[str],
         actor: str = "",
         reason: str = "",
     ) -> None:
-        """授予某用户使用某个内部工具的权限（幂等，重复授予不报错）。"""
-        _require(user_id, "user_id")
-        _require(tool_name, "tool_name")
-        async with self._uow_factory() as uow:
-            await uow.tool_auth.upsert_grant(
-                tenant_id, user_id, tool_name, granted_by=actor, reason=reason
-            )
-            await uow.tool_auth.record_audit(
-                tenant_id,
-                tool_name,
-                ToolGrantAction.GRANT,
-                user_id=user_id,
-                new_value={"tool_name": tool_name},
-                actor=actor,
-                reason=reason,
-            )
-            await uow.commit()
+        """整体替换工具的数据可见部门；传空列表表示取消限定。
 
-    async def revoke(
-        self,
-        *,
-        tenant_id: str,
-        user_id: str,
-        tool_name: str,
-        actor: str = "",
-        reason: str = "",
-    ) -> bool:
-        """撤销授权；返回 False 表示本来就没有这条授权（不发审计）。"""
-        _require(user_id, "user_id")
-        _require(tool_name, "tool_name")
-        async with self._uow_factory() as uow:
-            removed = await uow.tool_auth.delete_grant(tenant_id, user_id, tool_name)
-            if not removed:
-                return False
-            await uow.tool_auth.record_audit(
-                tenant_id,
-                tool_name,
-                ToolGrantAction.REVOKE,
-                user_id=user_id,
-                old_value={"tool_name": tool_name},
-                actor=actor,
-                reason=reason,
-            )
-            await uow.commit()
-        return True
-
-    async def set_visibility(
-        self,
-        *,
-        tenant_id: str,
-        tool_name: str,
-        visibility: ToolVisibility,
-        actor: str = "",
-        reason: str = "",
-    ) -> None:
-        """调整工具可见范围：public 对全体开放，internal 需逐个授权。
-
-        平台内置工具在分库部署下每个租户库各有一份 ``__platform__`` 行，因此
-        当前库写完后要用 ``visibility_sync`` 传播到其它库——否则各租户会看到
-        互相矛盾的可见范围。租户自有插件工具不会被传播（其它库没有这些行）。
+        部门范围与权限码是两道独立的闸：权限码决定「能不能用这个工具」，
+        部门范围决定「在哪些部门的可见数据上可用」。两者都通过才放行。
         """
         _require(tool_name, "tool_name")
+        normalized = list(dict.fromkeys(dept for dept in dept_ids if dept))
         async with self._uow_factory() as uow:
-            affected = await uow.tool_auth.set_visibility(tenant_id, tool_name, visibility)
-            if affected == 0:
-                raise NotFoundError("Tool", tool_name)
+            old = await uow.tool_auth.list_dept_scope(tenant_id, tool_name)
+            await uow.tool_auth.replace_dept_scope(tenant_id, tool_name, normalized)
             await uow.tool_auth.record_audit(
                 tenant_id,
                 tool_name,
-                ToolGrantAction.VISIBILITY,
-                new_value={"visibility": visibility.value},
+                ToolGrantAction.DEPT_SCOPE,
+                old_value={"deptIds": old},
+                new_value={"deptIds": normalized},
                 actor=actor,
                 reason=reason,
             )
             await uow.commit()
-        if self._visibility_sync is not None:
-            await self._visibility_sync.fan_out(tool_name=tool_name, visibility=visibility)
+        if self._cache is not None:
+            roles = await self._safe_list_role_scope(tenant_id, tool_name)
+            self._cache.set_tool_scope(
+                tenant_id, tool_name, role_codes=roles, dept_ids=normalized
+            )
+
+    async def list_role_scope(self, *, tenant_id: str, tool_name: str) -> list[str]:
+        """返回工具的角色范围；空列表表示不限定角色。"""
+        _require(tool_name, "tool_name")
+        async with self._uow_factory() as uow:
+            return await uow.tool_auth.list_role_scope(tenant_id, tool_name)
+
+    async def set_role_scope(
+        self,
+        *,
+        tenant_id: str,
+        tool_name: str,
+        role_codes: list[str],
+        actor: str = "",
+        reason: str = "",
+    ) -> None:
+        """整体替换工具的角色范围；传空列表表示取消限定。
+
+        角色编码与 chat-auth 的 {@code auth_role.role_code} 一致：角色按应用隔离，
+        下游只按编码匹配，不依赖 chat-auth 的内部主键。
+        """
+        _require(tool_name, "tool_name")
+        normalized = list(dict.fromkeys(code for code in role_codes if code))
+        async with self._uow_factory() as uow:
+            old = await uow.tool_auth.list_role_scope(tenant_id, tool_name)
+            await uow.tool_auth.replace_role_scope(tenant_id, tool_name, normalized)
+            await uow.tool_auth.record_audit(
+                tenant_id,
+                tool_name,
+                ToolGrantAction.ROLE_SCOPE,
+                old_value={"roleCodes": old},
+                new_value={"roleCodes": normalized},
+                actor=actor,
+                reason=reason,
+            )
+            await uow.commit()
+        if self._cache is not None:
+            depts = await self._safe_list_dept_scope(tenant_id, tool_name)
+            self._cache.set_tool_scope(
+                tenant_id, tool_name, role_codes=normalized, dept_ids=depts
+            )
+
+    async def _safe_list_role_scope(self, tenant_id: str, tool_name: str) -> list[str]:
+        """变更后回读另一半范围以刷新缓存；失败时清掉该条目，宁可回库。"""
+        try:
+            return await self.list_role_scope(tenant_id=tenant_id, tool_name=tool_name)
+        except Exception:
+            if self._cache is not None:
+                self._cache.clear_tool_scope(tenant_id, tool_name)
+            return []
+
+    async def _safe_list_dept_scope(self, tenant_id: str, tool_name: str) -> list[str]:
+        """同上，角色范围变更后回读部门范围。"""
+        try:
+            return await self.list_dept_scope(tenant_id=tenant_id, tool_name=tool_name)
+        except Exception:
+            if self._cache is not None:
+                self._cache.clear_tool_scope(tenant_id, tool_name)
+            return []
 
 
 def _require(value: str, field: str) -> None:

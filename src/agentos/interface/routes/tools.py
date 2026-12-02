@@ -49,7 +49,6 @@ class ToolResponse(BaseModel):
     risk_level: str = Field(..., description="风险等级")
     runtime_endpoint: str = Field(..., description="执行端点")
     owner_tenant_id: str = Field(..., description="工具归属租户；内置工具为 __platform__")
-    visibility: str = Field(..., description="可见范围：public（全体可用）/ internal（需逐个授权）")
     input_schema: dict[str, Any] = Field(default_factory=dict, description="入参 JSON Schema")
     required_permissions: list[str] = Field(
         default_factory=list, description="调用该 AgentOS 工具所需的用户权限码"
@@ -83,7 +82,6 @@ def _to_response(tool: Tool) -> ToolResponse:
         risk_level=tool.risk_level.value,
         runtime_endpoint=tool.runtime_endpoint,
         owner_tenant_id=tool.tenant_id,
-        visibility=tool.visibility.value,
         input_schema=tool.schema.input_schema,
         required_permissions=_permissions_of(tool),
         available=tool.is_callable,

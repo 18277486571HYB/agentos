@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -39,7 +39,7 @@ def _get_service(request: Request) -> UsageQueryService:
     service = getattr(request.app.state.container, "usage_service", None)
     if service is None:
         raise HTTPException(status_code=503, detail="数据库连接尚未就绪，请稍后重试")
-    return service
+    return cast(UsageQueryService, service)
 
 
 # ---------------------------------------------------------------------------

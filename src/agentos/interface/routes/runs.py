@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import uuid
+from typing import cast
 
 from fastapi import APIRouter, HTTPException, Request
 
@@ -45,7 +46,7 @@ def _get_service(request: Request) -> RunApplicationService:
     service = request.app.state.container.run_service
     if service is None:
         raise HTTPException(status_code=503, detail="数据库连接尚未就绪，请稍后重试")
-    return service
+    return cast(RunApplicationService, service)
 
 
 # ---------------------------------------------------------------------------

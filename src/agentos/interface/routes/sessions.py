@@ -13,9 +13,9 @@ import json
 import logging
 import uuid
 from collections.abc import AsyncIterator
-from typing import Annotated, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, cast
 
-from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
 
 from agentos.capability.attachment_catalog import DEFAULT_CATALOG
@@ -37,7 +37,36 @@ from agentos.interface.permission_guard import require_permission
 
 LOGGER = logging.getLogger(__name__)
 
+if TYPE_CHECKING:
+    from agentos.application.session_service import SessionApplicationService
+    from agentos.application.task_service import TaskApplicationService
+
 router = APIRouter(prefix="/v1", tags=["Session 与 Task"])
+
+
+async def require_visible_session(
+    session_id: uuid.UUID,
+    principal: PrincipalDep,
+    request: Request,
+) -> None:
+    """会话级数据权限：不可见时按 404 拒绝，避免通过 id 探测他人会话。"""
+    container = request.app.state.container
+    uow_factory = container.uow_factory
+    if uow_factory is None:
+        raise HTTPException(status_code=503, detail="数据库连接尚未就绪，请稍后重试")
+    from agentos.application.session_access_policy import SessionAccessPolicy
+
+    try:
+        await SessionAccessPolicy(
+            uow_factory,
+            cache=getattr(container, "authorization_cache", None),
+        ).require_visible(
+            tenant_id=principal.tenant_id,
+            user_id=principal.user_id,
+            session_id=session_id,
+        )
+    except NotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -45,7 +74,7 @@ router = APIRouter(prefix="/v1", tags=["Session 与 Task"])
 # ---------------------------------------------------------------------------
 
 
-def _get_session_svc(request: Request):  # type: ignore[return]
+def _get_session_svc(request: Request) -> SessionApplicationService:
     from agentos.application.session_service import SessionApplicationService
 
     uow_factory = request.app.state.container.uow_factory
@@ -54,7 +83,7 @@ def _get_session_svc(request: Request):  # type: ignore[return]
     return SessionApplicationService(uow_factory())
 
 
-def _get_task_svc(request: Request):  # type: ignore[return]
+def _get_task_svc(request: Request) -> TaskApplicationService:
     from agentos.application.task_service import TaskApplicationService
 
     uow_factory = request.app.state.container.uow_factory
@@ -232,7 +261,7 @@ async def create_session(
 
 @router.get(
     "/sessions/{session_id}",
-    dependencies=[require_permission("agentos:api:session:read")],
+    dependencies=[Depends(require_visible_session), require_permission("agentos:api:session:read")],
     summary="查询 Session",
     description="按 session_id 查询；跨租户访问返回 404。",
     response_model=SessionResponse,
@@ -252,7 +281,10 @@ async def get_session(
 
 @router.patch(
     "/sessions/{session_id}/config",
-    dependencies=[require_permission("agentos:api:session:update")],
+    dependencies=[
+        Depends(require_visible_session),
+        require_permission("agentos:api:session:update"),
+    ],
     summary="更新 Session 运行配置",
     description=(
         "更新 Session 的指令、模型、工具与运行策略；标题与历史消息保持不变。"
@@ -294,7 +326,7 @@ async def update_session_config(
 
 @router.post(
     "/sessions/{session_id}/tasks",
-    dependencies=[require_permission("agentos:api:task:create")],
+    dependencies=[Depends(require_visible_session), require_permission("agentos:api:task:create")],
     status_code=202,
     summary="提交 Task",
     description=(
@@ -341,7 +373,7 @@ async def submit_task(
 
 @router.get(
     "/sessions/{session_id}/tasks",
-    dependencies=[require_permission("agentos:api:task:read")],
+    dependencies=[Depends(require_visible_session), require_permission("agentos:api:task:read")],
     summary="列出 Session 的 Task",
     description="分页列出 Session 下的所有 Task，按 created_at 降序。",
     response_model=list[TaskResponse],
@@ -368,7 +400,7 @@ async def list_tasks(
 
 @router.delete(
     "/sessions/{session_id}/tasks/{task_id}",
-    dependencies=[require_permission("agentos:api:task:delete")],
+    dependencies=[Depends(require_visible_session), require_permission("agentos:api:task:delete")],
     summary="取消 Task",
     description="取消 PENDING / RUNNING / WAITING / PAUSED 状态的 Task；已终态时返回 409。",
     response_model=TaskResponse,
@@ -418,7 +450,6 @@ async def _event_stream(
 ) -> AsyncIterator[str]:
     """Generate replayable EventStore frames and best-effort live delta frames."""
     from agentos.application.ports.token_stream import TokenStreamSubscriber
-    from agentos.application.task_service import TaskApplicationService
 
     svc: TaskApplicationService = task_svc  # type: ignore[assignment]
     current_seq = after_sequence
@@ -563,7 +594,7 @@ async def _event_stream(
 
 @router.get(
     "/sessions/{session_id}/events/history",
-    dependencies=[require_permission("agentos:api:session:read")],
+    dependencies=[Depends(require_visible_session), require_permission("agentos:api:session:read")],
     summary="按序查询 Session 的已落库事件",
     description=(
         "以 JSON 数组一次性返回 Session 的事件，供控制台从事实源重建历史对话。\n\n"
@@ -591,7 +622,10 @@ async def list_session_events(
 
 @router.get(
     "/sessions/{session_id}/events",
-    dependencies=[require_permission("agentos:api:session:stream")],
+    dependencies=[
+        Depends(require_visible_session),
+        require_permission("agentos:api:session:stream"),
+    ],
     summary="订阅 Session SSE 事件流",
     description=(
         "以 SSE（Server-Sent Events）格式订阅 Session 的事件流。\n\n"

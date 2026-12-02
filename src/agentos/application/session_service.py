@@ -10,10 +10,12 @@ from __future__ import annotations
 import uuid
 from typing import TYPE_CHECKING, Any
 
+from agentos.application.session_access_policy import resolve_viewer_scope
 from agentos.application.tool_authorization_service import assert_tools_allowed
 from agentos.domain.errors import ConflictError, NotFoundError
 from agentos.domain.runtime_policy import RuntimePolicyError, parse_runtime_policy
 from agentos.domain.session import Session, SessionConfigLockedError, SessionStatus
+from agentos.domain.tool_authorization import SYSTEM_CODE
 
 if TYPE_CHECKING:
     from agentos.domain.ports import UnitOfWork
@@ -119,12 +121,24 @@ class SessionApplicationService:
         self,
         *,
         tenant_id: str,
+        user_id: str,
         limit: int = 50,
         offset: int = 0,
     ) -> list[Session]:
-        """分页列出当前租户的 Session，按 created_at 降序。"""
+        """分页列出当前账号可见的 Session，按 created_at 降序。
+
+        可见范围取自 chat-auth 同步来的授权副本；副本里没有该账号时只返回本人创建的
+        会话——绝不放宽成租户全量，否则同租户任意账号都能看到别人的会话。
+        """
         async with self._uow as uow:
-            return await uow.sessions.list_by_tenant(tenant_id, limit=limit, offset=offset)
+            scope = await resolve_viewer_scope(uow, tenant_id=tenant_id, user_id=user_id)
+            return await uow.sessions.list_visible(
+                tenant_id,
+                scope,
+                system_code=SYSTEM_CODE,
+                limit=limit,
+                offset=offset,
+            )
 
     async def update_session_status(
         self,

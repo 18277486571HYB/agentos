@@ -47,6 +47,7 @@ from agentos.domain.model_history import ToolLoopDiagnostics, estimate_tokens
 from agentos.domain.operation import Operation
 from agentos.domain.run import AgentRun, AgentStep, RunStatus
 from agentos.domain.runtime_policy import parse_runtime_policy
+from agentos.domain.tool_authorization import SYSTEM_CODE
 from agentos.domain.usage import UsageCategory, UsageRecord
 from agentos.prompts import load_base_agent_prompt
 from agentos.runtime.context import AgentContext
@@ -59,6 +60,7 @@ from agentos.runtime.tool_search import (
 )
 
 if TYPE_CHECKING:
+    from agentos.application.authorization_cache import AuthorizationSnapshotCache
     from agentos.application.context_engine import ContextEngine as AppContextEngine
     from agentos.application.ports.token_stream import StreamEvent, TokenStreamPublisher
     from agentos.domain.ports import EventStore, UnitOfWork
@@ -177,11 +179,14 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         token_stream_publisher: TokenStreamPublisher | None = None,
         settings_resolver: SettingsResolver | None = None,
         default_settings: SettingsSnapshot | None = None,
+        authorization_cache: AuthorizationSnapshotCache | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._model_gateway = model_gateway
         self._tool_executor = tool_executor
         self._worker_id = worker_id
+        # 进程内授权缓存：注入过滤优先走它，未命中回退查库（与执行期同一策略）。
+        self._authorization_cache = authorization_cache
         self._context_defaults = context_defaults or LoopConfig()
         self._token_stream_publisher = token_stream_publisher
         self._settings_resolver = settings_resolver
@@ -1648,7 +1653,9 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         try:
             async with uow as u:
                 allowed = await asyncio.wait_for(
-                    u.tool_auth.authorized_names(tenant_id, user_id, scope),
+                    u.tool_auth.authorized_names(
+                        tenant_id, user_id, scope, system_code=SYSTEM_CODE
+                    ),
                     timeout_seconds,
                 )
                 candidates = [name for name in scope if name in allowed]
@@ -1744,6 +1751,37 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
             await u.runs.save_run(updated)
             await u.commit()
 
+    def _allowed_from_cache(
+        self, tenant_id: str, user_id: str, tool_names: list[str]
+    ) -> set[str] | None:
+        """从授权缓存计算可用工具集合；任一数据未命中返回 None（回退查库）。
+
+        判定语义与 ``grant_authorized_names.sql`` 相同：工具 ACTIVE/下线仍由
+        查库的 ``tools.list_by_names`` 负责（它本来就要查），这里只替代
+        「用户侧结论 × 工具范围」的交集部分。
+        """
+        if self._authorization_cache is None:
+            return None
+        cache = self._authorization_cache
+        subject = cache.scope_for(tenant_id, user_id)
+        if subject is None:
+            if not cache.has_tenant(tenant_id):
+                return None
+            # 该租户已加载但用户不在快照里 = 无角色，缓存能给出确定拒绝。
+            return set()
+        allowed: set[str] = set()
+        for name in tool_names:
+            scopes = cache.tool_scope(tenant_id, name)
+            if scopes is None:
+                return None
+            role_codes, dept_ids = scopes
+            if role_codes and not (role_codes & set(subject.role_codes)):
+                continue
+            if dept_ids and not subject.unrestricted and not (dept_ids & set(subject.dept_ids)):
+                continue
+            allowed.add(name)
+        return allowed
+
     async def _load_tool_definitions(
         self,
         *,
@@ -1773,10 +1811,16 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
             budget_bytes if budget_bytes is not None else LoopConfig().tool_injection_budget_bytes
         )
 
+        cached_allowed = self._allowed_from_cache(tenant_id, user_id, tool_names)
         uow = self._uow_factory()
         async with uow as u:
             tools = await u.tools.list_by_names(tool_names, tenant_id)
-            allowed = await u.tool_auth.authorized_names(tenant_id, user_id, tool_names)
+            if cached_allowed is None:
+                allowed = await u.tool_auth.authorized_names(
+                    tenant_id, user_id, tool_names, system_code=SYSTEM_CODE
+                )
+            else:
+                allowed = cached_allowed
 
         callable_tools = [t for t in tools if t.is_callable]
         permitted = [t for t in callable_tools if t.name in allowed]

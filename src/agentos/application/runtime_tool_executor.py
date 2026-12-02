@@ -12,11 +12,11 @@ MCP 插件虽然能上传、能安装、能出现在模型工具列表里，但�
 只需注入执行器与 UoW 工厂。
 
 **授权在这里而不是只在注入处判定**：``PersistentAgentLoop`` 加载工具 schema 时会按
-``os_tool_grants`` 过滤一次（模型看不到未授权的工具），但注入只是「模型看不看得见」，
+``grant_authorized_names.sql`` 过滤一次（模型看不到未授权的工具），但注入只是「模型看不看得见」，
 不是「能不能执行」。模型幻觉、提示注入、Recovery 重放的历史 tool_call 都可能
 指名一个本轮未注入的工具。因此执行边界必须独立复核：
 
-    会话范围（session tool_names） ∧ 当前授权（visibility + os_tool_grants）
+    会话范围（session tool_names） ∧ 当前授权（grant_authorized_names.sql）
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ from agentos.application.ports.tool_executor import (
 from agentos.domain.inline_attachment import InlineAttachment
 from agentos.domain.loop import ToolCall, ToolResult
 from agentos.domain.tool import Tool
+from agentos.domain.tool_authorization import SYSTEM_CODE
 
 if TYPE_CHECKING:
     from agentos.application.policy_engine import QuotaStatus
@@ -170,7 +171,9 @@ class RuntimeToolExecutor:
         """
         uow = self._uow_factory()
         async with uow as active:
-            allowed = await active.tool_auth.authorized_names(tenant_id, user_id, [tool_name])
+            allowed = await active.tool_auth.authorized_names(
+                tenant_id, user_id, [tool_name], system_code=SYSTEM_CODE
+            )
         if tool_name not in allowed:
             raise ToolAuthorizationError(f"工具 {tool_name!r} 未获授权或已不在可见范围内，拒绝执行")
 
@@ -210,7 +213,7 @@ class RuntimeToolExecutor:
         发出外部副作用之前发生，调用方据此把 Operation 记为 FAILED。
 
         注意这里**不做风险审批**：工具能否被调用只由可见范围与用户授权决定
-        （``visibility='internal'`` 且无 ``os_tool_grants`` 行即拒绝）。风险等级
+        （权限码或工具范围不通过即拒绝）。风险等级
         只用于展示与后续的交互式确认，不构成准入条件。
         """
         if self._policy_engine is None:
