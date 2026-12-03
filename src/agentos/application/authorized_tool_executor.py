@@ -136,6 +136,23 @@ class AuthorizedToolExecutor:
             # 默认拒绝：没有执行主体就无法做任何授权判定，宁可拒绝也不放行。
             # 仅限不经过会话配置的底层排障入口显式绕过（见类 docstring）。
             raise ToolAuthorizationError(f"工具 {call.tool_name!r} 缺少执行主体，拒绝执行")
+
+        # ── 三道闸：到这里只说明「模型想调」且「工具存在」，还远不够。 ──
+        # 闸门 1（_assert_authorized）回答「这个身份现在能用这个工具吗」：
+        #   走 grant_authorized_names.sql，把授权副本（chat-auth 下发的
+        #   部门/角色展开结论）与工具本侧的部门范围、角色范围求交集，
+        #   是数据范围与身份范围的总闸。撤销授权、调整部门/角色范围后
+        #   秒级生效——注入只是让模型看不见，闸门才是不让它执行。
+        # 闸门 2（_assert_permission_snapshot）回答「这个身份持有工具要求的
+        #   权限码吗」：工具 metadata 声明 required_permissions（工具要求什么），
+        #   授权快照存用户持有的权限码副本（用户有什么），做子集判定。
+        #   功能权限与闸门 1 的数据/身份范围是两道独立闸：有的权限码没配
+        #   数据范围照样全租户可用，反之亦然，必须都过。
+        # 闸门 3（_apply_policy）回答「此刻还允许调吗」：与身份无关的运行时
+        #   策略——工具是否被策略下线、租户配额（token/工具调用次数）是否
+        #   耗尽。前三道闸管「人有没有资格」，这道闸管「系统现在让不让」。
+        # 三道闸全部通过才解析 endpoint 发起执行；任一失败抛
+        # ToolAuthorizationError，Operation 记 FAILED，不产生外部副作用。
         await self._assert_authorized(tenant_id, user_id, call.tool_name)
         await self._assert_permission_snapshot(tenant_id, user_id, tool)
 
