@@ -501,6 +501,15 @@ class AuthorizationSnapshotRepository(Protocol):
         """返回单个用户的数据可见范围；无配置时为空。"""
         ...
 
+    async def user_permissions(
+        self,
+        tenant_id: str,
+        system_code: str,
+        user_id: str,
+    ) -> set[str]:
+        """返回单个账号在当前 READY 快照下的全部权限码（执行闸回库构造上下文用）。"""
+        ...
+
     async def replace_snapshot(
         self,
         tenant_id: str,

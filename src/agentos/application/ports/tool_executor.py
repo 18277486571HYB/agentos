@@ -7,10 +7,13 @@ Infrastructure 层负责提供具体实现（本地工具、gRPC Tool Worker 等
 from __future__ import annotations
 
 from collections.abc import Collection
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from agentos.domain.inline_attachment import InlineAttachment
 from agentos.domain.loop import ToolCall, ToolResult
+
+if TYPE_CHECKING:
+    from agentos.domain.authorization_snapshot import AuthorizationContext
 
 
 class ToolExecutorError(Exception):
@@ -54,6 +57,7 @@ class ToolExecutor(Protocol):
         attachments: list[InlineAttachment] | None = None,
         user_id: str | None = None,
         session_tool_names: Collection[str] | None = None,
+        authorization_context: AuthorizationContext | None = None,
     ) -> ToolResult:
         """执行工具调用并返回结果。
 
@@ -65,6 +69,11 @@ class ToolExecutor(Protocol):
         ``session_id`` / ``task_id`` / ``attachments`` / ``user_id`` / ``session_tool_names``
         是 Runtime 注入的可信执行上下文；模型不能自行伪造。``user_id`` 用于
         复核当前用户授权，``session_tool_names`` 用于复核会话允许的工具范围。
+
+        ``authorization_context`` 是 Runtime 在 Run 开始时构造的授权上下文
+        （权限码集合 × 角色/部门展开），执行闸据此做纯内存判定；缺省 None
+        时实现方自行从进程缓存构造或回库。它不是永久授权凭证，新鲜度由
+        实现方按快照版本与 TTL 校验。
 
         工具调用授权只由 required_permissions + 本地权限快照判定；令牌里的
         权限清单不参与，那条链路已废弃（角色与权限分配全部在 chat-auth 内部完成）。

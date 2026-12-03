@@ -17,18 +17,30 @@ MCP 插件虽然能上传、能安装、能出现在模型工具列表里，但�
 指名一个本轮未注入的工具。因此执行边界必须独立复核：
 
     会话范围（session tool_names） ∧ 当前授权（grant_authorized_names.sql）
+
+**授权数据全部走 Run 级 AuthorizationContext（进程内缓存）**：Loop 在 Run
+开始时构造一次上下文，整个 Run 复用；执行闸每次调用先比对快照版本与
+TTL，落后或过期就从进程缓存重建——判定是纯内存操作，撤权最迟在下一次
+工具调用生效。仅当进程缓存本身没加载该租户（进程刚启动、同步未完成）
+才回退查库；查库结果仅供本次判定，不回填缓存（回填只由快照同步负责）。
 """
 
 from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Collection
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Protocol
 
+from agentos.application.authorization_context_judge import subject_allows_tool
 from agentos.application.ports.tool_executor import (
     ToolAuthorizationError,
     ToolExecutorError,
     ToolNotFoundError,
+)
+from agentos.domain.authorization_snapshot import (
+    AuthorizationContext,
+    AuthorizationSnapshotSubject,
 )
 from agentos.domain.inline_attachment import InlineAttachment
 from agentos.domain.loop import ToolCall, ToolResult
@@ -40,6 +52,10 @@ if TYPE_CHECKING:
     from agentos.domain.ports import UnitOfWork
 
 UowFactory = Callable[[], "UnitOfWork"]
+
+# Run 级授权上下文的最大年龄：超过即强制从缓存重建。
+# 与授权快照的周期对账（5 分钟）对齐，防「通知丢失 + 对账未到」的极端窗口。
+MAX_CONTEXT_AGE = timedelta(minutes=5)
 
 
 class PolicyEngineProtocol(Protocol):
@@ -123,13 +139,20 @@ class AuthorizedToolExecutor:
         attachments: list[InlineAttachment] | None = None,
         user_id: str | None = None,
         session_tool_names: Collection[str] | None = None,
+        authorization_context: AuthorizationContext | None = None,
     ) -> ToolResult:
-        """解析工具 → 校验会话范围与授权 → 校验权限快照 → 分派执行。"""
+        """解析工具 → 校验会话范围与授权 → 校验权限快照 → 分派执行。
+
+        ``authorization_context`` 是 Loop 传入的 Run 级授权上下文；缺省 None
+        时执行闸自己从进程缓存构造（不行再回库），保持单测与旧装配可用。
+        """
         if session_tool_names is not None and call.tool_name not in session_tool_names:
             raise ToolAuthorizationError(f"工具 {call.tool_name!r} 不在当前会话配置的工具范围内")
 
         tool = await self._load_tool(call.tool_name, tenant_id)
         if tool is None:
+            # 注册表查询的 WHERE 已含「ACTIVE ∧ 未被本租户下线」，None 即工具
+            # 不存在或被下线——这一闸在查库时顺带完成，缓存不承担它。
             raise ToolNotFoundError(f"工具 {call.tool_name!r} 不存在或不可调用")
 
         if user_id is None:
@@ -139,13 +162,13 @@ class AuthorizedToolExecutor:
 
         # ── 三道闸：到这里只说明「模型想调」且「工具存在」，还远不够。 ──
         # 闸门 1（_assert_authorized）回答「这个身份现在能用这个工具吗」：
-        #   走 grant_authorized_names.sql，把授权副本（chat-auth 下发的
-        #   部门/角色展开结论）与工具本侧的部门范围、角色范围求交集，
-        #   是数据范围与身份范围的总闸。撤销授权、调整部门/角色范围后
-        #   秒级生效——注入只是让模型看不见，闸门才是不让它执行。
+        #   把 Run 级授权上下文（chat-auth 下发的角色原文与部门展开结论）
+        #   与工具本侧的部门范围、角色范围求交集，是数据范围与身份范围
+        #   的总闸。上下文过期（快照版本落后 / 超过最大年龄）时先重建：
+        #   撤销授权、调整范围后最迟在下一次工具调用生效。
         # 闸门 2（_assert_permission_snapshot）回答「这个身份持有工具要求的
         #   权限码吗」：工具 metadata 声明 required_permissions（工具要求什么），
-        #   授权快照存用户持有的权限码副本（用户有什么），做子集判定。
+        #   授权上下文存用户持有的权限码副本（用户有什么），做子集判定。
         #   功能权限与闸门 1 的数据/身份范围是两道独立闸：有的权限码没配
         #   数据范围照样全租户可用，反之亦然，必须都过。
         # 闸门 3（_apply_policy）回答「此刻还允许调吗」：与身份无关的运行时
@@ -153,15 +176,15 @@ class AuthorizedToolExecutor:
         #   耗尽。前三道闸管「人有没有资格」，这道闸管「系统现在让不让」。
         # 三道闸全部通过才解析 endpoint 发起执行；任一失败抛
         # ToolAuthorizationError，Operation 记 FAILED，不产生外部副作用。
-        await self._assert_authorized(tenant_id, user_id, call.tool_name)
-        await self._assert_permission_snapshot(tenant_id, user_id, tool)
+        context = await self._fresh_context(tenant_id, user_id, authorization_context)
+        await self._assert_authorized(context, call.tool_name)
+        self._assert_permission_snapshot(context, tool)
 
         await self._apply_policy(tool=tool, tenant_id=tenant_id, run_id=run_id)
 
         endpoint = tool.runtime_endpoint
         if not endpoint:
             raise ToolExecutorError(f"工具 {call.tool_name!r} 未配置 runtime_endpoint，无法调用")
-
         return await self._endpoint_executor.execute_endpoint(
             call,
             endpoint=endpoint,
@@ -181,40 +204,103 @@ class AuthorizedToolExecutor:
         async with uow as active:
             return await active.tools.get_by_name(name, tenant_id)
 
-    async def _assert_authorized(self, tenant_id: str, user_id: str, tool_name: str) -> None:
-        """执行前按当前授权状态复核；撤销后即使模型仍指名也不能执行。
+    async def _fresh_context(
+        self,
+        tenant_id: str,
+        user_id: str,
+        context: AuthorizationContext | None,
+    ) -> AuthorizationContext:
+        """返回足够新鲜的授权上下文：版本落后或超过最大年龄即重建。
 
-        与注入时用的是同一条语句（``grant_authorized_names.sql``），不另写判据。
+        重建来源优先级：进程缓存（O(1)，绝大多数路径）→ 回库（仅缓存未
+        加载该租户时）。回库查出的用户侧结论同样组装成 Context 返回，
+        但不回填缓存——回填只由快照同步负责，避免把过期结果写进内存。
+        进程缓存的 tool_scope 条目由管理端变更路径维护，这里不承担。
         """
+        if context is not None and self._context_is_fresh(context):
+            return context
+
+        cached = self._permission_cache.build_context(tenant_id, user_id)
+        if cached is not None:
+            return cached
+
+        # 缓存未加载该租户：回库构造一次性上下文（grants 只查本工具需要的
+        # 权限码子集没有意义——闸门 2 的判据是「全集包含子集」，这里直接
+        # 查用户在快照里的权限码；subject 同理查主体行）。
         uow = self._uow_factory()
         async with uow as active:
-            allowed = await active.tool_auth.authorized_names(
-                tenant_id, user_id, [tool_name], system_code=SYSTEM_CODE
+            permissions = frozenset(
+                await active.authorization_snapshot.user_permissions(
+                    tenant_id, user_id, SYSTEM_CODE
+                )
             )
-        if tool_name not in allowed:
+            subject = await active.authorization_snapshot.subject(tenant_id, SYSTEM_CODE, user_id)
+        if subject is None:
+            # 副本里没有这个账号：缓存与库都无法给出「可用」，按无角色主体
+            # 处理，所有范围闸与权限码闸自然拒绝（fail closed）。
+            subject = AuthorizationSnapshotSubject(
+                user_id=user_id,
+                dept_id=None,
+                unrestricted=False,
+                include_self=False,
+                dept_ids=(),
+            )
+        return AuthorizationContext(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            permissions=permissions,
+            subject=subject,
+            version=0,
+            loaded_at=datetime.now(UTC),
+        )
+
+    def _context_is_fresh(self, context: AuthorizationContext) -> bool:
+        """版本与缓存一致且未超过最大年龄；两者任一不满足都视为过期。"""
+        current_version = self._permission_cache.version_for(context.tenant_id)
+        if current_version is not None and current_version != context.version:
+            return False
+        return datetime.now(UTC) - context.loaded_at < MAX_CONTEXT_AGE
+
+    async def _assert_authorized(self, context: AuthorizationContext, tool_name: str) -> None:
+        """范围闸：上下文（角色 × 部门）与工具配置范围求交集，缓存命中时纯内存。
+
+        与注入闸共用 ``subject_allows_tool`` 的判定语义，即
+        ``grant_authorized_names.sql`` 的 ③④ 条件的 Python 载体；工具侧的
+        ①②（ACTIVE、未被下线）已由 ``_load_tool`` 的查库完成。
+        """
+        scopes = self._permission_cache.tool_scope(context.tenant_id, tool_name)
+        if scopes is None:
+            # 工具范围配置不在缓存里（管理端还没动过它、或缓存被清）：
+            # 回库查一次并回填进程缓存（查到的就是当前库里的完整状态，
+            # 与管理端变更路径写入的形状一致，回填是安全的）。查不到视为
+            # 不限定（与 SQL 口径一致——库里也没有行时同样放行）。
+            uow = self._uow_factory()
+            async with uow as active:
+                role_codes = frozenset(
+                    await active.tool_auth.list_role_scope(context.tenant_id, tool_name)
+                )
+                dept_ids = frozenset(
+                    await active.tool_auth.list_dept_scope(context.tenant_id, tool_name)
+                )
+            from agentos.domain.tool_authorization import ToolScopePair
+
+            scopes = ToolScopePair(role_codes=role_codes, dept_ids=dept_ids)
+            self._permission_cache.set_tool_scope_raw(
+                context.tenant_id,
+                tool_name,
+                role_codes=role_codes,
+                dept_ids=dept_ids,
+            )
+        if not subject_allows_tool(context.subject, scopes):
             raise ToolAuthorizationError(f"工具 {tool_name!r} 未获授权或已不在可见范围内，拒绝执行")
 
-    async def _assert_permission_snapshot(self, tenant_id: str, user_id: str, tool: Tool) -> None:
-        """检查 chat-auth 同步到本地的 AgentOS 权限副本；快照缺失时默认拒绝。"""
+    def _assert_permission_snapshot(self, context: AuthorizationContext, tool: Tool) -> None:
+        """权限码闸：工具要求的 required_permissions 是否为上下文权限的子集。"""
         required = _required_permissions(tool.metadata)
         if not required:
             raise ToolAuthorizationError(f"工具 {tool.name!r} 未声明 AgentOS 权限，拒绝执行")
-        allowed = self._permission_cache.permissions_for(tenant_id, user_id)
-        if allowed is None:
-            # 缓存未命中（进程刚起 / 新用户）：回退查一次库，并仅供本次判定。
-            # 不回填缓存——回填只由快照同步负责，避免把过期结果写进内存。
-            uow = self._uow_factory()
-            async with uow as active:
-                allowed = frozenset(
-                    await active.authorization_snapshot.authorized_permissions(
-                        tenant_id,
-                        user_id,
-                        sorted(required),
-                        "agentos",
-                    )
-                )
-        if not required.issubset(allowed):
-            missing = sorted(required - allowed)
+        if not required.issubset(context.permissions):
+            missing = sorted(required - context.permissions)
             raise ToolAuthorizationError(f"工具 {tool.name!r} 缺少本地授权权限：{missing}")
 
     async def _apply_policy(

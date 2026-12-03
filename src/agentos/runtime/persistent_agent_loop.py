@@ -17,6 +17,7 @@ from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, TypeVar
 
+from agentos.application.authorization_context_judge import subject_allows_tool
 from agentos.application.ports.event_index_message import EventIndexMessage
 from agentos.application.ports.tool_executor import (
     ToolAuthorizationError,
@@ -26,6 +27,7 @@ from agentos.application.ports.tool_executor import (
 )
 from agentos.application.usage_ledger import save_usage_metrics
 from agentos.capability.attachment_catalog import DEFAULT_CATALOG
+from agentos.domain.authorization_snapshot import AuthorizationContext
 from agentos.domain.errors import (
     ContextCompressionError,
     DeadlineExceededError,
@@ -47,6 +49,7 @@ from agentos.domain.model_history import ToolLoopDiagnostics, estimate_tokens
 from agentos.domain.operation import Operation
 from agentos.domain.run import AgentRun, AgentStep, RunStatus
 from agentos.domain.runtime_policy import parse_runtime_policy
+from agentos.domain.tool import Tool
 from agentos.domain.tool_authorization import SYSTEM_CODE
 from agentos.domain.usage import UsageCategory, UsageRecord
 from agentos.prompts import load_base_agent_prompt
@@ -393,6 +396,16 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
             name for name in agent_config.get("tool_names") or [] if isinstance(name, str)
         )
 
+        # Run 级授权上下文：Run 开始时从进程缓存构造一次，Run 内全部工具调用
+        # 与 tools.search 复用。执行闸每次调用按快照版本 + TTL 判新鲜度，过期
+        # 自行重建（见 AuthorizedToolExecutor._fresh_context），这里只负责首次
+        # 构造；缓存未加载该租户（进程刚启动）时为 None，执行闸会回库兜底。
+        authorization_context = (
+            self._authorization_cache.build_context(tenant_id, session_user_id)
+            if self._authorization_cache is not None and session_user_id
+            else None
+        )
+
         # 2. 创建 AgentRun
         run = await self._create_run(
             tenant_id=tenant_id,
@@ -525,6 +538,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                         user_id=session_user_id,
                         session_tool_names=session_tool_names,
                         injected_tool_names=injected_tool_names,
+                        authorization_context=authorization_context,
                     )
                     if discovered_tools is None:
                         discovered_tools = set(newly_discovered)
@@ -704,6 +718,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     user_id=session_user_id,
                     session_tool_names=session_tool_names,
                     injected_tool_names=injected_tool_names,
+                    authorization_context=authorization_context,
                 )
                 if discovered_tools is None:
                     discovered_tools = set(newly_discovered)
@@ -1320,11 +1335,14 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         user_id: str | None = None,
         session_tool_names: Collection[str] | None = None,
         injected_tool_names: Collection[str] = (),
+        authorization_context: AuthorizationContext | None = None,
     ) -> list[str]:
         """并发执行所有工具调用，每次调用前写 Operation PENDING，完成后更新终态。
 
         ``user_id`` 透传给执行器做授权复核；``session_tool_names`` 取自本次
         Session 配置，执行器据此拒绝不在会话范围内的工具。
+        ``authorization_context`` 是 Run 级授权上下文，透传给执行器与
+        ``tools.search``，执行闸据此做纯内存判定（过期自行重建）。
         ``injected_tool_names`` 是此刻已注入给模型的工具名，供 ``tools.search``
         跳过重复结果；返回本次检索新命中的工具名，由调用方并入下一轮注入集合。
         """
@@ -1354,6 +1372,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 user_id=user_id,
                 session_tool_names=session_tool_names,
                 injected_tool_names=injected_tool_names,
+                authorization_context=authorization_context,
                 search_top_k=loop_config.tool_search_top_k,
             )
             for index, tc in enumerate(tool_calls)
@@ -1384,6 +1403,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         user_id: str | None = None,
         session_tool_names: Collection[str] | None = None,
         injected_tool_names: Collection[str] = (),
+        authorization_context: AuthorizationContext | None = None,
         search_top_k: int = 8,
     ) -> list[str]:
         """执行单个工具调用并持久化 Operation 和 TOOL_RESULT 事件。
@@ -1436,6 +1456,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                         exclude=injected_tool_names,
                         limit=search_top_k,
                         timeout_seconds=timeout_seconds,
+                        authorization_context=authorization_context,
                     ),
                     cancel_event,
                 )
@@ -1452,6 +1473,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                         attachments=attachments,
                         user_id=user_id,
                         session_tool_names=session_tool_names,
+                        authorization_context=authorization_context,
                     ),
                     cancel_event,
                 )
@@ -1612,12 +1634,16 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         exclude: Collection[str],
         limit: int,
         timeout_seconds: float,
+        authorization_context: AuthorizationContext | None = None,
     ) -> tuple[ToolResult, list[str]]:
         """执行一次 ``tools.search``：范围内检索并返回（结果, 新命中工具名）。
 
         检索范围恒为「会话范围 ∧ 主体当前授权」——与执行闸门同一判据，
         保证搜得到的工具都调得动，检索不可能扩权。范围外关键词由仓储层
         的 ``names = ANY($2)`` 过滤兜底。
+
+        候选集的授权判定优先走 Run 级授权上下文（纯内存）；上下文不可用
+        （Run 未构造、缓存未加载租户）时回退查库，与旧路径一致。
         """
         query = str(tool_call.args.get("query", "")).strip()
         if not query:
@@ -1649,39 +1675,57 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 [],
             )
 
-        uow = self._uow_factory()
-        try:
-            async with uow as u:
-                allowed = await asyncio.wait_for(
-                    u.tool_auth.authorized_names(
-                        tenant_id, user_id, scope, system_code=SYSTEM_CODE
+        # 上下文可用时候选集在内存算出，不再开事务查授权；检索本身仍查库
+        # （工具描述是运营数据）。上下文过期由执行闸负责重建，这里不做。
+        if authorization_context is not None:
+            cached_names = await asyncio.wait_for(
+                self._allowed_from_context(authorization_context, scope, timeout_seconds),
+                timeout_seconds,
+            )
+            if cached_names is not None and not cached_names:
+                return (
+                    ToolResult(
+                        tool_call_id=tool_call.id,
+                        output="没有可检索的工具。",
+                        error=None,
                     ),
-                    timeout_seconds,
+                    [],
                 )
-                candidates = [name for name in scope if name in allowed]
-                if not candidates:
-                    return (
-                        ToolResult(
-                            tool_call_id=tool_call.id,
-                            output="没有可检索的工具。",
-                            error=None,
-                        ),
-                        [],
-                    )
-                hits = await asyncio.wait_for(
-                    u.tools.search(
-                        tenant_id,
-                        names=candidates,
-                        exclude=list(exclude),
-                        query=query,
-                        limit=limit,
+            if cached_names is not None:
+                candidates = cached_names
+            else:
+                candidates = await self._search_candidates_from_db(
+                    tenant_id, user_id, scope, timeout_seconds
+                )
+            hits = await self._search_hits(
+                tenant_id,
+                names=candidates,
+                exclude=list(exclude),
+                query=query,
+                limit=limit,
+                timeout_seconds=timeout_seconds,
+            )
+        else:
+            candidates = await self._search_candidates_from_db(
+                tenant_id, user_id, scope, timeout_seconds
+            )
+            if not candidates:
+                return (
+                    ToolResult(
+                        tool_call_id=tool_call.id,
+                        output="没有可检索的工具。",
+                        error=None,
                     ),
-                    timeout_seconds,
+                    [],
                 )
-        except TimeoutError as exc:
-            raise ToolExecutorError(
-                f"工具 {TOOL_SEARCH_NAME!r} 执行超时（{timeout_seconds}s）"
-            ) from exc
+            hits = await self._search_hits(
+                tenant_id,
+                names=candidates,
+                exclude=list(exclude),
+                query=query,
+                limit=limit,
+                timeout_seconds=timeout_seconds,
+            )
 
         names = [tool.name for tool in hits]
         return (
@@ -1692,6 +1736,83 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
             ),
             names,
         )
+
+    async def _allowed_from_context(
+        self,
+        context: AuthorizationContext,
+        scope: list[str],
+        timeout_seconds: float,
+    ) -> list[str] | None:
+        """Run 级上下文上的候选集判定；范围配置未知时返回 None（回退查库）。"""
+        cache = self._authorization_cache
+        if cache is None:
+            return None
+        try:
+            allowed: list[str] = []
+            for name in scope:
+                scopes = cache.tool_scope(context.tenant_id, name)
+                if scopes is None:
+                    return None
+                if subject_allows_tool(context.subject, scopes):
+                    allowed.append(name)
+            return allowed
+        except Exception:
+            # 缓存读取异常不是授权失败：回退查库，保持旧路径可用。
+            return None
+
+    async def _search_candidates_from_db(
+        self,
+        tenant_id: str,
+        user_id: str,
+        scope: list[str],
+        timeout_seconds: float,
+    ) -> list[str]:
+        """查库计算候选集（授权判定走 grant_authorized_names.sql）。"""
+        uow = self._uow_factory()
+        try:
+            async with uow as u:
+                allowed = await asyncio.wait_for(
+                    u.tool_auth.authorized_names(
+                        tenant_id, user_id, scope, system_code=SYSTEM_CODE
+                    ),
+                    timeout_seconds,
+                )
+                return [name for name in scope if name in allowed]
+        except TimeoutError as exc:
+            raise ToolExecutorError(
+                f"工具 {TOOL_SEARCH_NAME!r} 执行超时（{timeout_seconds}s）"
+            ) from exc
+
+    async def _search_hits(
+        self,
+        tenant_id: str,
+        *,
+        names: list[str],
+        exclude: list[str],
+        query: str,
+        limit: int,
+        timeout_seconds: float,
+    ) -> list[Tool]:
+        """按候选集执行关键词检索，超时统一转 ToolExecutorError。"""
+        uow = self._uow_factory()
+        try:
+            async with uow as u:
+                return list(
+                    await asyncio.wait_for(
+                        u.tools.search(
+                            tenant_id,
+                            names=names,
+                            exclude=exclude,
+                            query=query,
+                            limit=limit,
+                        ),
+                        timeout_seconds,
+                    )
+                )
+        except TimeoutError as exc:
+            raise ToolExecutorError(
+                f"工具 {TOOL_SEARCH_NAME!r} 执行超时（{timeout_seconds}s）"
+            ) from exc
 
     async def _load_discovered_tool_names(
         self,
@@ -1774,12 +1895,8 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
             scopes = cache.tool_scope(tenant_id, name)
             if scopes is None:
                 return None
-            role_codes, dept_ids = scopes
-            if role_codes and not (role_codes & set(subject.role_codes)):
-                continue
-            if dept_ids and not subject.unrestricted and not (dept_ids & set(subject.dept_ids)):
-                continue
-            allowed.add(name)
+            if subject_allows_tool(subject, scopes):
+                allowed.add(name)
         return allowed
 
     async def _load_tool_definitions(

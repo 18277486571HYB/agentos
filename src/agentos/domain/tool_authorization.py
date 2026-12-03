@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from enum import StrEnum
 
 # 授权副本按系统隔离：chat-auth 里每个应用一套角色与数据范围。
@@ -22,3 +23,15 @@ class ToolGrantAction(StrEnum):
 
     DEPT_SCOPE = "dept_scope"  # 调整工具的数据可见部门
     ROLE_SCOPE = "role_scope"  # 调整工具的角色范围
+
+
+@dataclass(frozen=True, slots=True)
+class ToolScopePair:
+    """单个工具的「本侧」范围配置：限哪些角色、限哪些部门。
+
+    空集合表示不限定（存量行为兼容的唯一来源）。进程缓存与查库路径都以
+    这个形状传递工具范围，判定函数不关心数据从哪来。
+    """
+
+    role_codes: frozenset[str] = field(default_factory=frozenset)
+    dept_ids: frozenset[str] = field(default_factory=frozenset)

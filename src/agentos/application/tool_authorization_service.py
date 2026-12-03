@@ -24,6 +24,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from agentos.application.authorization_cache import AuthorizationSnapshotCache
+from agentos.application.authorization_context_judge import subject_allows_tool
 from agentos.domain.errors import ForbiddenError, InvalidArgumentError
 from agentos.domain.tool_authorization import SYSTEM_CODE, ToolGrantAction
 
@@ -94,9 +95,7 @@ class ToolAuthorizationService:
             return set()
 
         if self._cache is not None:
-            cached = await self._filter_allowed_cached(
-                tenant_id, user_id, wanted
-            )
+            cached = await self._filter_allowed_cached(tenant_id, user_id, wanted)
             if cached is not None:
                 return cached
 
@@ -119,21 +118,14 @@ class ToolAuthorizationService:
             # 该用户不在快照里：可能是没同步，也可能确实无角色。
             # 无法区分，回库判定——库里的 SQL 同样会给出拒绝结果。
             return None
-        if subject.unrestricted:
-            # 数据范围不限时部门闸恒过，但角色闸仍要看配置。
-            pass
 
         scoped: list[str] = []
         for name in wanted:
             scopes = self._cache.tool_scope(tenant_id, name)
             if scopes is None:
                 return None
-            role_codes, dept_ids = scopes
-            if role_codes and not (role_codes & set(subject.role_codes)):
-                continue
-            if dept_ids and not subject.unrestricted and not (dept_ids & set(subject.dept_ids)):
-                continue
-            scoped.append(name)
+            if subject_allows_tool(subject, scopes):
+                scoped.append(name)
         return set(scoped)
 
     async def ensure_tools_allowed(
@@ -184,9 +176,7 @@ class ToolAuthorizationService:
             await uow.commit()
         if self._cache is not None:
             roles = await self._safe_list_role_scope(tenant_id, tool_name)
-            self._cache.set_tool_scope(
-                tenant_id, tool_name, role_codes=roles, dept_ids=normalized
-            )
+            self._cache.set_tool_scope(tenant_id, tool_name, role_codes=roles, dept_ids=normalized)
 
     async def list_role_scope(self, *, tenant_id: str, tool_name: str) -> list[str]:
         """返回工具的角色范围；空列表表示不限定角色。"""
@@ -225,9 +215,7 @@ class ToolAuthorizationService:
             await uow.commit()
         if self._cache is not None:
             depts = await self._safe_list_dept_scope(tenant_id, tool_name)
-            self._cache.set_tool_scope(
-                tenant_id, tool_name, role_codes=normalized, dept_ids=depts
-            )
+            self._cache.set_tool_scope(tenant_id, tool_name, role_codes=normalized, dept_ids=depts)
 
     async def _safe_list_role_scope(self, tenant_id: str, tool_name: str) -> list[str]:
         """变更后回读另一半范围以刷新缓存；失败时清掉该条目，宁可回库。"""

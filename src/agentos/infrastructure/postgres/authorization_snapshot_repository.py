@@ -42,6 +42,7 @@ _SQL_ALL_SUBJECTS = (_SQL_DIR / "authorization_snapshot_all_subjects.sql").read_
     encoding="utf-8"
 )
 _SQL_SUBJECT = (_SQL_DIR / "authorization_snapshot_subject.sql").read_text(encoding="utf-8")
+_SQL_USER_GRANTS = (_SQL_DIR / "authorization_snapshot_user_grants.sql").read_text(encoding="utf-8")
 _SQL_DELETE_SUBJECT_ROLES = (
     _SQL_DIR / "authorization_snapshot_delete_subject_roles.sql"
 ).read_text(encoding="utf-8")
@@ -112,6 +113,16 @@ class PostgresAuthorizationSnapshotRepository:
     ) -> AuthorizationSnapshotSubject | None:
         row = await self._conn.fetchrow(_SQL_SUBJECT, tenant_id, system_code, user_id)
         return None if row is None else _row_to_subject(row)
+
+    async def user_permissions(
+        self,
+        tenant_id: str,
+        system_code: str,
+        user_id: str,
+    ) -> set[str]:
+        """读取单个账号在当前 READY 版本下的全部权限码（执行闸回库构造上下文用）。"""
+        rows = await self._conn.fetch(_SQL_USER_GRANTS, tenant_id, system_code, user_id)
+        return {str(row["permission_code"]) for row in rows}
 
     async def replace_snapshot(
         self,
