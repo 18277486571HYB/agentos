@@ -1,4 +1,4 @@
-"""RuntimeToolExecutor 单元测试：注册表解析、required_scopes 与 endpoint 分派。
+"""AuthorizedToolExecutor 单元测试：注册表解析、required_scopes 与 endpoint 分派。
 
 这里覆盖的是「模型发起工具调用之后、真正执行之前」的那段链路：
 - 工具不在租户可视范围内 → ToolNotFoundError（不落到执行器）。
@@ -13,12 +13,12 @@ from typing import Any
 
 import pytest
 
+from agentos.application.authorized_tool_executor import AuthorizedToolExecutor
 from agentos.application.ports.tool_executor import (
     ToolAuthorizationError,
     ToolExecutorError,
     ToolNotFoundError,
 )
-from agentos.application.runtime_tool_executor import RuntimeToolExecutor
 from agentos.domain.loop import ToolCall, ToolResult
 from agentos.domain.tool import RiskLevel, Tool, ToolSchema
 
@@ -84,10 +84,10 @@ class _EndpointExecutor:
         return ToolResult(tool_call_id=call.id, output=f"ok:{call.tool_name}")
 
 
-def _executor(tools: dict[str, Tool]) -> tuple[RuntimeToolExecutor, _EndpointExecutor]:
+def _executor(tools: dict[str, Tool]) -> tuple[AuthorizedToolExecutor, _EndpointExecutor]:
     endpoint_executor = _EndpointExecutor()
     uow = _Uow(_Tools(tools))
-    executor = RuntimeToolExecutor(uow_factory=lambda: uow, endpoint_executor=endpoint_executor)
+    executor = AuthorizedToolExecutor(uow_factory=lambda: uow, endpoint_executor=endpoint_executor)
     return executor, endpoint_executor
 
 
@@ -96,7 +96,7 @@ def _call(name: str) -> ToolCall:
 
 
 async def _execute(
-    executor: RuntimeToolExecutor,
+    executor: AuthorizedToolExecutor,
     name: str,
     *,
     principal_scopes: frozenset[str] | None = None,
@@ -222,15 +222,15 @@ class _UowWithAuth(_Uow):
 
 def _authorized_executor(
     tools: dict[str, Tool], *, allowed: set[str]
-) -> tuple[RuntimeToolExecutor, _EndpointExecutor, _UowWithAuth]:
+) -> tuple[AuthorizedToolExecutor, _EndpointExecutor, _UowWithAuth]:
     endpoint_executor = _EndpointExecutor()
     uow = _UowWithAuth(_Tools(tools), allowed)
-    executor = RuntimeToolExecutor(uow_factory=lambda: uow, endpoint_executor=endpoint_executor)
+    executor = AuthorizedToolExecutor(uow_factory=lambda: uow, endpoint_executor=endpoint_executor)
     return executor, endpoint_executor, uow
 
 
 async def _execute_with_scope(
-    executor: RuntimeToolExecutor,
+    executor: AuthorizedToolExecutor,
     name: str,
     *,
     user_id: str | None,

@@ -30,7 +30,7 @@ class ToolTimeoutError(ToolExecutorError):
 
 
 @runtime_checkable
-class ToolExecutorPort(Protocol):
+class ToolExecutor(Protocol):
     """执行单次 ToolCall 并返回 ToolResult 的 Port 接口。
 
     实现者：生产环境使用 MCP Streamable HTTP（外部插件）或 InProcessToolExecutor（内置工具）。

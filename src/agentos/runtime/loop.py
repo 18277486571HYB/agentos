@@ -19,8 +19,8 @@ from typing import Any, Generic, TypeVar
 
 from agentos.application.ports.model_provider import ModelProviderError, ModelProviderPort
 from agentos.application.ports.tool_executor import (
+    ToolExecutor,
     ToolExecutorError,
-    ToolExecutorPort,
 )
 from agentos.domain.loop import LoopConfig, ModelResponse, ToolResult
 from agentos.domain.model_history import ToolLoopDiagnostics
@@ -65,7 +65,7 @@ class InMemoryAgentLoop(AgentLoop[AgentContext, InMemoryLoopResult]):
     def __init__(
         self,
         model_provider: ModelProviderPort,
-        tool_executor: ToolExecutorPort,
+        tool_executor: ToolExecutor,
     ) -> None:
         self._model = model_provider
         self._tools = tool_executor

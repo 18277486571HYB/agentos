@@ -18,12 +18,12 @@ from agentos.application.agent_event_store import (
     ElasticsearchAgentEventStoreReader,
     FallbackAgentEventStoreReader,
 )
+from agentos.application.authorized_tool_executor import AuthorizedToolExecutor
 from agentos.application.context_engine import ContextEngine
 from agentos.application.ports.context_retriever import ContextRetrieverPort
 from agentos.application.ports.event_indexer import EventIndexerUnavailableError
 from agentos.application.ports.reranker import RerankerPort
 from agentos.application.ports.token_stream import TokenStreamPublisher
-from agentos.application.runtime_tool_executor import RuntimeToolExecutor
 from agentos.application.settings_registry import SettingsDefaults
 from agentos.bootstrap.config import AppConfig
 from agentos.domain.event import AgentEvent
@@ -649,16 +649,16 @@ def _build_tool_executor(
     artifact_storage_dir: str,
     quota_limits_resolver: Callable[[str], Awaitable[Any]] | None = None,
     permission_cache: Any | None = None,
-) -> RuntimeToolExecutor:
+) -> AuthorizedToolExecutor:
     """装配工具执行链路：注册表路由 → inprocess:// 或 MCP 插件。
 
-    统一走 RuntimeToolExecutor：
+    统一走 AuthorizedToolExecutor：
       - 内置工具（inprocess://）→ InProcessToolExecutor（进程内）
       - 外部插件（http:// / https://）→ McpToolExecutor（MCP Streamable HTTP）
     外部插件的会话由进程级 ``McpConnectionPool`` 复用，退出时统一关闭；
     mcp 依赖缺失时不阻断启动，仅在真正调用外部插件时由执行器报出明确错误。
     """
-    from agentos.application.runtime_tool_executor import RuntimeToolExecutor
+    from agentos.application.authorized_tool_executor import AuthorizedToolExecutor
     from agentos.infrastructure.mcp.pool import McpConnectionPool
     from agentos.infrastructure.mcp.tool_executor import McpToolExecutor
     from agentos.infrastructure.tools.admin_tools import (
@@ -703,7 +703,7 @@ def _build_tool_executor(
     from agentos.application.policy_engine import PolicyEngine
     from agentos.application.quota_service import QuotaService
 
-    return RuntimeToolExecutor(
+    return AuthorizedToolExecutor(
         uow_factory=uow_factory,
         endpoint_executor=endpoint_executor,
         policy_engine=PolicyEngine(),

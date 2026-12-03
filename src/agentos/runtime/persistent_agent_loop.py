@@ -20,8 +20,8 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from agentos.application.ports.event_index_message import EventIndexMessage
 from agentos.application.ports.tool_executor import (
     ToolAuthorizationError,
+    ToolExecutor,
     ToolExecutorError,
-    ToolExecutorPort,
     ToolNotFoundError,
 )
 from agentos.application.usage_ledger import save_usage_metrics
@@ -172,7 +172,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         self,
         uow_factory: Callable[[], UnitOfWork],
         model_gateway: ModelGateway,
-        tool_executor: ToolExecutorPort,
+        tool_executor: ToolExecutor,
         worker_id: str,
         *,
         context_defaults: LoopConfig | None = None,

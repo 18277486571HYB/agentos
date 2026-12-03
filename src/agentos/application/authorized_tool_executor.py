@@ -1,4 +1,4 @@
-"""RuntimeToolExecutor：解析工具定义、校验权限，再分派给真正的执行器。
+"""AuthorizedToolExecutor：解析工具定义、校验权限，再分派给真正的执行器。
 
 职责边界：
 - 应用层只做「查注册表 → 校验会话范围与工具授权 → 校验 AgentOS 用户权限快照 → 分派」，
@@ -78,7 +78,7 @@ class EndpointToolExecutor(Protocol):
     ) -> ToolResult: ...
 
 
-class RuntimeToolExecutor:
+class AuthorizedToolExecutor:
     """按注册表里的 runtime_endpoint 分派执行，并强制会话范围与授权。
 
     ``user_id`` 与 ``session_tool_names`` 是 OS 基座授权的执行边界复核：

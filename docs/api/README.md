@@ -1048,7 +1048,7 @@ AgentOS 自己的权限管理，与 chat-auth 的业务授权无关：chat-auth 
 |---|---|---|
 | 闸门 1 | `POST /v1/sessions`、`PATCH /v1/sessions/{id}/config` | **整体拒绝**：403，`message` 列出全部未授权工具名，写明先到控制台开通 |
 | 闸门 2 | Worker 每轮推理前加载工具定义 | **只过滤**：未授权的工具从本轮工具列表移除，任务继续；撤销后下一轮即失效 |
-| 闸门 3 | 工具**真正执行前**（`RuntimeToolExecutor`） | **整体拒绝**：工具必须仍在会话 `tool_names` 内且仍获授权，否则该次调用记为 FAILED，不产生外部副作用 |
+| 闸门 3 | 工具**真正执行前**（`AuthorizedToolExecutor`） | **整体拒绝**：工具必须仍在会话 `tool_names` 内且仍获授权，否则该次调用记为 FAILED，不产生外部副作用 |
 
 闸门 2 之所以不报错：撤销一个工具不应该让进行中的任务失败。但「模型看不到」不等于「不能执行」——模型幻觉、提示注入、Recovery 重放的历史 `tool_call` 都可能指名一个本轮未注入的工具，因此闸门 3 在执行边界独立复核，与闸门 2 使用同一条判定语句。
 
@@ -1342,3 +1342,5 @@ AgentOS 自己的权限管理，与 chat-auth 的业务授权无关：chat-auth 
 | 0.34.0 | 2026-11-01 | **商业化三项补齐**。① 插件生产级治理：上传/安装校验 `entry_endpoint` scheme 白名单（`inprocess` 仅平台租户）、拒绝本机/私网/元数据地址（可用 `AGENTOS_PLUGIN_ENDPOINT_ALLOWLIST` 放行）、声明上限（工具 64 / schema 32 KiB / scopes 64 等）、安装前重算 `manifest_hash` 防篡改；新增 `POST /v1/plugins/{id}/approve` 与 `AGENTOS_PLUGIN_REQUIRE_REVIEW` 审核流，上传者写入 `signed_by` / `uploaded_by`。② 运行参数与批量输入商业级上限：`runtime_policy` 的步数、单步 tokens、工具超时、上下文窗口/摘要/检索参数都有领域层上限（越界 422），Session 的 `instructions` / `title` / `tool_names` 与任务分页参数同样受限。③ 套餐配额闭环：新增 `GET /v1/usage/quota`；`quota.token_limit_per_hour` / `quota.tool_calls_limit_per_hour` / `quota.max_inflight_tasks` 三个租户设置键（0 表示不限制），超限提交返回 429 + `Retry-After`；在途任务数直接统计 `tasks` 表未结束任务，跨副本一致，不使用进程内信号量 |
 | 0.35.0 | 2026-11-24 | **外部插件改用 MCP 协议**（破坏性变更）。删除自研 capability gRPC 执行链（`GrpcToolWorkerExecutor` / `GrpcChannelManager` / `ExecutionCapability` / `AGENTOS_CAPABILITY_SIGNING_SECRET`），外部插件的 `entry_endpoint` 改为 **MCP Streamable HTTP 地址**（`http(s)://`），Worker 用标准 MCP 客户端完成 `initialize` → `tools/call`。插件安装时连服务端 `tools/list` 拉取真实工具定义写入 `tool_registry`，manifest 无需再声明工具；发现结果记录在 `plugin.metadata.discovered_tools`，卸载据此下线工具。需要鉴权的服务端可配置 `metadata.mcp_headers`。scheme 白名单收敛为 `inprocess://` / `http(s)://`；`inprocess://` 内置工具与全部授权闸门不变 |
 | 0.36.0 | 2026-11-25 | **MCP 会话连接池**。Worker 内新增进程级 `McpConnectionPool`，按 `(endpoint, mcp_headers)` 复用已握手的会话：无池时一次 `tools/call` 产生四个 HTTP 请求（`initialize` / `notifications/initialized` / 调用 / SDK 校验 `outputSchema` 补发的 `tools/list`），复用后稳态只发一个。默认 64 条上限，空闲 120 秒回收，断连会话在下一次调用就地替换；不同凭据不共享会话。插件安装时的 `tools/list` 发现也可复用同一池 |
+
+| 0.37.0 | 2026-12-03 | **工具执行链更名**（内部重构，接口与行为不变）。① 删除 domain 层无消费方的死协议 `ToolExecutor`（旧 `operation_id` 版签名），接口裸名让给真正被 Loop 依赖的端口：原 `ToolExecutorPort` 更名 `ToolExecutor`。② 原 `RuntimeToolExecutor` 更名 `AuthorizedToolExecutor`（文件随类改名 `authorized_tool_executor.py`），名称直说其职责——执行前校验会话范围、授权快照与权限快照。`EndpointToolExecutor` / `McpToolExecutor` / `InProcessToolExecutor` 不变 |

@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from agentos.application.runtime_tool_executor import RuntimeToolExecutor
+from agentos.application.authorized_tool_executor import AuthorizedToolExecutor
 from agentos.application.tenant_status_guard import TenantStatusGuard
 from agentos.domain.approval import Approval, ApprovalStatus
 from agentos.domain.errors import ForbiddenError
@@ -193,7 +193,7 @@ async def _run_risky_tool() -> _EndpointExecutor:
     tool = _risky_tool()
     uow = _policy_uow({tool.name: tool})
     endpoint_executor = _EndpointExecutor()
-    executor = RuntimeToolExecutor(
+    executor = AuthorizedToolExecutor(
         uow_factory=lambda: uow,
         endpoint_executor=endpoint_executor,
         policy_engine=PolicyEngine(),
@@ -237,7 +237,7 @@ async def test_quota_exhaustion_blocks_execution() -> None:
 
     tool = _risky_tool()
     endpoint_executor = _EndpointExecutor()
-    executor = RuntimeToolExecutor(
+    executor = AuthorizedToolExecutor(
         uow_factory=lambda: _policy_uow({tool.name: tool}),
         endpoint_executor=endpoint_executor,
         policy_engine=PolicyEngine(),
