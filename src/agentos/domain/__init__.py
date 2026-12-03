@@ -51,7 +51,6 @@ from agentos.domain.ports import (
     SessionRepository,
     TaskRepository,
     TenantRepository,
-    ToolExecutor,
     UnitOfWork,
     UsageRepository,
 )
@@ -127,7 +126,6 @@ __all__ = [
     "UnitOfWork",
     "OutboxPort",
     "ModelGateway",
-    "ToolExecutor",
     # Run
     "AgentRun",
     "RunStatus",

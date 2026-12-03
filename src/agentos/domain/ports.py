@@ -27,7 +27,7 @@ from agentos.domain.authorization_snapshot import (
     AuthorizationSnapshotSubject,
 )
 from agentos.domain.event import AgentEvent
-from agentos.domain.loop import DeltaCallback, LoopConfig, ModelResponse, ToolCall, ToolResult
+from agentos.domain.loop import DeltaCallback, LoopConfig, ModelResponse
 from agentos.domain.operation import Operation
 from agentos.domain.plugin import Plugin, PluginStatus
 from agentos.domain.ports_settings import SettingsRepository
@@ -798,20 +798,4 @@ class ModelGateway(Protocol):
         on_delta: DeltaCallback | None = None,
     ) -> ModelResponse:
         """结构化流式推理；返回完整响应并可发出增量 delta。"""
-        ...
-
-
-@runtime_checkable
-class ToolExecutor(Protocol):
-    """工具执行端口：从工具注册表中分发并执行工具调用。"""
-
-    async def execute(
-        self,
-        tool_call: ToolCall,
-        *,
-        tenant_id: str,
-        operation_id: str,
-        timeout_seconds: float,
-    ) -> ToolResult:
-        """执行工具调用；超时时抛出 ToolTimeoutError；副作用不确定时抛出 UnknownSideEffectError。"""
         ...
