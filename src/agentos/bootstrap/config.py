@@ -62,6 +62,9 @@ _DEFAULT_QUOTA_TOKEN_LIMIT_PER_HOUR = 0
 _DEFAULT_QUOTA_TOOL_CALLS_LIMIT_PER_HOUR = 0
 # 每租户并发上限（进程内准入；0 表示不限制）。
 _DEFAULT_QUOTA_MAX_INFLIGHT_TASKS = 0
+# 工具执行审批：默认关闭（none）。启用后高危工具执行前等人批准。
+_DEFAULT_APPROVAL_POLICY = "none"
+_DEFAULT_APPROVAL_TIMEOUT_SECONDS = 900
 # 单个 Worker 进程内同时执行的 RabbitMQ 业务 Task 数量。
 _DEFAULT_RABBITMQ_CONCURRENCY = 4
 
@@ -165,6 +168,8 @@ class AppConfig:
     quota_token_limit_per_hour: int = _DEFAULT_QUOTA_TOKEN_LIMIT_PER_HOUR
     quota_tool_calls_limit_per_hour: int = _DEFAULT_QUOTA_TOOL_CALLS_LIMIT_PER_HOUR
     quota_max_inflight_tasks: int = _DEFAULT_QUOTA_MAX_INFLIGHT_TASKS
+    approval_policy: str = _DEFAULT_APPROVAL_POLICY
+    approval_timeout_seconds: int = _DEFAULT_APPROVAL_TIMEOUT_SECONDS
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> AppConfig:
@@ -388,12 +393,25 @@ class AppConfig:
                 minimum=0,
                 maximum=10_000,
             ),
+            approval_policy=_read_approval_policy(source),
+            approval_timeout_seconds=_read_int(
+                source,
+                "AGENTOS_APPROVAL_TIMEOUT_SECONDS",
+                _DEFAULT_APPROVAL_TIMEOUT_SECONDS,
+                minimum=30,
+                maximum=86_400,
+            ),
         )
         config.validate()
         return config
 
     def validate(self) -> None:
         """校验进程启动前的不变量。"""
+        if self.approval_policy not in ("none", "high_only", "medium_up"):
+            raise ConfigurationError(
+                f"AGENTOS_APPROVAL_POLICY 只允许 none / high_only / medium_up，"
+                f"当前为 {self.approval_policy!r}"
+            )
         if not self.environment.strip():
             raise ConfigurationError("AGENTOS_ENVIRONMENT must not be empty")
         if not self.service_name.strip():
@@ -490,6 +508,12 @@ def _read_csv(source: Mapping[str, str], name: str, default: str) -> tuple[str, 
         return ()
     parts = (item.strip() for item in str(value).split(","))
     return tuple(sorted({item for item in parts if item}))
+
+
+def _read_approval_policy(source: Mapping[str, str]) -> str:
+    """解析审批策略环境变量；未知值按 none 处理并告警发生在校验层。"""
+    value = (source.get("AGENTOS_APPROVAL_POLICY") or "").strip().lower()
+    return value or _DEFAULT_APPROVAL_POLICY
 
 
 def _read_int(

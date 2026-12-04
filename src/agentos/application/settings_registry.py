@@ -31,6 +31,7 @@ class SettingKind(StrEnum):
 
     INT = "int"
     BOOL = "bool"
+    STRING = "string"
     STRING_SET = "string_set"
 
 
@@ -44,6 +45,10 @@ class SettingsKey(StrEnum):
     QUOTA_TOKEN_LIMIT_PER_HOUR = "quota.token_limit_per_hour"
     QUOTA_TOOL_CALLS_LIMIT_PER_HOUR = "quota.tool_calls_limit_per_hour"
     QUOTA_MAX_INFLIGHT_TASKS = "quota.max_inflight_tasks"
+    # 工具执行审批（human-in-the-loop）：高危工具执行前等人批准。
+    # none = 关闭；high_only = HIGH/CRITICAL 停下问；medium_up = MEDIUM 及以上都问。
+    APPROVAL_POLICY = "approval.policy"
+    APPROVAL_TIMEOUT_SECONDS = "approval.timeout_seconds"
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +81,8 @@ class SettingsDefaults:
     quota_token_limit_per_hour: int = 0
     quota_tool_calls_limit_per_hour: int = 0
     quota_max_inflight_tasks: int = 0
+    approval_policy: str = "none"
+    approval_timeout_seconds: int = 900
 
     @classmethod
     def from_config(cls, config: AppConfig) -> SettingsDefaults:
@@ -88,6 +95,8 @@ class SettingsDefaults:
             quota_token_limit_per_hour=config.quota_token_limit_per_hour,
             quota_tool_calls_limit_per_hour=config.quota_tool_calls_limit_per_hour,
             quota_max_inflight_tasks=config.quota_max_inflight_tasks,
+            approval_policy=config.approval_policy,
+            approval_timeout_seconds=config.approval_timeout_seconds,
         )
 
     def descriptors(self) -> dict[str, SettingDescriptor]:
@@ -129,6 +138,18 @@ class SettingsDefaults:
                 description="每租户同时未结束的任务数上限（跨副本，数据库口径）；0 表示不限制",
                 default=self.quota_max_inflight_tasks,
             ),
+            SettingsKey.APPROVAL_POLICY: SettingDescriptor(
+                key=SettingsKey.APPROVAL_POLICY,
+                kind=SettingKind.STRING,
+                description="工具执行审批策略：none=关闭，high_only=仅高危(HIGH/CRITICAL)审批，medium_up=中风险及以上均审批",
+                default=self.approval_policy,
+            ),
+            SettingsKey.APPROVAL_TIMEOUT_SECONDS: SettingDescriptor(
+                key=SettingsKey.APPROVAL_TIMEOUT_SECONDS,
+                kind=SettingKind.INT,
+                description="审批单等待人工决策的截止时长（秒）；超时自动过期，模型收到拒绝反馈",
+                default=self.approval_timeout_seconds,
+            ),
         }
 
     def snapshot(self, catalog: AttachmentCatalog) -> SettingsSnapshot:
@@ -144,6 +165,8 @@ class SettingsDefaults:
             quota_token_limit_per_hour=self.quota_token_limit_per_hour,
             quota_tool_calls_limit_per_hour=self.quota_tool_calls_limit_per_hour,
             quota_max_inflight_tasks=self.quota_max_inflight_tasks,
+            approval_policy=self.approval_policy,
+            approval_timeout_seconds=self.approval_timeout_seconds,
         )
 
 
@@ -168,6 +191,10 @@ def parse_value(descriptor: SettingDescriptor, raw: Any) -> Any:
     if descriptor.kind is SettingKind.BOOL:
         if not isinstance(raw, bool):
             raise SettingValidationError(f"{descriptor.key} 必须是布尔值")
+        return raw
+    if descriptor.kind is SettingKind.STRING:
+        if not isinstance(raw, str):
+            raise SettingValidationError(f"{descriptor.key} 必须是字符串")
         return raw
     # STRING_SET：存储为扩展名列表，统一规范化为有序小写集合。
     if isinstance(raw, str):
@@ -222,5 +249,19 @@ def validate_value(key: str, value: Any, catalog: AttachmentCatalog) -> None:
             raise SettingValidationError("quota.max_inflight_tasks 必须是整数")
         if not 0 <= value <= 10_000:
             raise SettingValidationError("quota.max_inflight_tasks 必须在 0 与 10000 之间")
+        return
+    if key == SettingsKey.APPROVAL_POLICY:
+        if not isinstance(value, str) or value not in ("none", "high_only", "medium_up"):
+            raise SettingValidationError(
+                "approval.policy 只允许 none / high_only / medium_up"
+            )
+        return
+    if key == SettingsKey.APPROVAL_TIMEOUT_SECONDS:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise SettingValidationError("approval.timeout_seconds 必须是整数")
+        if not 30 <= value <= 86_400:
+            raise SettingValidationError(
+                "approval.timeout_seconds 必须在 30 与 86400 之间"
+            )
         return
     raise SettingValidationError(f"未知设置键：{key}")

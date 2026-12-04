@@ -28,6 +28,9 @@ class SettingsSnapshot:
     quota_token_limit_per_hour: int = 0
     quota_tool_calls_limit_per_hour: int = 0
     quota_max_inflight_tasks: int = 0
+    # 工具执行审批：none=关闭；high_only/medium_up 按风险阈值拦截。
+    approval_policy: str = "none"
+    approval_timeout_seconds: int = 900
 
 
 @runtime_checkable

@@ -99,6 +99,12 @@ class CachedSettingsResolver:
         quota_inflight = int(
             self._pick(SettingsKey.QUOTA_MAX_INFLIGHT_TASKS, override_map, global_map)
         )
+        approval_policy = str(
+            self._pick(SettingsKey.APPROVAL_POLICY, override_map, global_map)
+        )
+        approval_timeout = int(
+            self._pick(SettingsKey.APPROVAL_TIMEOUT_SECONDS, override_map, global_map)
+        )
 
         configured = self._pick(SettingsKey.ATTACHMENT_ALLOWED_EXTENSIONS, override_map, global_map)
         if configured is None:
@@ -119,6 +125,8 @@ class CachedSettingsResolver:
             quota_token_limit_per_hour=quota_tokens,
             quota_tool_calls_limit_per_hour=quota_tool_calls,
             quota_max_inflight_tasks=quota_inflight,
+            approval_policy=approval_policy,
+            approval_timeout_seconds=approval_timeout,
         )
 
     def _pick(
