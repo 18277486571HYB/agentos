@@ -61,9 +61,13 @@ class AuthorizationSnapshotSubject:
     - ``unrestricted``：数据范围豁免开关。是平台管理员、或任一角色
       data_scope=ALL 时为 true；含义是「全租户任何部门的数据都可见」。
       部门闸见到它直接放行，不再逐部门比对。
-    - ``include_self``：「仅本人」通道。任一角色带 SELF 语义时为 true；
-      不参与工具准入，用于会话行级可见性——除 dept_ids 里的部门外，
-      还额外放行归属本人（principal_id=自己）的行。
+    - ``include_self``：「仅本人」信号，任一角色带 SELF 语义时为 true。
+      **当前无消费方**：会话行级可见性的「本人」分支硬编码
+      ``s.user_id = 查看者``（session_visible.sql），没有读这个字段——
+      本人可见是默认规则，不需要开关。它随快照下发并落库，是为将来
+      「数据既不归属部门、也不归属查看者」的第三方资源预留的放行依据
+      （届时 SELF 角色者按归属本人放行）。读它的判定出现前，改角色
+      data_scope 为 SELF 不会改变任何行为。
     - ``dept_ids``：实际可见部门的**展开结果**（本部门 / 子树展开 /
       CUSTOM 手选部门，多角色并集），判定用它而不是重算配置。
       空元组 + unrestricted=false 表示看得见任何部门的共享数据。
