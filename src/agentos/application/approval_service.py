@@ -14,11 +14,10 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from collections.abc import Callable
 from typing import TYPE_CHECKING
-
-import logging
 
 from agentos.domain.approval import Approval, ApprovalAlreadyTerminalError, ApprovalStatus
 from agentos.domain.errors import ConflictError, NotFoundError
