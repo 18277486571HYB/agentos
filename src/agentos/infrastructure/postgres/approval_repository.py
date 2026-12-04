@@ -28,6 +28,9 @@ def _load_sql(name: str) -> str:
 _SQL_SELECT = _load_sql("approval_select.sql")
 _SQL_INSERT = _load_sql("approval_insert.sql")
 _SQL_LIST_PENDING = _load_sql("approval_list_pending.sql")
+_SQL_SELECT_BY_TOOL_CALL = _load_sql("approval_select_by_tool_call.sql")
+_SQL_LIST_BY_TASK = _load_sql("approval_list_by_task.sql")
+_SQL_LIST_EXPIRED = _load_sql("approval_list_expired.sql")
 
 
 def _utc(dt: datetime | None) -> datetime | None:
@@ -40,6 +43,7 @@ def _row_to_approval(row: asyncpg.Record) -> Approval:
     raw_meta: Any = row["metadata"]
     meta: dict[str, Any] = json.loads(raw_meta) if isinstance(raw_meta, str) else (raw_meta or {})
     step_id_raw = row["step_id"]
+    tool_call_id = row["tool_call_id"]
     return Approval(
         id=uuid.UUID(str(row["id"])),
         tenant_id=str(row["tenant_id"]),
@@ -54,6 +58,7 @@ def _row_to_approval(row: asyncpg.Record) -> Approval:
         metadata=meta,
         created_at=_utc(row["created_at"]) or datetime.now(UTC),
         updated_at=_utc(row["updated_at"]) or datetime.now(UTC),
+        tool_call_id=str(tool_call_id) if tool_call_id else None,
     )
 
 
@@ -84,6 +89,7 @@ class PostgresApprovalRepository:
             json.dumps(approval.metadata, ensure_ascii=False),
             approval.created_at,
             approval.updated_at,
+            approval.tool_call_id,
         )
 
     async def list_pending_by_task(
@@ -92,4 +98,24 @@ class PostgresApprovalRepository:
         tenant_id: str,
     ) -> list[Approval]:
         rows = await self._conn.fetch(_SQL_LIST_PENDING, task_id, tenant_id)
+        return [_row_to_approval(r) for r in rows]
+
+    async def select_by_tool_call(
+        self,
+        tenant_id: str,
+        task_id: uuid.UUID,
+        tool_call_id: str,
+    ) -> Approval | None:
+        """返回该工具调用最近的审批单（任意状态）；审批闸按它裁决。"""
+        row = await self._conn.fetchrow(_SQL_SELECT_BY_TOOL_CALL, tenant_id, task_id, tool_call_id)
+        return _row_to_approval(row) if row else None
+
+    async def list_by_task(self, tenant_id: str, task_id: uuid.UUID) -> list[Approval]:
+        """返回该任务的全部审批单（全状态）；防重复询问闸用。"""
+        rows = await self._conn.fetch(_SQL_LIST_BY_TASK, tenant_id, task_id)
+        return [_row_to_approval(r) for r in rows]
+
+    async def list_expired(self, tenant_id: str, before: datetime) -> list[Approval]:
+        """返回已过截止时间仍 PENDING 的审批单（sweeper 过期驱动用）。"""
+        rows = await self._conn.fetch(_SQL_LIST_EXPIRED, tenant_id, before)
         return [_row_to_approval(r) for r in rows]

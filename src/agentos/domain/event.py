@@ -73,6 +73,12 @@ class EventType(StrEnum):
     PERMISSION_GRANTED = "permission_granted"
     PERMISSION_DENIED = "permission_denied"
 
+    # ── 工具执行审批（human-in-the-loop） ─────────────────────────────────
+    # 与 PERMISSION_* 的区别：PERMISSION 描述"有没有权限"的静态结论，
+    # APPROVAL 描述"高危工具执行前等人裁决"的交互流程。
+    APPROVAL_REQUESTED = "approval_requested"
+    APPROVAL_DECIDED = "approval_decided"
+
     # ── Context ───────────────────────────────────────────────────────────
     CONTEXT_COMPACTED = "context_compacted"
 

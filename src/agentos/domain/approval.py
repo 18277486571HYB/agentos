@@ -57,6 +57,10 @@ class Approval:
     metadata: dict[str, Any]
     created_at: datetime
     updated_at: datetime
+    # 触发审批的工具调用 ID（模型生成的 call id，非 UUID 所以独立 TEXT 列）。
+    # 挂起状态的唯一权威关联：批准/拒绝后 Loop 靠 (task_id, tool_call_id)
+    # 找到审批结论，决定继续执行还是把该调用标记为被拒。
+    tool_call_id: str | None = None
 
     @classmethod
     def create(
@@ -69,6 +73,7 @@ class Approval:
         prompt: str,
         expires_at: datetime,
         metadata: dict[str, Any] | None = None,
+        tool_call_id: str | None = None,
     ) -> Approval:
         """工厂方法：创建 PENDING 状态的审批请求。"""
         now = datetime.now(UTC)
@@ -86,6 +91,7 @@ class Approval:
             metadata=metadata or {},
             created_at=now,
             updated_at=now,
+            tool_call_id=tool_call_id,
         )
 
     def approve(self, *, decided_by: str, reason: str = "") -> Approval:
@@ -126,6 +132,7 @@ class Approval:
             metadata=self.metadata,
             created_at=self.created_at,
             updated_at=datetime.now(UTC),
+            tool_call_id=self.tool_call_id,
         )
 
     def _assert_not_terminal(self) -> None:

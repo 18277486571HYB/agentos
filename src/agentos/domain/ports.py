@@ -344,6 +344,20 @@ class ApprovalRepository(Protocol):
 
     async def list_pending_by_task(self, task_id: uuid.UUID, tenant_id: str) -> list[Approval]: ...
 
+    async def select_by_tool_call(
+        self, tenant_id: str, task_id: uuid.UUID, tool_call_id: str
+    ) -> Approval | None:
+        """返回该工具调用最近的审批单（任意状态）；审批闸按它裁决继续/挂起/拒绝。"""
+        ...
+
+    async def list_by_task(self, tenant_id: str, task_id: uuid.UUID) -> list[Approval]:
+        """返回该任务的全部审批单（全状态）；防重复询问闸按 tool_name 过滤。"""
+        ...
+
+    async def list_expired(self, tenant_id: str, before: datetime) -> list[Approval]:
+        """返回该租户内已过截止时间仍 PENDING 的审批单（sweeper 过期驱动用）。"""
+        ...
+
 
 @runtime_checkable
 class ArtifactRepository(Protocol):
