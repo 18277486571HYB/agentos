@@ -183,6 +183,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         settings_resolver: SettingsResolver | None = None,
         default_settings: SettingsSnapshot | None = None,
         authorization_cache: AuthorizationSnapshotCache | None = None,
+        context_engine_factory: Callable[[EventStore], AppContextEngine] | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._model_gateway = model_gateway
@@ -195,22 +196,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         self._settings_resolver = settings_resolver
         self._default_settings = default_settings
         self._platform_instructions = load_base_agent_prompt()
-        self._context_engine_factory: Callable[[EventStore], AppContextEngine] | None = None
-
-    def set_context_engine_factory(
-        self,
-        context_engine_factory: Callable[[EventStore], AppContextEngine],
-    ) -> None:
-        """注入正式 Application ContextEngine 工厂。"""
         self._context_engine_factory = context_engine_factory
-
-    def set_context_adapters(
-        self,
-        context_engine_factory: Callable[[EventStore], AppContextEngine],
-        _event_indexer: object | None = None,
-    ) -> None:
-        """兼容旧装配入口，但索引已由 EventIndex Outbox 负责。"""
-        self.set_context_engine_factory(context_engine_factory)
 
     async def _stream_response(
         self,

@@ -431,22 +431,14 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 client=auth_client,
                 cache=authorization_cache,
             )
-            # 多库模式枚举目录里的租户库；单库模式 known_tenant_pools() 为空，
-            # 从控制库 tenants 表枚举 slug（都落主池）。不枚举的话启动后本地
-            # 快照为空，所有工具调用默认拒绝。
+            # 多库模式枚举目录里的租户库；单库模式从控制库 tenants 表枚举 slug
+            # （都落主池）。不枚举的话启动后本地快照为空，所有工具调用默认拒绝。
+            from agentos.bootstrap.tenant_routing import list_authorization_tenant_ids
 
             async def _authorization_tenants() -> list[str]:
-                if tenant_pools.multi_db_enabled:
-                    return [entry[0] for entry in await tenant_pools.known_tenant_pools()]
-                from agentos.infrastructure.postgres.unit_of_work import PostgresUnitOfWork
-
-                try:
-                    async with PostgresUnitOfWork(pool) as uow:
-                        rows = await uow._conn.fetch("SELECT slug FROM tenants")
-                        return [str(row["slug"]) for row in rows]
-                except Exception:
-                    LOGGER.exception("枚举待同步租户失败（单库模式）")
-                    return []
+                return await list_authorization_tenant_ids(
+                    tenant_pools, control_pool=metrics_pool or pool
+                )
 
             for tenant_id in await _authorization_tenants():
                 try:
@@ -499,19 +491,13 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         # 启动时扫租户库，API 进程单独启动时租户库里仍是旧的插件声明，
         # 按插件下钻查工具就会漏数据。
         if tenant_pools.multi_db_enabled:
-            for tenant_id, tenant_pool in await tenant_pools.known_tenant_pools():
+            from agentos.bootstrap.tenant_routing import known_tenant_uow_factories
+
+            for factory in await known_tenant_uow_factories(tenant_pools):
                 try:
-                    await bootstrap_builtin_plugins(
-                        cast(
-                            Callable[[], UnitOfWork],
-                            lambda p=tenant_pool: PostgresUnitOfWork(p),
-                        )
-                    )
+                    await bootstrap_builtin_plugins(factory)
                 except Exception:
-                    LOGGER.exception(
-                        "租户库内置插件引导失败（跳过，下轮启动重试）",
-                        extra={"tenant_id": tenant_id},
-                    )
+                    LOGGER.exception("租户库内置插件引导失败（跳过，下轮启动重试）")
             # 内置插件之后，把管理员上传的平台插件也补进各租户库。
             await platform_plugin_sync.sync_all()
 
@@ -558,7 +544,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 TenantBuiltinBootstrap(
                     tenant_pools,
                     platform_plugin_sync=platform_plugin_sync,
-                        )
+                )
                 if provisioner is not None
                 else None
             ),

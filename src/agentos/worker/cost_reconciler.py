@@ -51,7 +51,7 @@ class CostReconciler:
         batch_size: int = _DEFAULT_BATCH_SIZE,
         interval_seconds: float = _DEFAULT_INTERVAL_SECONDS,
         window_seconds: float = _DEFAULT_WINDOW_SECONDS,
-        control_uow_factory: Callable[[], UnitOfWork] | None = None,
+        control_uow_factory: Callable[[], UnitOfWork],
         scan_uow_factories_provider: Callable[[], Awaitable[list[Callable[[], UnitOfWork]]]]
         | None = None,
     ) -> None:
@@ -62,9 +62,8 @@ class CostReconciler:
         if window_seconds <= 0:
             raise ValueError("window_seconds 必须大于 0")
         self._uow_factory = uow_factory
-        # 扫描候选（跨租户全局查询）走控制通道；未注入时回落主 UoW 工厂
-        # （本地单超级用户连接不受 RLS 约束，行为不变）。
-        self._control_uow_factory = control_uow_factory or uow_factory
+        # 扫描候选（跨租户全局查询）走控制通道；装配端必须显式给出，不做静默回落。
+        self._control_uow_factory = control_uow_factory
         # 多库部署：按租户库扇出扫描；未提供时维持单库行为。
         self._scan_uow_factories_provider = scan_uow_factories_provider
         self._cost_lookup = cost_lookup

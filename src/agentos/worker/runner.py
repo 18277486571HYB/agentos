@@ -28,6 +28,7 @@ from agentos.application.settings_registry import SettingsDefaults
 from agentos.bootstrap.config import AppConfig
 from agentos.domain.event import AgentEvent
 from agentos.domain.ports import UnitOfWork
+from agentos.infrastructure.mcp.pool import McpConnectionPool
 from agentos.infrastructure.postgres.unit_of_work import PostgresUnitOfWork
 from agentos.worker.cost_reconciler import CostReconciler
 from agentos.worker.event_index_consumer import (
@@ -118,6 +119,7 @@ async def run_worker(config: AppConfig) -> None:
     recovery_scanner: RecoveryScanner | None = None
     cost_reconciler: CostReconciler | None = None
     partition_maintenance: PartitionMaintenance | None = None
+    mcp_pool: McpConnectionPool | None = None
     background_tasks: list[asyncio.Task[Any]] = []
 
     try:
@@ -145,7 +147,10 @@ async def run_worker(config: AppConfig) -> None:
 
         # 租户分库路由:模板非空时 UoW 按租户上下文路由到独立库;
         # 单库兼容模式下 pool_for 恒返回主池,行为不变。
-        from agentos.bootstrap.tenant_routing import build_tenant_pool_manager
+        from agentos.bootstrap.tenant_routing import (
+            build_tenant_pool_manager,
+            known_tenant_uow_factories,
+        )
 
         tenant_pools = build_tenant_pool_manager(config, main_pool=pool, control_pool=control_pool)
 
@@ -170,16 +175,7 @@ async def run_worker(config: AppConfig) -> None:
             return [pool for _, pool in entries]
 
         async def _scan_uow_factories() -> list[Callable[[], UnitOfWork]]:
-            entries = await tenant_pools.known_tenant_pools()
-            factories: list[Callable[[], UnitOfWork]] = []
-            for _, tenant_pool in entries:
-                factories.append(
-                    cast(
-                        Callable[[], UnitOfWork],
-                        lambda p=tenant_pool: PostgresUnitOfWork(p),
-                    )
-                )
-            return factories
+            return await known_tenant_uow_factories(tenant_pools)
 
         worker_id = f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
         LOGGER.info("Worker 启动，worker_id=%s", worker_id)
@@ -192,19 +188,11 @@ async def run_worker(config: AppConfig) -> None:
             from agentos.bootstrap.builtin_plugins import bootstrap_builtin_plugins
 
             async def _bootstrap_tenant_dbs() -> None:
-                for tenant_id, tenant_pool in await tenant_pools.known_tenant_pools():
+                for factory in await known_tenant_uow_factories(tenant_pools):
                     try:
-                        await bootstrap_builtin_plugins(
-                            cast(
-                                Callable[[], UnitOfWork],
-                                lambda p=tenant_pool: PostgresUnitOfWork(p),
-                            )
-                        )
+                        await bootstrap_builtin_plugins(factory)
                     except Exception:
-                        LOGGER.exception(
-                            "租户库内置插件引导失败（跳过，下轮启动重试）",
-                            extra={"tenant_id": tenant_id},
-                        )
+                        LOGGER.exception("租户库内置插件引导失败（跳过，下轮启动重试）")
                 LOGGER.info("租户库内置插件引导完成")
 
             await _bootstrap_tenant_dbs()
@@ -249,7 +237,7 @@ async def run_worker(config: AppConfig) -> None:
 
         authorization_cache = AuthorizationSnapshotCache()
 
-        tool_executor = _build_tool_executor(
+        tool_executor, mcp_pool = _build_tool_executor(
             uow_factory=typed_uow_factory,
             artifact_storage_dir=config.artifact_storage_dir,
             quota_limits_resolver=_quota_limits_resolver(settings_resolver),
@@ -353,10 +341,10 @@ async def run_worker(config: AppConfig) -> None:
         background_tasks.append(
             asyncio.create_task(partition_maintenance.run_forever(), name="partition-maintenance")
         )
-        if index_consumer is not None:
-            background_tasks.append(
-                asyncio.create_task(index_consumer.run_forever(), name="event-index-consumer")
-            )
+        # 永真判断已移除：index_consumer 无条件构造，这里必然非空。
+        background_tasks.append(
+            asyncio.create_task(index_consumer.run_forever(), name="event-index-consumer")
+        )
         if settings_bus is not None:
             settings_listen_task = asyncio.create_task(
                 settings_bus.listen(), name="settings-invalidation-listen"
@@ -367,9 +355,12 @@ async def run_worker(config: AppConfig) -> None:
         # 只读不同步也能读到 API 写入的结果；这里主动同步 + 监听是为了 Worker
         # 单独部署（API 未起）时授权仍能收敛。
         if config.chat_auth_url and config.chat_auth_client_id and config.redis_url:
+            if control_pool is None:  # pragma: no cover - 仅防止错误装配
+                raise RuntimeError("控制通道连接池尚未初始化")
             from agentos.application.authorization_snapshot_service import (
                 AuthorizationSnapshotSyncService,
             )
+            from agentos.bootstrap.tenant_routing import list_authorization_tenant_ids
             from agentos.infrastructure.http.chat_auth_authorization_client import (
                 ChatAuthAuthorizationClient,
             )
@@ -402,15 +393,7 @@ async def run_worker(config: AppConfig) -> None:
             )
 
             async def _authorization_tenants() -> list[str]:
-                if tenant_pools.multi_db_enabled:
-                    return [entry[0] for entry in await tenant_pools.known_tenant_pools()]
-                try:
-                    async with PostgresUnitOfWork(control_pool) as uow:
-                        rows = await uow._conn.fetch("SELECT slug FROM tenants")
-                        return [str(row["slug"]) for row in rows]
-                except Exception:
-                    LOGGER.exception("枚举待同步租户失败（Worker 单库模式）")
-                    return []
+                return await list_authorization_tenant_ids(tenant_pools, control_pool=control_pool)
 
             for tenant_id in await _authorization_tenants():
                 try:
@@ -492,9 +475,9 @@ async def run_worker(config: AppConfig) -> None:
                 await http_client.aclose()
             except Exception:
                 LOGGER.exception("关闭 HTTP 客户端失败")
-        if _mcp_pool is not None:
+        if mcp_pool is not None:
             try:
-                await _mcp_pool.close()
+                await mcp_pool.close()
             except Exception:
                 LOGGER.exception("关闭 MCP 连接池失败")
         if queue_producer is not None:
@@ -546,7 +529,7 @@ def _build_persistent_agent_loop(
     """组装 PersistentAgentLoop；publisher 为 None 时走非流式路径。"""
     from agentos.runtime.persistent_agent_loop import PersistentAgentLoop
 
-    runner = PersistentAgentLoop(
+    return PersistentAgentLoop(
         uow_factory=uow_factory,
         model_gateway=model_gateway,
         tool_executor=tool_executor,
@@ -556,9 +539,8 @@ def _build_persistent_agent_loop(
         settings_resolver=settings_resolver,
         default_settings=default_settings,
         authorization_cache=authorization_cache,
+        context_engine_factory=context_engine_factory,
     )
-    runner.set_context_engine_factory(context_engine_factory)
-    return runner
 
 
 def _context_defaults(config: AppConfig) -> Any:
@@ -577,7 +559,7 @@ def _build_cost_reconciler(
     *,
     typed_uow_factory: Callable[[], UnitOfWork],
     http_client: Any,
-    control_uow_factory: Callable[[], UnitOfWork] | None = None,
+    control_uow_factory: Callable[[], UnitOfWork],
     scan_uow_factories_provider: Callable[[], Awaitable[list[Callable[[], UnitOfWork]]]]
     | None = None,
 ) -> CostReconciler | None:
@@ -649,17 +631,17 @@ def _build_tool_executor(
     artifact_storage_dir: str,
     quota_limits_resolver: Callable[[str], Awaitable[Any]] | None = None,
     permission_cache: Any | None = None,
-) -> AuthorizedToolExecutor:
+) -> tuple[AuthorizedToolExecutor, McpConnectionPool]:
     """装配工具执行链路：注册表路由 → inprocess:// 或 MCP 插件。
 
     统一走 AuthorizedToolExecutor：
       - 内置工具（inprocess://）→ InProcessToolExecutor（进程内）
       - 外部插件（http:// / https://）→ McpToolExecutor（MCP Streamable HTTP）
-    外部插件的会话由进程级 ``McpConnectionPool`` 复用，退出时统一关闭；
+    外部插件的会话由 ``McpConnectionPool`` 复用，返回值携带该池，
+    由 run_worker 在进程退出时统一关闭；
     mcp 依赖缺失时不阻断启动，仅在真正调用外部插件时由执行器报出明确错误。
     """
     from agentos.application.authorized_tool_executor import AuthorizedToolExecutor
-    from agentos.infrastructure.mcp.pool import McpConnectionPool
     from agentos.infrastructure.mcp.tool_executor import McpToolExecutor
     from agentos.infrastructure.tools.admin_tools import (
         set_uow_factory as set_admin_uow_factory,
@@ -695,15 +677,14 @@ def _build_tool_executor(
         InlineAttachmentResolverFactory(),
         artifact_sink_factory=sink_factory,
     )
-    global _mcp_pool
-    _mcp_pool = McpConnectionPool()
-    endpoint_executor = McpToolExecutor(inprocess_executor=inprocess_executor, pool=_mcp_pool)
+    mcp_pool = McpConnectionPool()
+    endpoint_executor = McpToolExecutor(inprocess_executor=inprocess_executor, pool=mcp_pool)
     # 策略检查与配额：策略引擎判定工具可用性 / 配额；配额限额来自租户设置，
     # 未配置时为 0（不限制）。配置后才真正阻断超额调用。
     from agentos.application.policy_engine import PolicyEngine
     from agentos.application.quota_service import QuotaService
 
-    return AuthorizedToolExecutor(
+    executor = AuthorizedToolExecutor(
         uow_factory=uow_factory,
         endpoint_executor=endpoint_executor,
         policy_engine=PolicyEngine(),
@@ -713,10 +694,7 @@ def _build_tool_executor(
         ),
         permission_cache=permission_cache,
     )
-
-
-# 进程级 MCP 连接池：Worker 退出时由 run_worker 统一关闭。
-_mcp_pool: Any = None
+    return executor, mcp_pool
 
 
 def _build_context_adapters(
