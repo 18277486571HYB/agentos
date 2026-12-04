@@ -33,6 +33,8 @@ _SQL_RECOVER_CLAIMED = _load_sql("task_recover_claimed.sql")
 _SQL_LIST_PENDING = _load_sql("task_list_pending.sql")
 _SQL_LIST_BY_SESSION = _load_sql("task_list_by_session.sql")
 _SQL_COUNT_ACTIVE = _load_sql("task_count_active.sql")
+_SQL_LIST_WAITING = _load_sql("task_list_waiting.sql")
+_SQL_BUMP_GENERATION = _load_sql("task_bump_generation.sql")
 
 
 def _utc(dt: datetime | None) -> datetime | None:
@@ -90,6 +92,35 @@ class PostgresTaskRepository:
             )
             for row in rows
         ]
+
+    async def list_waiting_for_approval(self, *, limit: int = 100) -> list[RecoveryClaim]:
+        """跨租户列举 WAITING 任务（审批兜底重投扫描；BYPASSRLS 通道）。"""
+        rows = await self._conn.fetch(_SQL_LIST_WAITING, limit)
+        return [
+            RecoveryClaim(
+                task_id=uuid.UUID(str(row["id"])),
+                tenant_id=str(row["tenant_id"]),
+                session_id=uuid.UUID(str(row["session_id"])),
+                generation=int(row["recovery_generation"]),
+            )
+            for row in rows
+        ]
+
+    async def bump_generation_for_resume(
+        self,
+        task_id: uuid.UUID,
+        tenant_id: str,
+    ) -> RecoveryClaim | None:
+        """审批决策后 WAITING 任务代次 +1；CAS 失败（已不在等待）返回 None。"""
+        row = await self._conn.fetchrow(_SQL_BUMP_GENERATION, task_id, tenant_id, datetime.now(UTC))
+        if row is None:
+            return None
+        return RecoveryClaim(
+            task_id=uuid.UUID(str(row["id"])),
+            tenant_id=str(row["tenant_id"]),
+            session_id=uuid.UUID(str(row["session_id"])),
+            generation=int(row["recovery_generation"]),
+        )
 
     async def recover_claimed(
         self,

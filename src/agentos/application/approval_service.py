@@ -18,8 +18,13 @@ import uuid
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
-from agentos.domain.approval import Approval, ApprovalAlreadyTerminalError
+import logging
+
+from agentos.domain.approval import Approval, ApprovalAlreadyTerminalError, ApprovalStatus
 from agentos.domain.errors import ConflictError, NotFoundError
+from agentos.worker.message import TaskMessage
+
+LOGGER = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from agentos.domain.ports import UnitOfWork
@@ -69,5 +74,75 @@ class ApprovalApplicationService:
             except ApprovalAlreadyTerminalError as exc:
                 raise ConflictError(str(exc)) from exc
             await uow.approvals.save(decided)
+            await self._publish_resume(uow, tenant_id=tenant_id, task_id=decided.task_id)
             await uow.commit()
         return decided
+
+    async def expire_and_resume(self, *, tenant_id: str, approval_id: uuid.UUID) -> Approval:
+        """把过期 PENDING 审批单迁移 EXPIRED 并重投任务（sweeper 过期驱动）。
+
+        已被决策（竞态）时静默返回原状：决策路径已负责恢复。
+        """
+        async with self._uow_factory() as uow:
+            approval = await uow.approvals.get(approval_id, tenant_id)
+            if approval is None or approval.status is not ApprovalStatus.PENDING:
+                # 不存在或已被决策（竞态）：决策路径已负责恢复，这里如实上抛/返回。
+                if approval is None:
+                    raise NotFoundError("Approval", str(approval_id))
+                return approval
+            try:
+                expired = approval.expire()
+            except ApprovalAlreadyTerminalError:
+                return approval
+            await uow.approvals.save(expired)
+            await self._publish_resume(uow, tenant_id=tenant_id, task_id=expired.task_id)
+            await uow.commit()
+            LOGGER.info(
+                "审批单已过期，任务重投",
+                extra={"approval_id": str(approval_id), "tenant_id": tenant_id},
+            )
+            return expired
+
+    async def resume_waiting_task(self, *, tenant_id: str, task_id: uuid.UUID) -> bool:
+        """把 WAITING 任务重投执行（sweeper 兜底：等待中已无 PENDING 审批单）。
+
+        返回是否实际重投；任务已不在 WAITING（竞态）时返回 False。
+        """
+        async with self._uow_factory() as uow:
+            published = await self._publish_resume(uow, tenant_id=tenant_id, task_id=task_id)
+            await uow.commit()
+        return published
+
+    async def _publish_resume(
+        self,
+        uow: UnitOfWork,
+        *,
+        tenant_id: str,
+        task_id: uuid.UUID,
+    ) -> bool:
+        """决策/过期后同事务重投：WAITING 任务代次 +1 并发 EXECUTE 消息。
+
+        CAS status='waiting' 失败说明任务已不在等待（Worker 尚未翻转或已
+        被取消）——决策事实保留，恢复由 sweeper 的兜底规则在下一轮完成。
+        generation 进幂等键 execute:{task}:{gen}，避免与原始提交消息撞键。
+        """
+        claim = await uow.tasks.bump_generation_for_resume(task_id, tenant_id)
+        if claim is None:
+            LOGGER.info(
+                "任务不在等待审批状态，跳过重投（由 sweeper 兜底）",
+                extra={"task_id": str(task_id), "tenant_id": tenant_id},
+            )
+            return False
+        message = TaskMessage.for_execute(
+            tenant_id=tenant_id,
+            task_id=str(task_id),
+            session_id=str(claim.session_id),
+            generation=claim.generation,
+        )
+        await uow.outbox.publish(
+            topic="agentos.tasks",
+            payload=message.to_bytes(),
+            idempotency_key=message.idempotency_key,
+            tenant_id=tenant_id,
+        )
+        return True

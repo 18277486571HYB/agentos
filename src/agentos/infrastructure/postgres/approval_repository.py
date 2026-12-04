@@ -31,6 +31,7 @@ _SQL_LIST_PENDING = _load_sql("approval_list_pending.sql")
 _SQL_SELECT_BY_TOOL_CALL = _load_sql("approval_select_by_tool_call.sql")
 _SQL_LIST_BY_TASK = _load_sql("approval_list_by_task.sql")
 _SQL_LIST_EXPIRED = _load_sql("approval_list_expired.sql")
+_SQL_LIST_EXPIRED_GLOBAL = _load_sql("approval_list_expired_global.sql")
 
 
 def _utc(dt: datetime | None) -> datetime | None:
@@ -118,4 +119,9 @@ class PostgresApprovalRepository:
     async def list_expired(self, tenant_id: str, before: datetime) -> list[Approval]:
         """返回已过截止时间仍 PENDING 的审批单（sweeper 过期驱动用）。"""
         rows = await self._conn.fetch(_SQL_LIST_EXPIRED, tenant_id, before)
+        return [_row_to_approval(r) for r in rows]
+
+    async def list_expired_global(self, before: datetime) -> list[Approval]:
+        """跨租户返回过期 PENDING 审批单（BYPASSRLS 控制通道扫描）。"""
+        rows = await self._conn.fetch(_SQL_LIST_EXPIRED_GLOBAL, before)
         return [_row_to_approval(r) for r in rows]

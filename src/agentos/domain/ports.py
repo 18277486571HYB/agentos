@@ -161,6 +161,26 @@ class TaskRepository(Protocol):
         """原子领取租约已过期的 Task，返回递增恢复代次。"""
         ...
 
+    async def list_waiting_for_approval(self, *, limit: int = 100) -> list[RecoveryClaim]:
+        """跨租户列举 WAITING 任务（审批兜底重投扫描用）。
+
+        RecoveryClaim 里 session_id 与 recovery_generation 正是重投 EXECUTE
+        所需的关联信息，复用它作为轻量行结构，不新建 dataclass。
+        """
+        ...
+
+    async def bump_generation_for_resume(
+        self,
+        task_id: uuid.UUID,
+        tenant_id: str,
+    ) -> RecoveryClaim | None:
+        """审批决策后重投：WAITING 任务代次 +1，返回新的关联信息。
+
+        CAS ``status='waiting'``：任务已不在等待（取消/竞态）时返回 None，
+        调用方据此跳过重投（决策事实仍保留，由 sweeper 兜底）。
+        """
+        ...
+
     async def recover_claimed(
         self,
         task_id: uuid.UUID,
@@ -356,6 +376,10 @@ class ApprovalRepository(Protocol):
 
     async def list_expired(self, tenant_id: str, before: datetime) -> list[Approval]:
         """返回该租户内已过截止时间仍 PENDING 的审批单（sweeper 过期驱动用）。"""
+        ...
+
+    async def list_expired_global(self, before: datetime) -> list[Approval]:
+        """跨租户返回已过截止时间仍 PENDING 的审批单（BYPASSRLS 控制通道）。"""
         ...
 
 

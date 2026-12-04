@@ -186,6 +186,9 @@ class TaskHandler:
                 task = await u.tasks.get(task_id, tenant_id)
                 if task is None or task.is_terminal:
                     return
+                if session.status == SessionStatus.WAITING:
+                    # 审批通过后重投续跑：Session 与 Task 一起回到 RUNNING。
+                    await u.sessions.save(session.with_status(SessionStatus.RUNNING))
 
                 if not await u.lock_task_lease(
                     task_id=task_id,
@@ -232,6 +235,15 @@ class TaskHandler:
 
             # Agent Loop can return a structured dependency failure without raising.
             # Preserve that outcome instead of exposing it as a successful empty task.
+            if result.finish_reason == "waiting_approval":
+                # 高危工具等待人工审批：Task/Session 转 WAITING（fenced），
+                # finally 统一释放 lease；决策/超时后任务重投恢复执行。
+                await self._mark_waiting_for_approval(
+                    task_id=task_id,
+                    tenant_id=tenant_id,
+                    lease=lease,
+                )
+                return
             if result.finish_reason == "cancelled":
                 await self._mark_cancelled(
                     task_id=task_id,
@@ -488,6 +500,60 @@ class TaskHandler:
                     exc_info=True,
                 )
 
+    async def _mark_waiting_for_approval(
+        self,
+        *,
+        task_id: uuid.UUID,
+        tenant_id: str,
+        lease: Lease,
+    ) -> None:
+        """将执行中的 Task/Session 迁移到 WAITING（等待人工审批）。
+
+        与 _mark_cancelled 同款 fenced 写法：lease fencing 校验失败说明
+        本 Worker 已失去执行权，交出状态写入。WAITING 之后 finally 释放
+        lease，任务由审批决策/过期 sweeper 驱动恢复，不经 RecoveryScanner。
+        """
+        uow = self._uow_factory()
+        async with uow as u:
+            task = await u.tasks.get(task_id, tenant_id)
+            if task is None or task.is_terminal:
+                return
+            session = await u.sessions.get_for_update(task.session_id, tenant_id)
+            if session is None:
+                LOGGER.warning(
+                    "Task 转等待审批时找不到 Session，跳过 Session 状态更新",
+                    extra={"task_id": str(task_id), "tenant_id": tenant_id},
+                )
+            if not await u.lock_task_lease(
+                task_id=task_id,
+                worker_id=lease.worker_id,
+                fencing_token=lease.fencing_token,
+            ):
+                raise LeaseExpiredError("Task lease fencing 校验失败")
+            waiting = task.with_status(TaskStatus.WAITING)
+            if not await u.tasks.save_fenced(
+                waiting,
+                worker_id=lease.worker_id,
+                fencing_token=lease.fencing_token,
+                expected_status=TaskStatus.RUNNING,
+            ):
+                raise LeaseExpiredError("Task lease fencing 校验失败")
+            if session is not None and session.status == SessionStatus.RUNNING:
+                await u.sessions.save(session.with_status(SessionStatus.WAITING))
+            waiting_event = AgentEvent.create(
+                tenant_id=tenant_id,
+                session_id=task.session_id,
+                event_type=EventType.TASK_PAUSED,
+                task_id=task_id,
+                payload={"reason": "waiting_approval"},
+            )
+            await u.events.append(waiting_event)
+            await u.commit()
+        LOGGER.info(
+            "Task 已转入等待人工审批",
+            extra={"task_id": str(task_id), "tenant_id": tenant_id},
+        )
+
     async def _mark_cancelled(
         self,
         *,
@@ -622,7 +688,9 @@ class TaskHandler:
                 extra={"session_id": str(session_id), "tenant_id": tenant_id},
             )
             return
-        if session.status != SessionStatus.RUNNING:
+        if session.status not in (SessionStatus.RUNNING, SessionStatus.WAITING):
+            # WAITING→IDLE：等待审批的任务被取消后，会话同样要释放，
+            # 否则永久卡在 WAITING，同会话后续提交全部 409。
             return
         await uow.sessions.save(session.with_status(SessionStatus.IDLE))
 
