@@ -1105,11 +1105,11 @@ AgentOS 自己的权限管理，与 chat-auth 的业务授权无关：chat-auth 
 
 ---
 
-## 人工审批接口（0.28.0 新增，当前无生产者）
+## 人工审批接口（0.28.0 新增骨架；0.38.0 接线生效）
 
-> **状态说明**：这套接口与 `approvals` 表已经就绪，但**当前没有任何代码创建审批单**。工具准入只由「可见范围 + 用户授权」决定（`visibility` + `os_tool_grants`），与 `risk_level` 无关。本组接口保留给后续的「与用户交互式确认」流程接入，现在查询恒为空——不要把它当作已生效的准入机制。
+> **状态说明（0.38.0）**：审批闸已接入工具执行链。租户设置 `agentos.approval.policy`（默认 `none`，零影响）控制触发：`high_only` 时 HIGH/CRITICAL 工具在全部授权闸通过后暂停等人批准，`medium_up` 覆盖到 MEDIUM。任务转 `WAITING`、Worker 释放执行槽；`POST /v1/approvals/{id}/decision` 决策与恢复同事务——批准/拒绝后任务自动重投续跑，拒绝的工具调用记 FAILED 并以 `[error]` 反馈给模型。超时（`agentos.approval.timeout_seconds`，默认 900s）由后台扫描迁移 EXPIRED 并重投。同一任务拒绝过同工具后再次调用直接拒绝，不重复弹审批。挂起状态唯一权威是 `approvals.status`（按 `(tenant_id, task_id, tool_call_id)` 关联）；SSE 流推送 `approval_requested` / `approval_decided` 事件。
 
-审批单结构上按 `(tenant_id, task_id)` 与 `metadata.tool_name` 关联，有效期由创建方决定。
+审批单结构上按 `(tenant_id, task_id, tool_call_id)` 关联，`metadata.tool_name` / `risk_level` 供展示与防重复询问。
 
 ### GET /v1/approvals — 列出某 Task 的待审批单
 
@@ -1344,3 +1344,5 @@ AgentOS 自己的权限管理，与 chat-auth 的业务授权无关：chat-auth 
 | 0.36.0 | 2026-11-25 | **MCP 会话连接池**。Worker 内新增进程级 `McpConnectionPool`，按 `(endpoint, mcp_headers)` 复用已握手的会话：无池时一次 `tools/call` 产生四个 HTTP 请求（`initialize` / `notifications/initialized` / 调用 / SDK 校验 `outputSchema` 补发的 `tools/list`），复用后稳态只发一个。默认 64 条上限，空闲 120 秒回收，断连会话在下一次调用就地替换；不同凭据不共享会话。插件安装时的 `tools/list` 发现也可复用同一池 |
 
 | 0.37.0 | 2026-12-03 | **工具执行链更名**（内部重构，接口与行为不变）。① 删除 domain 层无消费方的死协议 `ToolExecutor`（旧 `operation_id` 版签名），接口裸名让给真正被 Loop 依赖的端口：原 `ToolExecutorPort` 更名 `ToolExecutor`。② 原 `RuntimeToolExecutor` 更名 `AuthorizedToolExecutor`（文件随类改名 `authorized_tool_executor.py`），名称直说其职责——执行前校验会话范围、授权快照与权限快照。`EndpointToolExecutor` / `McpToolExecutor` / `InProcessToolExecutor` 不变 |
+
+| 0.38.0 | 2026-12-04 | **工具执行审批（human-in-the-loop）**。高危工具执行前等人批准，类 Codex 的「危险操作先停下来问人」。① 触发：租户设置 `agentos.approval.policy`（`none` 默认 / `high_only` / `medium_up`）与 `agentos.approval.timeout_seconds`（默认 900s）；审批闸在全部授权闸之后执行，不给无权调用创建审批单。② 挂起：命中审批的工具调用 Operation 保持 PENDING、写 `approval_requested` 事件，Task/Session 转 `WAITING`、Worker 释放执行槽；等待期任务排除出 RecoveryScanner（不再被当僵死重跑），liveness 由决策接口与过期扫描驱动。③ 恢复：`POST /v1/approvals/{id}/decision` 决策与重投同一事务（CAS `recovery_generation+1`，EXECUTE 消息按 `execute:{task}:{gen}` 幂等键防撞键）；重投后从 pending tool_call 断点续跑，已批准的执行、未批准的继续挂起、被拒/过期的记 FAILED 并以 `[error] approval_denied` 反馈给模型（任务不终止，模型可改道）。④ 防骚扰：同一任务拒绝过同工具后再次调用直接拒绝。⑤ 迁移 0023：approvals 加 `tool_call_id` 列与索引、`idx_tasks_recovery_claim` 收窄排除 waiting。已知限制：`WAITING` 期间 Session 配置不可修改（现有 IDLE-only 锁沿用）；前端审批卡片另行提交 |

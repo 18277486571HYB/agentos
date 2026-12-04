@@ -125,7 +125,7 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS recovery_claimed_until TIMESTAMPTZ NU
 
 CREATE INDEX IF NOT EXISTS idx_tasks_recovery_claim
     ON tasks (recovery_claimed_until, updated_at)
-    WHERE status IN ('running', 'waiting', 'paused');
+    WHERE status IN ('running', 'paused');
 
 CREATE INDEX IF NOT EXISTS idx_tasks_tenant_session
     ON tasks (tenant_id, session_id, created_at DESC);
@@ -171,11 +171,15 @@ CREATE TABLE IF NOT EXISTS approvals (
     decision_reason TEXT         NULL,
     metadata        JSONB        NOT NULL DEFAULT '{}',
     created_at      TIMESTAMPTZ  NOT NULL,
-    updated_at      TIMESTAMPTZ  NOT NULL
+    updated_at      TIMESTAMPTZ  NOT NULL,
+    tool_call_id    TEXT         NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_approvals_tenant_task_status
     ON approvals (tenant_id, task_id, status);
+
+CREATE INDEX IF NOT EXISTS idx_approvals_tenant_task_toolcall
+    ON approvals (tenant_id, task_id, tool_call_id);
 
 -- ── artifacts ────────────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS artifacts (

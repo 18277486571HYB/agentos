@@ -117,6 +117,7 @@ async def run_worker(config: AppConfig) -> None:
     index_consumer: EventIndexConsumer | None = None
     outbox_relay: OutboxRelay | None = None
     recovery_scanner: RecoveryScanner | None = None
+    approval_sweeper: Any | None = None
     cost_reconciler: CostReconciler | None = None
     partition_maintenance: PartitionMaintenance | None = None
     mcp_pool: McpConnectionPool | None = None
@@ -242,6 +243,7 @@ async def run_worker(config: AppConfig) -> None:
             artifact_storage_dir=config.artifact_storage_dir,
             quota_limits_resolver=_quota_limits_resolver(settings_resolver),
             permission_cache=authorization_cache,
+            settings_defaults=settings_defaults,
         )
         # Worker 与 API 是不同进程，各自持有设置解析器缓存：必须同样订阅 Redis 失效广播，
         # 否则 PUT /v1/settings 后本进程最长要等 TTL（默认 60s）才收敛。Redis 不可用时静默
@@ -298,6 +300,18 @@ async def run_worker(config: AppConfig) -> None:
             control_uow_factory=typed_control_uow_factory,
             scan_pools_provider=_scan_pools,
         )
+        # 审批过期与 WAITING 兜底扫描：waiting 已排除出 RecoveryScanner 候选，
+        # 等待审批任务的 liveness 全靠决策接口与本扫描器。
+        from agentos.application.approval_service import ApprovalApplicationService
+        from agentos.worker.approval_expiry_sweeper import ApprovalExpirySweeper
+
+        approval_sweeper = ApprovalExpirySweeper(
+            approval_service=ApprovalApplicationService(uow_factory=typed_control_uow_factory),
+            uow_factory=typed_control_uow_factory,
+            pool=control_pool,
+            scan_pools_provider=_scan_pools,
+            scan_interval_seconds=60.0,
+        )
         task_handler = TaskHandler(
             worker_id=worker_id,
             lease_repo=lease_repo,
@@ -331,6 +345,7 @@ async def run_worker(config: AppConfig) -> None:
             [
                 asyncio.create_task(outbox_relay.run_forever(), name="outbox-relay"),
                 asyncio.create_task(recovery_scanner.run_forever(), name="recovery-scanner"),
+                asyncio.create_task(approval_sweeper.run_forever(), name="approval-sweeper"),
                 asyncio.create_task(task_consumer.run_forever(), name="task-consumer"),
             ]
         )
@@ -430,6 +445,8 @@ async def run_worker(config: AppConfig) -> None:
             outbox_relay.stop()
         if recovery_scanner is not None:
             recovery_scanner.stop()
+        if approval_sweeper is not None:
+            approval_sweeper.stop()
         if task_consumer is not None:
             task_consumer.stop()
         if index_consumer is not None:
@@ -631,6 +648,7 @@ def _build_tool_executor(
     artifact_storage_dir: str,
     quota_limits_resolver: Callable[[str], Awaitable[Any]] | None = None,
     permission_cache: Any | None = None,
+    settings_defaults: Any | None = None,
 ) -> tuple[AuthorizedToolExecutor, McpConnectionPool]:
     """装配工具执行链路：注册表路由 → inprocess:// 或 MCP 插件。
 
@@ -684,6 +702,11 @@ def _build_tool_executor(
     from agentos.application.policy_engine import PolicyEngine
     from agentos.application.quota_service import QuotaService
 
+    approval_gate = None
+    if settings_defaults is not None:
+        from agentos.application.tool_approval_gate import ToolApprovalGate
+
+        approval_gate = ToolApprovalGate(uow_factory=uow_factory, defaults=settings_defaults)
     executor = AuthorizedToolExecutor(
         uow_factory=uow_factory,
         endpoint_executor=endpoint_executor,
@@ -693,6 +716,7 @@ def _build_tool_executor(
             limits_resolver=quota_limits_resolver,
         ),
         permission_cache=permission_cache,
+        approval_gate=approval_gate,
     )
     return executor, mcp_pool
 

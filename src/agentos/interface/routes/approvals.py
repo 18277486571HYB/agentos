@@ -122,7 +122,12 @@ async def decide_approval(
     request: Request,
     principal: PrincipalDep,
 ) -> ApprovalResponse:
-    """批准或拒绝；批准后重新提交该 Task 即可执行被阻断的工具调用。"""
+    """批准或拒绝；决策与恢复在同一事务：批准/拒绝后任务自动重投续跑。
+
+    批准 → 任务重投，挂起的工具调用由审批闸放行执行；
+    拒绝 → 任务同样重投，该调用记 FAILED，模型收到拒绝反馈后可改道。
+    决策时任务尚未翻转 WAITING（竞态）则只保留决策事实，由过期扫描兜底恢复。
+    """
     try:
         approval = await _get_service(request).decide(
             tenant_id=principal.tenant_id,
