@@ -91,6 +91,9 @@ class ToolExecutor(Protocol):
         user_id: str | None = None,
         session_tool_names: Collection[str] | None = None,
         authorization_context: AuthorizationContext | None = None,
+        operation_id: str | None = None,
+        approval_policy: str = "none",
+        approval_timeout_seconds: int = 900,
     ) -> ToolResult:
         """执行工具调用并返回结果。
 
@@ -107,6 +110,10 @@ class ToolExecutor(Protocol):
         （权限码集合 × 角色/部门展开），执行闸据此做纯内存判定；缺省 None
         时实现方自行从进程缓存构造或回库。它不是永久授权凭证，新鲜度由
         实现方按快照版本与 TTL 校验。
+
+        ``operation_id`` / ``approval_policy`` / ``approval_timeout_seconds``
+        供工具执行审批闸使用：Runtime 传入 Operation ID 与租户审批设置，
+        实现方按策略裁决是否需要人工批准（policy=none 时无开销）。
 
         工具调用授权只由 required_permissions + 本地权限快照判定；令牌里的
         权限清单不参与，那条链路已废弃（角色与权限分配全部在 chat-auth 内部完成）。

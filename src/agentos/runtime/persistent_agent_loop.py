@@ -20,6 +20,8 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from agentos.application.authorization_context_judge import subject_allows_tool
 from agentos.application.ports.event_index_message import EventIndexMessage
 from agentos.application.ports.tool_executor import (
+    ToolApprovalDeniedError,
+    ToolApprovalRequiredError,
     ToolAuthorizationError,
     ToolExecutor,
     ToolExecutorError,
@@ -47,6 +49,7 @@ from agentos.domain.loop import (
 )
 from agentos.domain.model_history import ToolLoopDiagnostics, estimate_tokens
 from agentos.domain.operation import Operation
+from agentos.domain.ports_settings import SettingsSnapshot
 from agentos.domain.run import AgentRun, AgentStep, RunStatus
 from agentos.domain.runtime_policy import parse_runtime_policy
 from agentos.domain.tool import Tool
@@ -156,6 +159,42 @@ class PersistentLoopRequest:
 
 class _LoopCancelled(Exception):
     """cancel_event 在外部调用完成前触发，阻止后续持久化。"""
+
+
+# settings 缺省时的兜底快照：审批策略 none / 超时 900，与 SettingsSnapshot
+# 的字段默认一致。未注入 settings（旧装配、单测）时审批闸等于关闭。
+_DEFAULT_SETTINGS = SettingsSnapshot(
+    max_bytes=0,
+    allowed_extensions=frozenset(),
+    native_images_enabled=False,
+)
+
+
+class _ApprovalRequested(Exception):
+    """本批工具调用中出现了需要人工审批的挂起，Loop 应收敛为等待审批。
+
+    携带首个挂起调用的审批信息与 Operation 状态：混合批次中兄弟调用已
+    由 gather(return_exceptions) 正常落账，这里只负责把「等审批」信号
+    传给 _run_task，由 handler 统一翻转 Task/Session 状态。
+    """
+
+    def __init__(
+        self,
+        *,
+        approval_id: str,
+        tool_call_id: str,
+        tool_name: str,
+        operation_id: str,
+        final_op: object,
+        discovered: list[str],
+    ) -> None:
+        super().__init__(f"工具 {tool_name} 等待人工审批（{approval_id}）")
+        self.approval_id = approval_id
+        self.tool_call_id = tool_call_id
+        self.tool_name = tool_name
+        self.operation_id = operation_id
+        self.final_op = final_op
+        self.discovered = discovered
 
 
 class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]):
@@ -424,6 +463,8 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         execution_error: BaseException | None = None
         tool_diagnostics = ToolLoopDiagnostics()
         repeat_detected = False
+        # 本轮是否因等待人工审批而挂起：决定 AgentRun 的收尾状态。
+        approval_requested = False
         # 检索命中的工具名。初始为 None：只有真的触发预算截断时才从事件流重建，
         # 未超预算的会话不为这个特性多付一次历史读取。
         discovered_tools: set[str] | None = None
@@ -517,29 +558,44 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 # 必须先补执行并持久化工具结果，再向模型发下一次请求；否则模型会
                 # 收到不完整的 assistant/tool 消息配对。
                 if ctx.pending_tool_calls:
-                    newly_discovered = await self._execute_tools(
-                        run_id=run.id,
-                        session_id=session_id,
-                        tenant_id=tenant_id,
-                        task_id=task_id,
-                        agent_id=run.agent_id,
-                        step_index=steps_executed,
-                        tool_calls=list(ctx.pending_tool_calls),
-                        loop_config=loop_config,
-                        cancel_event=cancel_event,
-                        # pending_tool_calls 已由 ContextEngine 按最后一条
-                        # MODEL_RESPONSE 过滤为未落账调用；这里不能再拿全局
-                        # 历史 call ID 过滤，否则重复 ID 会让恢复分支无进展。
-                        completed_tool_call_ids=None,
-                        lease_check=lease_check,
-                        lease_worker_id=lease_worker_id,
-                        fencing_token=fencing_token,
-                        attachments=attachments,
-                        user_id=session_user_id,
-                        session_tool_names=session_tool_names,
-                        injected_tool_names=injected_tool_names,
-                        authorization_context=authorization_context,
-                    )
+                    try:
+                        newly_discovered = await self._execute_tools(
+                            run_id=run.id,
+                            session_id=session_id,
+                            tenant_id=tenant_id,
+                            task_id=task_id,
+                            agent_id=run.agent_id,
+                            step_index=steps_executed,
+                            tool_calls=list(ctx.pending_tool_calls),
+                            loop_config=loop_config,
+                            cancel_event=cancel_event,
+                            # pending_tool_calls 已由 ContextEngine 按最后一条
+                            # MODEL_RESPONSE 过滤为未落账调用；这里不能再拿全局
+                            # 历史 call ID 过滤，否则重复 ID 会让恢复分支无进展。
+                            completed_tool_call_ids=None,
+                            lease_check=lease_check,
+                            lease_worker_id=lease_worker_id,
+                            fencing_token=fencing_token,
+                            attachments=attachments,
+                            user_id=session_user_id,
+                            session_tool_names=session_tool_names,
+                            injected_tool_names=injected_tool_names,
+                            authorization_context=authorization_context,
+                        )
+                    except _ApprovalRequested as pending:
+                        # 恢复路径再次命中需审批的调用（批次里还有未批准的）：
+                        # 已批准的兄弟调用刚补执行完，剩余的继续等审批。
+                        finish_reason = "waiting_approval"
+                        approval_requested = True
+                        LOGGER.info(
+                            "恢复执行中仍有调用等待人工审批，任务继续挂起",
+                            extra={
+                                "task_id": str(task_id),
+                                "approval_id": pending.approval_id,
+                                "tool_name": pending.tool_name,
+                            },
+                        )
+                        break
                     if discovered_tools is None:
                         discovered_tools = set(newly_discovered)
                     else:
@@ -698,28 +754,47 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 # Operation.PENDING，再做执行前授权/策略复核，最后写 SUCCESS、FAILED
                 # 或 UNKNOWN 以及 TOOL_RESULT/TOOL_ERROR 事件。执行完成后 while
                 # 继续下一轮，由模型决定重试、换工具还是直接回答用户。
-                newly_discovered = await self._execute_tools(
-                    run_id=run.id,
-                    session_id=session_id,
-                    tenant_id=tenant_id,
-                    task_id=task_id,
-                    agent_id=run.agent_id,
-                    step_index=steps_executed - 1,
-                    tool_calls=list(response.tool_calls),
-                    # 新响应的 call 不应被更早轮次的同名 ID 抑制；
-                    # 历史结果只用于 Recovery 的 pending_tool_calls 过滤。
-                    completed_tool_call_ids=None,
-                    loop_config=loop_config,
-                    cancel_event=cancel_event,
-                    lease_check=lease_check,
-                    lease_worker_id=lease_worker_id,
-                    fencing_token=fencing_token,
-                    attachments=attachments,
-                    user_id=session_user_id,
-                    session_tool_names=session_tool_names,
-                    injected_tool_names=injected_tool_names,
-                    authorization_context=authorization_context,
-                )
+                try:
+                    newly_discovered = await self._execute_tools(
+                        run_id=run.id,
+                        session_id=session_id,
+                        tenant_id=tenant_id,
+                        task_id=task_id,
+                        agent_id=run.agent_id,
+                        step_index=steps_executed - 1,
+                        tool_calls=list(response.tool_calls),
+                        # 新响应的 call 不应被更早轮次的同名 ID 抑制；
+                        # 历史结果只用于 Recovery 的 pending_tool_calls 过滤。
+                        completed_tool_call_ids=None,
+                        loop_config=loop_config,
+                        cancel_event=cancel_event,
+                        lease_check=lease_check,
+                        lease_worker_id=lease_worker_id,
+                        fencing_token=fencing_token,
+                        attachments=attachments,
+                        user_id=session_user_id,
+                        session_tool_names=session_tool_names,
+                        injected_tool_names=injected_tool_names,
+                        authorization_context=authorization_context,
+                        settings=settings,
+                    )
+                except _ApprovalRequested as pending:
+                    # 高危工具等待人工审批：挂起调用的 Operation 保持 PENDING、
+                    # APPROVAL_REQUESTED 事件已落库；批准/拒绝/过期后任务被
+                    # 重投，从 pending_tool_calls 补执行（审批闸按审批单状态
+                    # 裁决）。Loop 在此收敛为等待审批，Task 状态由 handler 翻转。
+                    finish_reason = "waiting_approval"
+                    approval_requested = True
+                    LOGGER.info(
+                        "工具调用等待人工审批，任务挂起",
+                        extra={
+                            "task_id": str(task_id),
+                            "approval_id": pending.approval_id,
+                            "tool_name": pending.tool_name,
+                            "tool_call_id": pending.tool_call_id,
+                        },
+                    )
+                    break
                 if discovered_tools is None:
                     discovered_tools = set(newly_discovered)
                 else:
@@ -770,32 +845,44 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
 
         finally:
             # 更新 AgentRun 终态；租约失效时禁止写入旧 Worker 的结果。
-            final_run_status = (
-                RunStatus.COMPLETED
-                if finish_reason == "stop"
-                else RunStatus.CANCELLED
-                if finish_reason == "cancelled"
-                else RunStatus.FAILED
-            )
-            try:
-                await self._finish_run(
-                    run=run,
-                    tenant_id=tenant_id,
-                    task_id=task_id,
-                    session_id=session_id,
-                    status=final_run_status,
-                    lease_check=lease_check,
-                    lease_worker_id=lease_worker_id,
-                    fencing_token=fencing_token,
+            # waiting_approval 时 Run 保持 RUNNING：审批通过后任务重投续跑，
+            # 同一条 Run 会继续执行到真正终态，提前写终态反而锁死恢复路径
+            # （RUNNING→COMPLETED/FAILED/CANCELLED，无「等待」边沿）。
+            if approval_requested:
+                final_run_status = None
+            else:
+                final_run_status = (
+                    RunStatus.COMPLETED
+                    if finish_reason == "stop"
+                    else RunStatus.CANCELLED
+                    if finish_reason == "cancelled"
+                    else RunStatus.FAILED
                 )
-            except Exception:
-                if execution_error is None:
-                    raise
-                LOGGER.warning(
-                    "AgentRun 收尾写入失败，保留原始执行异常",
+            if final_run_status is None:
+                LOGGER.info(
+                    "任务转入等待人工审批，AgentRun 保持 RUNNING",
                     extra={"task_id": str(task_id)},
-                    exc_info=True,
                 )
+            else:
+                try:
+                    await self._finish_run(
+                        run=run,
+                        tenant_id=tenant_id,
+                        task_id=task_id,
+                        session_id=session_id,
+                        status=final_run_status,
+                        lease_check=lease_check,
+                        lease_worker_id=lease_worker_id,
+                        fencing_token=fencing_token,
+                    )
+                except Exception:
+                    if execution_error is None:
+                        raise
+                    LOGGER.warning(
+                        "AgentRun 收尾写入失败，保留原始执行异常",
+                        extra={"task_id": str(task_id)},
+                        exc_info=True,
+                    )
 
         LOGGER.info(
             "PersistentAgentLoop 执行完毕",
@@ -1336,6 +1423,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         session_tool_names: Collection[str] | None = None,
         injected_tool_names: Collection[str] = (),
         authorization_context: AuthorizationContext | None = None,
+        settings: SettingsSnapshot | None = None,
     ) -> list[str]:
         """并发执行所有工具调用，每次调用前写 Operation PENDING，完成后更新终态。
 
@@ -1373,6 +1461,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 session_tool_names=session_tool_names,
                 injected_tool_names=injected_tool_names,
                 authorization_context=authorization_context,
+                settings=settings,
                 search_top_k=loop_config.tool_search_top_k,
             )
             for index, tc in enumerate(tool_calls)
@@ -1380,8 +1469,20 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         ]
         if not tasks:
             return []
-        results = await asyncio.gather(*tasks)
-        return [name for names in results for name in names]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        # 审批挂起信号从混合批次中提出来上抛：兄弟调用已在各自协程内落账
+        # （成功/失败/UNKNOWN 均已持久化），挂起的那个保持 PENDING。用首个
+        # 信号收敛整个批次为 waiting_approval；其余信号（同批多个高危调用）
+        # 各自的审批单已创建，批准/拒绝后按 call 逐个裁决。
+        for item in results:
+            if isinstance(item, _ApprovalRequested):
+                raise item
+        if results and all(isinstance(item, BaseException) for item in results):
+            # 全部失败：保持既有语义，把首个异常抛给调用方。
+            first = results[0]
+            if isinstance(first, BaseException):
+                raise first
+        return [name for names in results if not isinstance(names, BaseException) for name in names]
 
     async def _execute_one_tool(
         self,
@@ -1404,6 +1505,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         session_tool_names: Collection[str] | None = None,
         injected_tool_names: Collection[str] = (),
         authorization_context: AuthorizationContext | None = None,
+        settings: SettingsSnapshot | None = None,
         search_top_k: int = 8,
     ) -> list[str]:
         """执行单个工具调用并持久化 Operation 和 TOOL_RESULT 事件。
@@ -1474,6 +1576,11 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                         user_id=user_id,
                         session_tool_names=session_tool_names,
                         authorization_context=authorization_context,
+                        operation_id=operation_id,
+                        approval_policy=(settings or _DEFAULT_SETTINGS).approval_policy,
+                        approval_timeout_seconds=(
+                            settings or _DEFAULT_SETTINGS
+                        ).approval_timeout_seconds,
                     ),
                     cancel_event,
                 )
@@ -1514,6 +1621,67 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 "tool_call_index": tool_call_index,
                 "tool_name": tool_call.tool_name,
                 "error": "tool_cancelled",
+                "operation_id": operation_id,
+            }
+        except ToolApprovalRequiredError as exc:
+            # 高危工具等待人工审批：副作用确定未发出，Operation 保持 PENDING
+            # （PENDING 语义即「副作用意图已记录、尚未执行」），恢复执行时由
+            # 审批闸按审批单状态裁决继续或拒绝。写 APPROVAL_REQUESTED 事件后
+            # 上抛挂起信号，由 _run_task 收敛为 waiting_approval。
+            final_op = op  # 保持 PENDING，不落终态
+            approval_event = AgentEvent.create(
+                tenant_id=tenant_id,
+                session_id=session_id,
+                event_type=EventType.APPROVAL_REQUESTED,
+                task_id=task_id,
+                step_index=step_index,
+                correlation_id=tool_call.id,
+                payload={
+                    "approval_id": exc.approval_id,
+                    "tool_call_id": tool_call.id,
+                    "tool_call_index": tool_call_index,
+                    "tool_name": tool_call.tool_name,
+                    "operation_id": operation_id,
+                    "prompt": exc.prompt,
+                    "expires_at": exc.expires_at,
+                },
+            )
+            uow_ap = self._uow_factory()
+            async with uow_ap as uap:
+                await self._lock_session_for_write(
+                    uap,
+                    session_id=session_id,
+                    tenant_id=tenant_id,
+                )
+                await self._lock_current_lease(
+                    uap,
+                    task_id=task_id,
+                    lease_worker_id=lease_worker_id,
+                    fencing_token=fencing_token,
+                )
+                persisted = await uap.events.append(approval_event)
+                await self._publish_index_message(uap, persisted)
+                await uap.commit()
+            raise _ApprovalRequested(
+                approval_id=exc.approval_id,
+                tool_call_id=tool_call.id,
+                tool_name=tool_call.tool_name,
+                operation_id=operation_id,
+                final_op=final_op,
+                discovered=discovered,
+            ) from exc
+        except ToolApprovalDeniedError as exc:
+            # 审批被拒绝/过期：可确定未发出副作用，记录 FAILED 并以
+            # [error] 反馈给模型，模型下一轮自行改道或向用户说明。
+            final_op = op.mark_failed(result_summary=f"approval_{exc.denial_kind}")
+            event_type = EventType.TOOL_ERROR
+            event_payload = {
+                "tool_call_id": tool_call.id,
+                "tool_call_index": tool_call_index,
+                "tool_name": tool_call.tool_name,
+                "error": "approval_denied",
+                "denial_kind": exc.denial_kind,
+                "approval_id": exc.approval_id,
                 "operation_id": operation_id,
             }
         except (ToolNotFoundError, ToolAuthorizationError) as exc:
