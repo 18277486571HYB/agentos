@@ -32,6 +32,39 @@ class ToolTimeoutError(ToolExecutorError):
     """工具调用超过 LoopConfig.tool_timeout_seconds 设定的超时上限。"""
 
 
+class ToolApprovalRequiredError(ToolExecutorError):
+    """工具调用需要人工审批，已创建（或已存在）PENDING 审批单，本次调用挂起。
+
+    携带审批单信息供上层写事件与展示；携带字段不含敏感参数。
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        approval_id: str,
+        prompt: str,
+        expires_at: str,
+    ) -> None:
+        super().__init__(message)
+        self.approval_id = approval_id
+        self.prompt = prompt
+        self.expires_at = expires_at
+
+
+class ToolApprovalDeniedError(ToolExecutorError):
+    """工具调用被人工拒绝或审批已过期，本次调用不得执行。
+
+    Loop 将该调用记为 FAILED 并以 [error] 反馈给模型；denial_kind
+    区分 rejected / expired / previously_denied（同任务拒绝过同工具）。
+    """
+
+    def __init__(self, message: str, *, denial_kind: str, approval_id: str = "") -> None:
+        super().__init__(message)
+        self.denial_kind = denial_kind
+        self.approval_id = approval_id
+
+
 @runtime_checkable
 class ToolExecutor(Protocol):
     """执行单次 ToolCall 并返回 ToolResult 的 Port 接口。

@@ -34,6 +34,8 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from agentos.application.authorization_context_judge import subject_allows_tool
 from agentos.application.ports.tool_executor import (
+    ToolApprovalDeniedError,
+    ToolApprovalRequiredError,
     ToolAuthorizationError,
     ToolExecutorError,
     ToolNotFoundError,
@@ -115,12 +117,16 @@ class AuthorizedToolExecutor:
         policy_engine: PolicyEngineProtocol | None = None,
         quota_service: QuotaServiceProtocol | None = None,
         permission_cache: Any | None = None,
+        approval_gate: Any | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._endpoint_executor = endpoint_executor
         # 未注入时跳过策略检查（旧装配、纯单测）；Worker 装配点会注入真实实例。
         self._policy_engine = policy_engine
         self._quota_service = quota_service
+        # 工具执行审批闸（human-in-the-loop）；未注入时跳过审批判定。
+        # Worker 装配点按租户设置构造，policy=none 时闸内部短路，零查询。
+        self._approval_gate = approval_gate
         # 进程内授权缓存；未注入时构造一个空实例，等价于「永远未命中、回退查库」。
         from agentos.application.authorization_cache import AuthorizationSnapshotCache
 
@@ -140,11 +146,18 @@ class AuthorizedToolExecutor:
         user_id: str | None = None,
         session_tool_names: Collection[str] | None = None,
         authorization_context: AuthorizationContext | None = None,
+        operation_id: str | None = None,
+        approval_policy: str = "none",
+        approval_timeout_seconds: int = 900,
     ) -> ToolResult:
-        """解析工具 → 校验会话范围与授权 → 校验权限快照 → 分派执行。
+        """解析工具 → 校验会话范围与授权 → 校验权限快照 → 审批闸 → 分派执行。
 
         ``authorization_context`` 是 Loop 传入的 Run 级授权上下文；缺省 None
         时执行闸自己从进程缓存构造（不行再回库），保持单测与旧装配可用。
+
+        ``operation_id`` / ``approval_policy`` / ``approval_timeout_seconds``
+        供审批闸使用：Loop 把 Operation ID 与本次租户设置传进来，gate 按
+        策略裁决是否需要人工批准。未注入 gate 时三个参数被忽略。
         """
         if session_tool_names is not None and call.tool_name not in session_tool_names:
             raise ToolAuthorizationError(f"工具 {call.tool_name!r} 不在当前会话配置的工具范围内")
@@ -181,6 +194,38 @@ class AuthorizedToolExecutor:
         self._assert_permission_snapshot(context, tool)
 
         await self._apply_policy(tool=tool, tenant_id=tenant_id, run_id=run_id)
+
+        # 闸门 4（审批，human-in-the-loop）：高危工具执行前等人批准。必须放在
+        # 全部授权闸之后——不给无权调用的请求创建审批单。gate 未注入（旧装配
+        # /单测）时跳过；policy=none 时 gate 内部短路，零查询。
+        # 挂起抛 ToolApprovalRequiredError（Operation 保持 PENDING，Loop 写
+        # 事件并转等待）；被拒抛 ToolApprovalDeniedError（本次调用记 FAILED）。
+        if self._approval_gate is not None and user_id is not None:
+            outcome = await self._approval_gate.evaluate(
+                tool,
+                tenant_id=tenant_id,
+                task_id=task_id,
+                run_id=run_id,
+                user_id=user_id,
+                tool_call_id=call.id,
+                operation_id=operation_id or "",
+                session_id=session_id,
+                policy=approval_policy,
+                timeout_seconds=approval_timeout_seconds,
+            )
+            if outcome.kind.value == "denied":
+                raise ToolApprovalDeniedError(
+                    f"工具 {call.tool_name!r} 的审批未通过（{outcome.denial_kind}），拒绝执行",
+                    denial_kind=outcome.denial_kind,
+                    approval_id=str(outcome.approval.id) if outcome.approval else "",
+                )
+            if outcome.kind.value in ("raised", "waiting_exist") and outcome.approval is not None:
+                raise ToolApprovalRequiredError(
+                    f"工具 {call.tool_name!r} 需要人工审批，任务等待批准后继续",
+                    approval_id=str(outcome.approval.id),
+                    prompt=outcome.approval.prompt,
+                    expires_at=outcome.approval.expires_at.isoformat(),
+                )
 
         endpoint = tool.runtime_endpoint
         if not endpoint:
