@@ -65,6 +65,17 @@ class ToolApprovalDeniedError(ToolExecutorError):
         self.approval_id = approval_id
 
 
+class ToolPrecheckPassed(Exception):
+    """执行闸预检（dry-run）通过：全部闸已放行、endpoint 未被分派。
+
+    durable 提交前的预检信号：AuthorizedToolExecutor 在 dry_run=True 且
+    闸全部通过后、调用 endpoint 之前抛出本异常——真实工具零执行、
+    副作用零发生。Loop 捕获即视为预检通过，随后提交 Execution。
+    非 ToolExecutorError 子类：避免被既有 except ToolExecutorError
+    分支误判为执行失败。
+    """
+
+
 @runtime_checkable
 class ToolExecutor(Protocol):
     """执行单次 ToolCall 并返回 ToolResult 的 Port 接口。
@@ -94,6 +105,7 @@ class ToolExecutor(Protocol):
         operation_id: str | None = None,
         approval_policy: str = "none",
         approval_timeout_seconds: int = 900,
+        dry_run: bool = False,
     ) -> ToolResult:
         """执行工具调用并返回结果。
 
@@ -114,6 +126,10 @@ class ToolExecutor(Protocol):
         ``operation_id`` / ``approval_policy`` / ``approval_timeout_seconds``
         供工具执行审批闸使用：Runtime 传入 Operation ID 与租户审批设置，
         实现方按策略裁决是否需要人工批准（policy=none 时无开销）。
+
+        ``dry_run=True`` 时只做闸序判定、不真正分派 endpoint：全部闸通过后
+        抛 ``ToolPrecheckPassed``，闸拒绝时照常抛对应错误。durable 工具在
+        提交 Execution 前用它完成授权/审批预检，保证副作用零发生。
 
         工具调用授权只由 required_permissions + 本地权限快照判定；令牌里的
         权限清单不参与，那条链路已废弃（角色与权限分配全部在 chat-auth 内部完成）。

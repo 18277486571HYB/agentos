@@ -886,24 +886,3 @@ async def system_base64_decode(args: dict[str, Any], ctx: ToolInvocationContext)
 def register_all_builtin_tools() -> None:
     """触发所有 @register_tool 装饰器的注册（模块导入时已执行，此函数幂等）。"""
     pass  # 模块级 @register_tool 在 import 时已经注册完毕
-
-
-# ── durable 预检哨兵 ────────────────────────────────────────────────────────
-# 不是租户业务工具：只被 Loop 的 _precheck_tool_gates 调用，用于复用
-# AuthorizedToolExecutor 的全部闸序（范围/主体/授权/策略/配额/审批），
-# 闸通过后在 endpoint 分派阶段抛 _DurablePrecheckPassed 短路——真实工具
-# 不会被它执行，副作用零发生。异常类型经字符串注入避免 infra→runtime 反向依赖。
-
-@register_tool("__agentos_durable_precheck__")
-async def _durable_precheck_sentinel(args: dict[str, Any], ctx: ToolInvocationContext) -> str:
-    """durable 预检哨兵：闸通过即抛运行时约定的哨兵异常类。
-
-    Loop 侧把 _DurablePrecheckPassed 以模块路径字符串传入本注册表约定：
-    哨兵直接 raise RuntimeError，由 Loop 用类型匹配兜底——为避免跨层 import，
-    这里抛出的异常由 Loop 按哨兵协议识别（任何从哨兵逃出的异常都表示预检
-    通过且未执行真实工具）。
-    """
-    del args, ctx
-    from agentos.runtime._precheck_sentinel import DurablePrecheckPassed
-
-    raise DurablePrecheckPassed("durable 预检通过，未执行任何真实工具")
