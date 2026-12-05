@@ -1297,6 +1297,53 @@ AgentOS 自己的权限管理，与 chat-auth 的业务授权无关：chat-auth 
 
 ---
 
+## Skill 管理接口（0.39.0 新增）
+
+Skill 是与 Plugin 平级的第二种能力：Plugin 提供执行能力（工具），Skill 提供专业知识与工作流程。Skill 可以在声明中推荐工具（`tools`），但工具执行权限完全由 Session 的 `tool_names` 与 AuthorizedToolExecutor 决定——**Skill 不是权限凭证**。
+
+生命周期：上传（`upload`，默认 ACTIVE；`AGENTOS_SKILL_REQUIRE_REVIEW=true` 时进入 `pending_review` 需审批）→ 审批（`pending_review → active`）→ 启用/停用（`disabled ↔ active`）。**版本不可变**：同名同版本重复上传返回 409，更新走新版本号。全部端点要求平台管理员（`agentos.platform.manage` scope 或 `__platform__` 租户），权限码 `agentos:api:skill:read` / `agentos:api:skill:update`；`X-AgentOS-Tenant` 头可切换归属租户（缺省平台哨兵 `__platform__`）。
+
+### POST /v1/skills — 上传 manifest
+
+```json
+{
+  "name": "sql-optimization",
+  "display_name": "SQL 慢查询优化指南",
+  "description": "面向 PostgreSQL/MySQL 的慢 SQL 诊断与索引设计工作流程",
+  "instructions": "# SQL 慢查询优化\n处理用户请求时……",
+  "version": "1.0.0",
+  "tool_names": ["system.current_time"]
+}
+```
+
+`instructions` 是 SKILL.md 正文（≤128,000 字符）；`description` 供模型发现（≤2,000 字符）；`tool_names` 仅提示不授权。重复上传（同租户同名同版本）409。
+
+### POST /v1/skills/package/preview 与 /v1/skills/package — zip 包
+
+`multipart/form-data` 上传 Agent Skills 目录格式 zip（`SKILL.md` + YAML frontmatter + `references/`/`assets/`/`scripts/`）。preview 只解析不入库，package 解析后一次入库。顶层目录剥离（GitHub 下载风格）；路径穿越、符号链接、绝对路径拒绝；上限 5 MB / 128 条目 / 单文件 512 KB / 单资源 256,000 字符；`scripts/` 与其它非文本文件忽略（第一版不执行任何脚本）。
+
+### 其余端点
+
+| 方法与路径 | 说明 |
+|---|---|
+| `GET /v1/skills` | 列出租户（含平台）Skill，`status` 过滤 |
+| `GET /v1/skills/{id}` | 查询单个 |
+| `GET /v1/skills/{id}/resources` | 资源清单（路径 + content_hash，不含内容） |
+| `GET /v1/skills/{id}/resources/{path}` | 读取资源内容 |
+| `POST /v1/skills/{id}/approve` | `pending_review → active` |
+| `POST /v1/skills/{id}/install` | `draft/disabled → active` |
+| `POST /v1/skills/{id}/uninstall` | `active/draft → disabled` |
+
+### Session 绑定与运行时（0.39.0）
+
+`POST /v1/sessions` / `PATCH /v1/sessions/{id}/config` 的 config 新增 `skill_names`（≤32 个）。**写入时锚定版本**：服务端在同一事务内把每个名称解析成当时最新 ACTIVE 行，落进 config 的只读字段 `skills: [{name, version, content_hash}]`。此后该会话的 `skills.load` 按 `(name, version)` 精确加载——管理员上传新版本不影响已锚定会话；锚定行后续被停用仍可加载（存在即可用）；让旧会话升级就 PATCH 配置重新锚定。
+
+运行时注入三个元工具（Session 配了 `skill_names` 才注入）：`skills.search`（轻量索引，只返回 name/version/description）、`skills.load`（按需读正文）、`skills.read_resource`（按需读资源）。候选集与加载范围恒为 Session 配置；TOOL_RESULT 事件 payload 的 `skill` 字段记录 `{name, version?, content_hash[, path]}` 版本锚点，恢复时直接复用已持久化内容。可选 ES 检索（`AGENTOS_SKILL_ES_INDEX_NAME` / `AGENTOS_SKILL_ES_WRITE_INDEX_NAME`，缺省关闭）：配置后 `skills.search` 走 BM25 排序（`ik_max_word`/`ik_smart`），命中名称回 PostgreSQL 取完整对象，ES 故障回落内存匹配。
+
+平台作用域写操作经 Outbox（topic `agentos.skills.sync`）由 Worker 消费者逐租户库复制（重试 3 次后进 DLQ），替代 API 进程内即时扇出；API 启动补偿与新建租户即时同步保留。
+
+---
+
 ## 接口变更记录
 
 | 版本 | 日期 | 变更说明 |
@@ -1346,3 +1393,5 @@ AgentOS 自己的权限管理，与 chat-auth 的业务授权无关：chat-auth 
 | 0.37.0 | 2026-12-03 | **工具执行链更名**（内部重构，接口与行为不变）。① 删除 domain 层无消费方的死协议 `ToolExecutor`（旧 `operation_id` 版签名），接口裸名让给真正被 Loop 依赖的端口：原 `ToolExecutorPort` 更名 `ToolExecutor`。② 原 `RuntimeToolExecutor` 更名 `AuthorizedToolExecutor`（文件随类改名 `authorized_tool_executor.py`），名称直说其职责——执行前校验会话范围、授权快照与权限快照。`EndpointToolExecutor` / `McpToolExecutor` / `InProcessToolExecutor` 不变 |
 
 | 0.38.0 | 2026-12-04 | **工具执行审批（human-in-the-loop）**。高危工具执行前等人批准，类 Codex 的「危险操作先停下来问人」。① 触发：租户设置 `agentos.approval.policy`（`none` 默认 / `high_only` / `medium_up`）与 `agentos.approval.timeout_seconds`（默认 900s）；审批闸在全部授权闸之后执行，不给无权调用创建审批单。② 挂起：命中审批的工具调用 Operation 保持 PENDING、写 `approval_requested` 事件，Task/Session 转 `WAITING`、Worker 释放执行槽；等待期任务排除出 RecoveryScanner（不再被当僵死重跑），liveness 由决策接口与过期扫描驱动。③ 恢复：`POST /v1/approvals/{id}/decision` 决策与重投同一事务（CAS `recovery_generation+1`，EXECUTE 消息按 `execute:{task}:{gen}` 幂等键防撞键）；重投后从 pending tool_call 断点续跑，已批准的执行、未批准的继续挂起、被拒/过期的记 FAILED 并以 `[error] approval_denied` 反馈给模型（任务不终止，模型可改道）。④ 防骚扰：同一任务拒绝过同工具后再次调用直接拒绝。⑤ 迁移 0023：approvals 加 `tool_call_id` 列与索引、`idx_tasks_recovery_claim` 收窄排除 waiting。已知限制：`WAITING` 期间 Session 配置不可修改（现有 IDLE-only 锁沿用）；前端审批卡片另行提交 |
+
+| 0.39.0 | 2026-12-05 | **Skill 管理与治理补强**。① 新增 `/v1/skills` 整组接口（manifest 上传、zip 包预览/上传、审批、启停、资源读取），平台管理员 + 权限码 `agentos:api:skill:read/update`；包格式 Agent Skills 目录（SKILL.md frontmatter + references/assets），只解析不执行脚本，zip 炸弹/路径穿越/符号链接设卡。② Session config 新增 `skill_names`（≤32）与只读回显 `skills`：写入时锚定最新 ACTIVE 行的 `{name, version, content_hash}`，运行时 `skills.load`/`skills.read_resource` 按锚定版本精确加载（停用不影响已锚定会话），TOOL_RESULT 事件 `skill` 字段带版本锚点——上传新版本不再影响恢复中的旧会话。③ 运行时元工具 `skills.search/load/read_resource` 渐进加载；可选 ES BM25 检索（`AGENTOS_SKILL_ES_INDEX_NAME`/`_WRITE_INDEX_NAME` 缺省关闭），ES 故障回落内存匹配。④ 平台传播改走 Outbox（topic `agentos.skills.sync`，Worker 消费者逐租户库复制、3 次重试后 DLQ），替代 API 进程内即时扇出。⑤ 包 hash 覆盖完整 manifest（display_name/description/tool_names 在内），manifest 直传与 zip 解析同一口径。⑥ 治理上限：正文 128,000 字符、资源 64 个 × 256,000 字符、包 5 MB / 128 条目 / 单文件 512 KB；`AGENTOS_SKILL_REQUIRE_REVIEW` 审核开关 |
