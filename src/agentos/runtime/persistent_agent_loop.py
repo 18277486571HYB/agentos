@@ -34,6 +34,8 @@ from agentos.domain.errors import (
     ContextCompressionError,
     DeadlineExceededError,
     ExternalDependencyError,
+    ForbiddenError,
+    NotFoundError,
 )
 from agentos.domain.event import AgentEvent, EventType
 from agentos.domain.inline_attachment import InlineAttachment
@@ -52,12 +54,25 @@ from agentos.domain.operation import Operation
 from agentos.domain.ports_settings import SettingsSnapshot
 from agentos.domain.run import AgentRun, AgentStep, RunStatus
 from agentos.domain.runtime_policy import parse_runtime_policy
+from agentos.domain.skill import SkillStatus
 from agentos.domain.tool import Tool
 from agentos.domain.tool_authorization import SYSTEM_CODE
 from agentos.domain.usage import UsageCategory, UsageRecord
 from agentos.prompts import load_base_agent_prompt
 from agentos.runtime.context import AgentContext
 from agentos.runtime.loop import AgentLoop
+from agentos.runtime.skill_loader import (
+    SKILL_LOAD_NAME,
+    SKILL_READ_RESOURCE_NAME,
+    run_skill_load,
+    run_skill_read_resource,
+)
+from agentos.runtime.skill_search import (
+    SKILL_SEARCH_NAME,
+    format_skill_results,
+    search_skills,
+    skill_search_definition,
+)
 from agentos.runtime.tool_search import (
     TOOL_SEARCH_NAME,
     fit_within_budget,
@@ -169,6 +184,10 @@ _DEFAULT_SETTINGS = SettingsSnapshot(
     native_images_enabled=False,
 )
 
+# Skill 元能力名集合：_execute_one_tool 按它分流到 _run_skill_tool。
+# 这些调用只读知识内容、不产生外部副作用，不经执行器与审批闸。
+_SKILL_TOOL_NAMES = frozenset({SKILL_SEARCH_NAME, SKILL_LOAD_NAME, SKILL_READ_RESOURCE_NAME})
+
 
 class _ApprovalRequested(Exception):
     """本批工具调用中出现了需要人工审批的挂起，Loop 应收敛为等待审批。
@@ -223,6 +242,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         default_settings: SettingsSnapshot | None = None,
         authorization_cache: AuthorizationSnapshotCache | None = None,
         context_engine_factory: Callable[[EventStore], AppContextEngine] | None = None,
+        skill_content_store: Any | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._model_gateway = model_gateway
@@ -236,6 +256,10 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         self._default_settings = default_settings
         self._platform_instructions = load_base_agent_prompt()
         self._context_engine_factory = context_engine_factory
+        # Skill 内容读取（infrastructure.skills.DbSkillContentStore）；未注入时
+        # Skill 元能力不可用——Session 配了 skill_names 也只会得到明确报错，
+        # 而不是退化为查库读正文（保持依赖注入边界，测试可替换）。
+        self._skill_content_store = skill_content_store
 
     async def _stream_response(
         self,
@@ -420,6 +444,15 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         session_tool_names = frozenset(
             name for name in agent_config.get("tool_names") or [] if isinstance(name, str)
         )
+        # 本次会话可发现的 Skill 范围：skills.search 候选集与 skills.load 的
+        # 范围校验共用。未配置时为 None——Skill 元能力整体不可用（明确拒绝
+        # 而不是静默扩到全租户）。
+        session_skill_names = (
+            frozenset(
+                name for name in agent_config.get("skill_names") or [] if isinstance(name, str)
+            )
+            or None
+        )
 
         # Run 级授权上下文：Run 开始时从进程缓存构造一次，Run 内全部工具调用
         # 与 tools.search 复用。执行闸每次调用按快照版本 + TTL 判新鲜度，过期
@@ -553,6 +586,15 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                         discovered_tools = set()
                 injected_tool_names = frozenset(d.name for d in tools)
 
+                # Skill 元能力注入：Session 配置了 skill_names 时追加三个只读
+                # 元工具（search / load / read_resource）。它们不是业务工具，
+                # 不占工具注入预算，也不参与 tools.search 的 exclude 集合。
+                skill_definitions = await self._load_skill_definitions(
+                    tenant_id=tenant_id, session_skill_names=session_skill_names
+                )
+                if skill_definitions:
+                    tools = tools + skill_definitions
+
                 # 如果上一轮已经把 assistant 的 tool_calls 写入事件，但 Worker 在
                 # 写 TOOL_RESULT 前崩溃，ContextEngine 会把这些调用标成 pending。
                 # 必须先补执行并持久化工具结果，再向模型发下一次请求；否则模型会
@@ -579,6 +621,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                             attachments=attachments,
                             user_id=session_user_id,
                             session_tool_names=session_tool_names,
+                            session_skill_names=session_skill_names,
                             injected_tool_names=injected_tool_names,
                             authorization_context=authorization_context,
                             # 恢复路径同样要带本次租户设置：漏传会让审批策略
@@ -777,6 +820,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                         attachments=attachments,
                         user_id=session_user_id,
                         session_tool_names=session_tool_names,
+                        session_skill_names=session_skill_names,
                         injected_tool_names=injected_tool_names,
                         authorization_context=authorization_context,
                         settings=settings,
@@ -1465,6 +1509,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         attachments: list[InlineAttachment] | None = None,
         user_id: str | None = None,
         session_tool_names: Collection[str] | None = None,
+        session_skill_names: frozenset[str] | None = None,
         injected_tool_names: Collection[str] = (),
         authorization_context: AuthorizationContext | None = None,
         settings: SettingsSnapshot | None = None,
@@ -1473,6 +1518,8 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
 
         ``user_id`` 透传给执行器做授权复核；``session_tool_names`` 取自本次
         Session 配置，执行器据此拒绝不在会话范围内的工具。
+        ``session_skill_names`` 是 Skill 元能力（search/load/read_resource）的
+        唯一范围来源，None 表示本会话未启用 Skill。
         ``authorization_context`` 是 Run 级授权上下文，透传给执行器与
         ``tools.search``，执行闸据此做纯内存判定（过期自行重建）。
         ``injected_tool_names`` 是此刻已注入给模型的工具名，供 ``tools.search``
@@ -1503,6 +1550,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 attachments=attachments,
                 user_id=user_id,
                 session_tool_names=session_tool_names,
+                session_skill_names=session_skill_names,
                 injected_tool_names=injected_tool_names,
                 authorization_context=authorization_context,
                 settings=settings,
@@ -1547,6 +1595,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         attachments: list[InlineAttachment] | None = None,
         user_id: str | None = None,
         session_tool_names: Collection[str] | None = None,
+        session_skill_names: frozenset[str] | None = None,
         injected_tool_names: Collection[str] = (),
         authorization_context: AuthorizationContext | None = None,
         settings: SettingsSnapshot | None = None,
@@ -1587,6 +1636,9 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         # 执行工具（副作用已发出后更新 Operation）
         result: ToolResult | None = None
         discovered: list[str] = []
+        # Skill 元能力写入事件的版本锚点（name/version/content_hash）；
+        # 非 Skill 调用为 None。恢复时据此识别「当时加载的是哪个版本」。
+        skill_anchor: dict[str, str] | None = None
         final_op: Operation
         cancellation_requested = False
         try:
@@ -1603,6 +1655,19 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                         limit=search_top_k,
                         timeout_seconds=timeout_seconds,
                         authorization_context=authorization_context,
+                    ),
+                    cancel_event,
+                )
+            elif tool_call.tool_name in _SKILL_TOOL_NAMES:
+                # Skill 元能力：与 tools.search 同级，不经执行器、不走审批闸——
+                # 它们只读知识内容，不产生外部副作用。范围以 Session 配置为
+                # 唯一来源，范围外/未启用一律拒绝。
+                result, skill_anchor = await self._await_with_cancel(
+                    self._run_skill_tool(
+                        tool_call=tool_call,
+                        tenant_id=tenant_id,
+                        session_skill_names=session_skill_names,
+                        timeout_seconds=timeout_seconds,
                     ),
                     cancel_event,
                 )
@@ -1655,6 +1720,10 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     # 检索命中清单写进事件：Worker 崩溃重放时据此重建已发现集合，
                     # 否则模型的 pending tool_call 会指向本轮未注入的工具。
                     event_payload["discovered_tools"] = sorted(discovered)
+                if skill_anchor:
+                    # Skill 版本锚点写进事件：恢复时优先用已持久化的加载结果，
+                    # Skill 后续更新不会覆盖本次 Task 已经加载的内容。
+                    event_payload["skill"] = skill_anchor
         except _LoopCancelled:
             # 取消底层调用后，副作用结果仍可能未知，先写 UNKNOWN 再停止 Loop。
             cancellation_requested = True
@@ -1836,6 +1905,167 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
             raise _LoopCancelled
 
         return discovered
+
+    async def _run_skill_tool(
+        self,
+        *,
+        tool_call: ToolCall,
+        tenant_id: str,
+        session_skill_names: frozenset[str] | None,
+        timeout_seconds: float,
+    ) -> tuple[ToolResult, dict[str, str] | None]:
+        """执行一次 Skill 元能力（search / load / read_resource）。
+
+        返回（结果, 版本锚点）。范围以 Session 配置为唯一来源；未注入内容
+        读取器时明确报错——Skill 能力是显式装配的，缺依赖不静默降级。
+        检索（search）直接查库（候选范围在 Session 配置内，读 skills 表）；
+        load / read_resource 走注入的 content store。
+        """
+        if tool_call.tool_name == SKILL_SEARCH_NAME:
+            return await self._run_skill_search(
+                tool_call=tool_call,
+                tenant_id=tenant_id,
+                session_skill_names=session_skill_names,
+                timeout_seconds=timeout_seconds,
+            )
+        if self._skill_content_store is None:
+            return (
+                ToolResult(
+                    tool_call_id=tool_call.id,
+                    output="Skill 内容服务未就绪，请稍后重试或联系管理员。",
+                    error="skill_store_unavailable",
+                ),
+                None,
+            )
+        if tool_call.tool_name == SKILL_LOAD_NAME:
+            name = str(tool_call.args.get("name", "")).strip()
+            if not name:
+                return (
+                    ToolResult(
+                        tool_call_id=tool_call.id,
+                        output="name 不能为空：先用 skills.search 查找 Skill 名称。",
+                        error=None,
+                    ),
+                    None,
+                )
+            try:
+                output, content_hash = await asyncio.wait_for(
+                    run_skill_load(
+                        store=self._skill_content_store,
+                        tool_call_id=tool_call.id,
+                        name=name,
+                        tenant_id=tenant_id,
+                        session_skill_names=session_skill_names,
+                    ),
+                    timeout_seconds,
+                )
+            except ForbiddenError as exc:
+                return (
+                    ToolResult(tool_call_id=tool_call.id, output=str(exc), error="forbidden"),
+                    None,
+                )
+            except NotFoundError:
+                return (
+                    ToolResult(
+                        tool_call_id=tool_call.id,
+                        output=f"Skill {name!r} 不存在或未启用，无法加载。",
+                        error=None,
+                    ),
+                    None,
+                )
+            return (
+                ToolResult(tool_call_id=tool_call.id, output=output, error=None),
+                {"name": name, "content_hash": content_hash},
+            )
+        # skills.read_resource
+        name = str(tool_call.args.get("name", "")).strip()
+        path = str(tool_call.args.get("path", "")).strip()
+        if not name or not path:
+            return (
+                ToolResult(
+                    tool_call_id=tool_call.id,
+                    output="name 与 path 都不能为空；先用 skills.load 确认正文里的资源引用。",
+                    error=None,
+                ),
+                None,
+            )
+        try:
+            output, content_hash = await asyncio.wait_for(
+                run_skill_read_resource(
+                    store=self._skill_content_store,
+                    tool_call_id=tool_call.id,
+                    name=name,
+                    path=path,
+                    tenant_id=tenant_id,
+                    session_skill_names=session_skill_names,
+                ),
+                timeout_seconds,
+            )
+        except ForbiddenError as exc:
+            return ToolResult(tool_call_id=tool_call.id, output=str(exc), error="forbidden"), None
+        except NotFoundError:
+            return (
+                ToolResult(
+                    tool_call_id=tool_call.id,
+                    output=f"资源不存在：Skill {name!r} 下没有 {path!r}，或 Skill 未启用。",
+                    error=None,
+                ),
+                None,
+            )
+        return (
+            ToolResult(tool_call_id=tool_call.id, output=output, error=None),
+            {"name": name, "path": path, "content_hash": content_hash},
+        )
+
+    async def _run_skill_search(
+        self,
+        *,
+        tool_call: ToolCall,
+        tenant_id: str,
+        session_skill_names: frozenset[str] | None,
+        timeout_seconds: float,
+    ) -> tuple[ToolResult, dict[str, str] | None]:
+        """执行一次 skills.search：Session 范围内查 ACTIVE Skill 并做关键词匹配。
+
+        范围未配置或为空直接返回空结果——范围由 Session 配置决定，检索不扩权。
+        """
+        if session_skill_names is None or not session_skill_names:
+            return (
+                ToolResult(
+                    tool_call_id=tool_call.id,
+                    output="当前会话未配置 Skill 范围，检索不可用。",
+                    error=None,
+                ),
+                None,
+            )
+        query = str(tool_call.args.get("query", "")).strip()
+        if not query:
+            return (
+                ToolResult(
+                    tool_call_id=tool_call.id,
+                    output="query 不能为空：用一句话描述需要的专业知识领域。",
+                    error=None,
+                ),
+                None,
+            )
+        uow = self._uow_factory()
+        try:
+            async with uow as u:
+                candidates = await asyncio.wait_for(
+                    u.skills.list_by_tenant(
+                        tenant_id, status=SkillStatus.ACTIVE, names=sorted(session_skill_names)
+                    ),
+                    timeout_seconds,
+                )
+        except TimeoutError:
+            raise ToolExecutorError(f"skills.search 执行超时（{timeout_seconds}s）") from None
+        except Exception as exc:
+            raise ToolExecutorError(f"skills.search 查询失败：{type(exc).__name__}") from exc
+        hits = search_skills(list(candidates), query, len(session_skill_names))
+        return (
+            ToolResult(tool_call_id=tool_call.id, output=format_skill_results(hits), error=None),
+            None,
+        )
 
     async def _run_tool_search(
         self,
@@ -2190,3 +2420,32 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
             )
 
         return definitions, truncated
+
+    async def _load_skill_definitions(
+        self,
+        *,
+        tenant_id: str,
+        session_skill_names: frozenset[str] | None,
+        timeout_seconds: float = 10.0,
+    ) -> list[Any]:
+        """构造 Skill 元能力注入给模型的定义。
+
+        Session 配了 skill_names 且内容读取器可用时，注入三个元工具；
+        未配置 Skill 或未注入 store 时不注入——模型看不到就不调用，
+        不需要每轮拒绝无效请求。
+        """
+        from agentos.runtime.skill_loader import (
+            skill_load_definition,
+            skill_read_resource_definition,
+        )
+
+        if session_skill_names is None or not session_skill_names:
+            return []
+        if self._skill_content_store is None:
+            return []
+        del tenant_id, timeout_seconds  # 检索按 Session 范围查库，无需进程级缓存
+        return [
+            skill_search_definition(),
+            skill_load_definition(),
+            skill_read_resource_definition(),
+        ]

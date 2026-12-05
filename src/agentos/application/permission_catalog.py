@@ -72,6 +72,13 @@ API_RESOURCES: dict[str, tuple[str, dict[str, str]]] = {
             "update": "上下线工具",
         },
     ),
+    "skill": (
+        "Skill 管理",
+        {
+            "read": "查询 Skill",
+            "update": "上传/启停/审批 Skill",
+        },
+    ),
     "usage": (
         "用量",
         {

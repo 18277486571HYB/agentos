@@ -254,6 +254,10 @@ async def run_worker(config: AppConfig) -> None:
             )
 
             settings_bus = RedisSettingsInvalidationBus(config.redis_url, settings_resolver)
+        # Skill 内容读取器：skills.load / skills.read_resource 经它访问正文与
+        # 资源。与 Loop 共用按租户路由的 UoW 工厂，读取发生在 tenant_scope 内。
+        from agentos.infrastructure.skills.skill_content_store import DbSkillContentStore
+
         loop_runner = _build_persistent_agent_loop(
             uow_factory=typed_uow_factory,
             model_gateway=model_gateway,
@@ -265,6 +269,7 @@ async def run_worker(config: AppConfig) -> None:
             settings_resolver=settings_resolver,
             default_settings=settings_defaults.snapshot(DEFAULT_CATALOG),
             authorization_cache=authorization_cache,
+            skill_content_store=DbSkillContentStore(uow_factory=typed_uow_factory),
         )
 
         cost_reconciler = _build_cost_reconciler(
@@ -540,6 +545,7 @@ def _build_persistent_agent_loop(
     settings_resolver: Any = None,
     default_settings: Any = None,
     authorization_cache: Any = None,
+    skill_content_store: Any = None,
 ) -> Any:
     """组装 PersistentAgentLoop；publisher 为 None 时走非流式路径。"""
     from agentos.runtime.persistent_agent_loop import PersistentAgentLoop
@@ -554,6 +560,7 @@ def _build_persistent_agent_loop(
         settings_resolver=settings_resolver,
         default_settings=default_settings,
         authorization_cache=authorization_cache,
+        skill_content_store=skill_content_store,
         context_engine_factory=context_engine_factory,
     )
 

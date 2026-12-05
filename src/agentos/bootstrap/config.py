@@ -57,6 +57,7 @@ _DEFAULT_PLUGIN_ENDPOINT_ALLOWLIST = ""
 # 插件上传是否必须经过显式审批（PENDING_REVIEW → ACTIVE）。默认关闭，
 # 保持平台管理员上传即用的行为；对外部来源开放的部署应开启。
 _DEFAULT_PLUGIN_REQUIRE_REVIEW = False
+_DEFAULT_SKILL_REQUIRE_REVIEW = False
 # 租户配额：每小时 token / 工具调用上限，0 表示不限制。可被租户级设置覆盖。
 _DEFAULT_QUOTA_TOKEN_LIMIT_PER_HOUR = 0
 _DEFAULT_QUOTA_TOOL_CALLS_LIMIT_PER_HOUR = 0
@@ -164,6 +165,8 @@ class AppConfig:
     plugin_endpoint_allowlist: tuple[str, ...] = ()
     # 插件上传后是否需要显式审批才能安装。
     plugin_require_review: bool = _DEFAULT_PLUGIN_REQUIRE_REVIEW
+    # Skill 上传后是否需要显式审批才能被 Session 引用；独立于插件审核开关。
+    skill_require_review: bool = _DEFAULT_SKILL_REQUIRE_REVIEW
     # 租户配额（每小时）；0 表示不限制，可被租户级设置覆盖。
     quota_token_limit_per_hour: int = _DEFAULT_QUOTA_TOKEN_LIMIT_PER_HOUR
     quota_tool_calls_limit_per_hour: int = _DEFAULT_QUOTA_TOOL_CALLS_LIMIT_PER_HOUR
@@ -372,6 +375,9 @@ class AppConfig:
             plugin_require_review=_read_bool(
                 source, "AGENTOS_PLUGIN_REQUIRE_REVIEW", _DEFAULT_PLUGIN_REQUIRE_REVIEW
             ),
+            skill_require_review=_read_bool(
+                source, "AGENTOS_SKILL_REQUIRE_REVIEW", _DEFAULT_SKILL_REQUIRE_REVIEW
+            ),
             quota_token_limit_per_hour=_read_int(
                 source,
                 "AGENTOS_QUOTA_TOKEN_LIMIT_PER_HOUR",
@@ -459,6 +465,7 @@ class AppConfig:
             raise ConfigurationError(
                 "生产环境必须配置 AGENTOS_CONTROL_DATABASE_URL（BYPASSRLS 控制角色）"
             )
+
     @property
     def effective_jwks_url(self) -> str:
         """返回有效的 JWKS URL；未显式配置时从 chat_auth_url 推导。"""

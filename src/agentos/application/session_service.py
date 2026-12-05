@@ -11,6 +11,7 @@ import uuid
 from typing import TYPE_CHECKING, Any
 
 from agentos.application.session_access_policy import resolve_viewer_scope
+from agentos.application.skill_availability import assert_skills_available
 from agentos.application.tool_authorization_service import assert_tools_allowed
 from agentos.domain.errors import ConflictError, NotFoundError
 from agentos.domain.runtime_policy import RuntimePolicyError, parse_runtime_policy
@@ -45,6 +46,9 @@ class SessionApplicationService:
                 user_id=user_id,
                 tool_names=list(config.get("tool_names") or []),
             )
+            await assert_skills_available(
+                uow, tenant_id=tenant_id, skill_names=list(config.get("skill_names") or [])
+            )
             session = Session.create(
                 tenant_id=tenant_id,
                 config=config,
@@ -64,6 +68,10 @@ class SessionApplicationService:
         bad_tool = any(not isinstance(name, str) or not name for name in tools)
         if not isinstance(tools, list) or bad_tool:
             raise ConflictError("config.tool_names 必须是非空字符串列表")
+        skills = config.get("skill_names", [])
+        bad_skill = any(not isinstance(name, str) or not name for name in skills)
+        if not isinstance(skills, list) or bad_skill:
+            raise ConflictError("config.skill_names 必须是非空字符串列表")
         # 写入时就按 Worker 的解析规则校验一遍：非法窗口、比例或未知字段
         # 在这里返回明确的 409，而不是等任务跑起来才变成「执行异常」。
         try:
@@ -105,6 +113,9 @@ class SessionApplicationService:
                 tenant_id=tenant_id,
                 user_id=user_id,
                 tool_names=list(config.get("tool_names") or []),
+            )
+            await assert_skills_available(
+                uow, tenant_id=tenant_id, skill_names=list(config.get("skill_names") or [])
             )
             session = await uow.sessions.get(session_id, tenant_id)
             if session is None:

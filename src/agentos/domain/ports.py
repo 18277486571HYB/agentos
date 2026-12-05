@@ -33,6 +33,7 @@ from agentos.domain.plugin import Plugin, PluginStatus
 from agentos.domain.ports_settings import SettingsRepository
 from agentos.domain.run import AgentRun, AgentStep
 from agentos.domain.session import Session, SessionViewerScope
+from agentos.domain.skill import Skill, SkillResource, SkillStatus
 from agentos.domain.task import RecoveryClaim, Task, TaskStatus
 from agentos.domain.tenant import Tenant
 from agentos.domain.tool import Tool, ToolOrigin, ToolStatus
@@ -501,6 +502,59 @@ class PluginRepository(Protocol):
 
 
 @runtime_checkable
+class SkillRepository(Protocol):
+    """Skill 持久化端口。
+
+    读取范围：本租户 + 平台 ``__platform__``（RLS 策略已按此配置，
+    仓储层 SQL 的 ``tenant_id IN ($1, '__platform__')`` 与之一致）。
+    """
+
+    async def get(self, skill_id: uuid.UUID, tenant_id: str) -> Skill | None:
+        """按 ID 查询 Skill；不存在或不属于该租户（含平台）时返回 None。"""
+        ...
+
+    async def get_by_name_version(self, name: str, version: str, tenant_id: str) -> Skill | None:
+        """按 name + version 查询；用于上传去重与平台传播时对齐 id。"""
+        ...
+
+    async def save(self, skill: Skill) -> None:
+        """新增或更新 Skill（幂等，按 id upsert）。"""
+        ...
+
+    async def list_by_tenant(
+        self,
+        tenant_id: str,
+        *,
+        status: SkillStatus | None = None,
+        names: list[str] | None = None,
+    ) -> list[Skill]:
+        """列出租户下（含平台）的 Skill，可按状态与名称集合过滤。"""
+        ...
+
+    async def get_resource(
+        self,
+        *,
+        skill_id: uuid.UUID,
+        path: str,
+        tenant_id: str,
+    ) -> SkillResource | None:
+        """读取 Skill 的单个资源文件；不存在时返回 None。"""
+        ...
+
+    async def list_resources(self, *, skill_id: uuid.UUID, tenant_id: str) -> list[SkillResource]:
+        """列出 Skill 的全部资源文件（管理端资源清单）。"""
+        ...
+
+    async def save_resource(self, resource: SkillResource) -> None:
+        """新增或更新资源文件（幂等，按 id upsert）。"""
+        ...
+
+    async def delete_resources(self, *, skill_id: uuid.UUID, tenant_id: str) -> None:
+        """删除 Skill 的全部资源（重传同版本时先清后写）。"""
+        ...
+
+
+@runtime_checkable
 class AuthorizationSnapshotRepository(Protocol):
     """本地授权快照的查询与原子替换端口。"""
 
@@ -682,9 +736,7 @@ class ToolAuthorizationRepository(Protocol):
         """返回某工具限定的部门集合；空列表表示不限定部门。"""
         ...
 
-    async def replace_dept_scope(
-        self, tenant_id: str, name: str, dept_ids: list[str]
-    ) -> None:
+    async def replace_dept_scope(self, tenant_id: str, name: str, dept_ids: list[str]) -> None:
         """整体替换某工具的部门范围；传空列表表示取消限定。"""
         ...
 
@@ -692,9 +744,7 @@ class ToolAuthorizationRepository(Protocol):
         """返回某工具限定的角色编码；空列表表示不限定角色。"""
         ...
 
-    async def replace_role_scope(
-        self, tenant_id: str, name: str, role_codes: list[str]
-    ) -> None:
+    async def replace_role_scope(self, tenant_id: str, name: str, role_codes: list[str]) -> None:
         """整体替换某工具的角色范围；传空列表表示取消限定。"""
         ...
 
@@ -761,6 +811,7 @@ class UnitOfWork(Protocol):
     tool_auth: ToolAuthorizationRepository
     authorization_snapshot: AuthorizationSnapshotRepository
     plugins: PluginRepository
+    skills: SkillRepository
     settings: SettingsRepository
     outbox: OutboxPort
     admin_queries: AdminQueryRepository

@@ -55,6 +55,7 @@ from agentos.interface.routes import plugins as plugins_router
 from agentos.interface.routes import runs as runs_router
 from agentos.interface.routes import sessions as sessions_router
 from agentos.interface.routes import settings as settings_router
+from agentos.interface.routes import skills as skills_router
 from agentos.security.ports import (
     AuthenticationError,
     AuthorizationError,
@@ -309,6 +310,14 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             pool_manager=tenant_pools,
         )
 
+        # 平台 Skill 向租户库传播：与插件同一问题（可见性 SQL 只在单库内成立）。
+        from agentos.bootstrap.platform_skill_sync import PlatformSkillSync
+
+        platform_skill_sync = PlatformSkillSync(
+            source_uow_factory=typed_uow_factory,
+            pool_manager=tenant_pools,
+        )
+
         (
             context_retriever,
             context_compressor,
@@ -337,6 +346,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             context_compressor=context_compressor,
             context_engine_factory=_context_engine_factory,
             plugin_sync=platform_plugin_sync,
+            skill_sync=platform_skill_sync,
             usage_service=UsageQueryService(uow_factory=typed_uow_factory),
         )
         LOGGER.info(
@@ -500,6 +510,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                     LOGGER.exception("租户库内置插件引导失败（跳过，下轮启动重试）")
             # 内置插件之后，把管理员上传的平台插件也补进各租户库。
             await platform_plugin_sync.sync_all()
+            # 平台 Skill 同样要在启动时补进各租户库（Session 校验与
+            # skills.search 都在租户库内查）。
+            await platform_skill_sync.sync_all()
 
         # 租户管理（控制面）：tenants 注册表在控制库（未单独配置控制 DSN 时
         # 即主库），UoW 必须固定控制池，不能用按租户头路由的默认
@@ -544,6 +557,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 TenantBuiltinBootstrap(
                     tenant_pools,
                     platform_plugin_sync=platform_plugin_sync,
+                    platform_skill_sync=platform_skill_sync,
                 )
                 if provisioner is not None
                 else None
@@ -684,6 +698,7 @@ def create_app(
     app.include_router(sessions_router.router)
     app.include_router(artifacts_router.router)
     app.include_router(plugins_router.router)
+    app.include_router(skills_router.router)
     from agentos.interface.routes import tools as tools_router
 
     app.include_router(tools_router.router)

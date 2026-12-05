@@ -29,6 +29,10 @@ class _PlatformPluginSyncPort(Protocol):
     async def sync_to(self, tenant_id: str) -> None: ...
 
 
+class _PlatformSkillSyncPort(Protocol):
+    async def sync_to(self, tenant_id: str) -> None: ...
+
+
 class TenantBuiltinBootstrap:
     """实现 TenantBootstrapPort:按租户取库并幂等预装内置数据。"""
 
@@ -36,9 +40,11 @@ class TenantBuiltinBootstrap:
         self,
         pool_manager: _PoolManagerPort,
         platform_plugin_sync: _PlatformPluginSyncPort | None = None,
+        platform_skill_sync: _PlatformSkillSyncPort | None = None,
     ) -> None:
         self._pool_manager = pool_manager
         self._platform_plugin_sync = platform_plugin_sync
+        self._platform_skill_sync = platform_skill_sync
 
     async def bootstrap(self, tenant_id: str) -> None:
         pool = await self._pool_manager.pool_for(tenant_id)
@@ -53,4 +59,7 @@ class TenantBuiltinBootstrap:
         # 的会话看不到这些工具，必须等 API 重启。
         if self._platform_plugin_sync is not None:
             await self._platform_plugin_sync.sync_to(tenant_id)
+        # 平台 Skill 同理：Session 配置校验与 skills.search 都在租户库查。
+        if self._platform_skill_sync is not None:
+            await self._platform_skill_sync.sync_to(tenant_id)
         LOGGER.info("租户库内置数据已引导：%s", tenant_id)

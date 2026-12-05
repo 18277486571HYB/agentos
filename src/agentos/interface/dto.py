@@ -32,6 +32,7 @@ class _BaseDTO(BaseModel):
 MAX_INSTRUCTIONS_CHARS = 32_000
 MAX_SESSION_TITLE_CHARS = 200
 MAX_SESSION_TOOL_NAMES = 128
+MAX_SESSION_SKILL_NAMES = 32
 
 
 # ---------------------------------------------------------------------------
@@ -186,6 +187,11 @@ class CreateSessionRequest(_BaseDTO):
         max_length=MAX_SESSION_TOOL_NAMES,
         description="本次会话允许使用的工具名称",
     )
+    skill_names: list[str] = Field(
+        default_factory=list,
+        max_length=MAX_SESSION_SKILL_NAMES,
+        description="本次会话可发现与加载的 Skill 名称；缺省为空（不启用 Skill）",
+    )
     runtime_policy: dict[str, Any] = Field(
         default_factory=dict, description="运行限制，例如 max_steps"
     )
@@ -211,6 +217,11 @@ class UpdateSessionConfigRequest(_BaseDTO):
         default_factory=list,
         max_length=MAX_SESSION_TOOL_NAMES,
         description="本次会话允许使用的工具名称",
+    )
+    skill_names: list[str] = Field(
+        default_factory=list,
+        max_length=MAX_SESSION_SKILL_NAMES,
+        description="本次会话可发现与加载的 Skill 名称；缺省为空（不启用 Skill）",
     )
     runtime_policy: dict[str, Any] = Field(
         default_factory=dict, description="运行限制，例如 max_steps"

@@ -391,6 +391,9 @@ CREATE TABLE IF NOT EXISTS skills (
     version      VARCHAR(64)  NOT NULL DEFAULT '1.0.0',
     status       VARCHAR(32)  NOT NULL DEFAULT 'draft',
     metadata     JSONB        NOT NULL DEFAULT '{}',
+    content_hash VARCHAR(128) NOT NULL DEFAULT '',
+    source       VARCHAR(32)  NOT NULL DEFAULT 'upload',
+    created_by   VARCHAR(256),
     created_at   TIMESTAMPTZ  NOT NULL,
     updated_at   TIMESTAMPTZ  NOT NULL,
     UNIQUE (tenant_id, name, version)
@@ -398,6 +401,24 @@ CREATE TABLE IF NOT EXISTS skills (
 
 CREATE INDEX IF NOT EXISTS idx_skills_tenant_status
     ON skills (tenant_id, status);
+
+-- ── skill_resources ──────────────────────────────────────────────────────────
+-- Skill 的附属文本资源（references / assets）。正文在 skills.instructions，
+-- 资源按 (skill_id, path) 引用；迁移见 0024_skill_management.sql。
+CREATE TABLE IF NOT EXISTS skill_resources (
+    id           UUID         PRIMARY KEY,
+    skill_id     UUID         NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
+    tenant_id    VARCHAR(128) NOT NULL,
+    path         TEXT         NOT NULL,
+    content      TEXT         NOT NULL,
+    content_hash VARCHAR(128) NOT NULL,
+    created_at   TIMESTAMPTZ  NOT NULL,
+    UNIQUE (skill_id, path)
+);
+
+CREATE INDEX IF NOT EXISTS idx_skill_resources_tenant
+    ON skill_resources (tenant_id, skill_id);
+
 
 -- ── agent_settings ───────────────────────────────────────────────────────────
 -- 平台可变设置：tenant_id='*' 为全局默认，真实租户行为覆盖；version 供乐观并发。
@@ -462,6 +483,7 @@ ALTER TABLE tool_tenant_overrides ENABLE ROW LEVEL SECURITY;
 ALTER TABLE os_tool_grant_audit ENABLE ROW LEVEL SECURITY;
 ALTER TABLE plugins             ENABLE ROW LEVEL SECURITY;
 ALTER TABLE skills              ENABLE ROW LEVEL SECURITY;
+ALTER TABLE skill_resources     ENABLE ROW LEVEL SECURITY;
 ALTER TABLE agent_settings      ENABLE ROW LEVEL SECURITY;
 ALTER TABLE agent_settings_audit ENABLE ROW LEVEL SECURITY;
 
@@ -492,7 +514,7 @@ DO $$
 DECLARE
     t TEXT;
 BEGIN
-    FOREACH t IN ARRAY ARRAY['tool_registry','plugins','skills']
+    FOREACH t IN ARRAY ARRAY['tool_registry','plugins','skills','skill_resources']
     LOOP
         EXECUTE format('DROP POLICY IF EXISTS tenant_isolation ON %I', t);
         EXECUTE format(
