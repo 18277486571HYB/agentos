@@ -237,8 +237,12 @@ class ExecutionHandler:
         fencing_token: int,
         cancel_event: asyncio.Event,
     ) -> None:
-        """后台续租 + 心跳；失败（含过期）立即置位 cancel_event 并退出。"""
-        del tenant_id
+        """后台续租 + 心跳；失败（含过期）立即置位 cancel_event 并退出。
+
+        续租（租约表）与心跳（executions.heartbeat_at，Recovery 扫描依据）
+        是两个独立写入；心跳失败只记日志不停止执行（Recovery 按心跳过期
+        判定，短暂失败下轮补上）。
+        """
         while not cancel_event.is_set():
             try:
                 await asyncio.wait_for(cancel_event.wait(), timeout=_RENEW_INTERVAL_SECONDS)
@@ -264,6 +268,17 @@ class ExecutionHandler:
             except Exception:
                 LOGGER.warning(
                     "Execution 续租异常，下次重试",
+                    extra={"execution_id": str(execution_id)},
+                    exc_info=True,
+                )
+            try:
+                uow = self._uow_factory()
+                async with uow as u:
+                    await u.executions.heartbeat(execution_id, tenant_id)
+                await u.commit()
+            except Exception:
+                LOGGER.warning(
+                    "Execution 心跳更新失败，下轮补上",
                     extra={"execution_id": str(execution_id)},
                     exc_info=True,
                 )
