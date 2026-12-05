@@ -35,7 +35,11 @@ class SkillSyncMessage:
 
     @property
     def idempotency_key(self) -> str:
-        """同租户同 Skill 同版本的同类操作天然幂等：只保留一条消息。"""
+        """同租户同 Skill 同版本的同类操作天然幂等：只保留一条消息。
+
+        ``created_at`` 参与相等性比较但不参与幂等判定——outbox 的
+        ON CONFLICT 只看键本身。
+        """
         return (
             f"skill-sync:{self.tenant_id}:{self.target_tenant_id}:"
             f"{self.skill_name}:{self.version}:{self.operation}"
