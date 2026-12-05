@@ -157,3 +157,103 @@ class TaskMessage:
             retry_policy=RetryPolicy(obj.get("retry_policy", RetryPolicy.RETRYABLE)),
             created_at=datetime.fromisoformat(obj["created_at"]),
         )
+
+
+class ExecutionAction(StrEnum):
+    """Execution 消息动作类型。消费方对未知类型应采用 skip 策略，不得抛硬错误。"""
+
+    EXECUTE_EXECUTION = "execute_execution"  # 触发 Execution Worker 领取并执行
+    CANCEL_EXECUTION = "cancel_execution"  # 请求取消正在执行的 Execution
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionMessage:
+    """Execution 消息信封：调度执行与取消请求。
+
+    schema_version 独立于 TaskMessage；消息只传标识，不携带工具结果
+    （结果落 executions.result / result_ref，Agent 恢复时从数据库读取）。
+    """
+
+    message_id: str  # 消息唯一 ID（UUID 字符串）
+    tenant_id: str  # 所属租户
+    execution_id: str  # 关联的 Execution UUID
+    task_id: str  # 关联的 Task UUID（取消传播与恢复定位用）
+    action: ExecutionAction
+    payload: dict[str, Any]  # 业务字段（attempt / reason 等）
+    idempotency_key: str  # 幂等键，同一业务动作生成同一键
+    schema_version: int = 1  # 信封格式版本
+    retry_policy: RetryPolicy = RetryPolicy.RETRYABLE
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+    @classmethod
+    def for_execute(
+        cls,
+        *,
+        tenant_id: str,
+        execution_id: str,
+        task_id: str,
+        attempt: int,
+    ) -> ExecutionMessage:
+        """构造执行消息；幂等键带 attempt——恢复重排队不撞 Outbox 全局唯一键。"""
+        return cls(
+            message_id=str(uuid.uuid4()),
+            tenant_id=tenant_id,
+            execution_id=execution_id,
+            task_id=task_id,
+            action=ExecutionAction.EXECUTE_EXECUTION,
+            payload={"attempt": attempt},
+            idempotency_key=f"execution:execute:{execution_id}:{attempt}",
+        )
+
+    @classmethod
+    def for_cancel(cls, *, tenant_id: str, execution_id: str, task_id: str) -> ExecutionMessage:
+        """构造取消消息；幂等键按执行 ID，重复投递天然收敛。"""
+        return cls(
+            message_id=str(uuid.uuid4()),
+            tenant_id=tenant_id,
+            execution_id=execution_id,
+            task_id=task_id,
+            action=ExecutionAction.CANCEL_EXECUTION,
+            payload={},
+            idempotency_key=f"execution:cancel:{execution_id}",
+        )
+
+    def to_bytes(self) -> bytes:
+        """序列化为 JSON bytes，用于写入 Queue 或 Outbox。"""
+        return json.dumps(
+            {
+                "message_id": self.message_id,
+                "tenant_id": self.tenant_id,
+                "execution_id": self.execution_id,
+                "task_id": self.task_id,
+                "action": self.action,
+                "payload": self.payload,
+                "idempotency_key": self.idempotency_key,
+                "schema_version": self.schema_version,
+                "retry_policy": self.retry_policy,
+                "created_at": self.created_at.isoformat(),
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+
+    @classmethod
+    def from_bytes(cls, data: bytes) -> ExecutionMessage:
+        """从 JSON bytes 反序列化；未知字段静默忽略，schema_version 不兼容时抛 ValueError。"""
+        obj: dict[str, Any] = json.loads(data.decode("utf-8"))
+        version = int(obj.get("schema_version", 1))
+        if version > 1:
+            raise ValueError(
+                f"ExecutionMessage schema_version={version} 超出支持的最高版本 1，请升级消费方版本"
+            )
+        return cls(
+            message_id=obj["message_id"],
+            tenant_id=obj["tenant_id"],
+            execution_id=obj["execution_id"],
+            task_id=obj["task_id"],
+            action=ExecutionAction(obj["action"]),
+            payload=obj.get("payload", {}),
+            idempotency_key=obj["idempotency_key"],
+            schema_version=version,
+            retry_policy=RetryPolicy(obj.get("retry_policy", RetryPolicy.RETRYABLE)),
+            created_at=datetime.fromisoformat(obj["created_at"]),
+        )

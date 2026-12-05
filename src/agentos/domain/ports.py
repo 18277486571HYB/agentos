@@ -815,6 +815,19 @@ class ExecutionRepository(Protocol):
     async def save_status(self, execution: Execution) -> bool:
         """按预期状态 CAS 更新执行记录（inline 同步路径，无 lease 校验）。
 
+        WHERE id AND status = execution.status 迁移前的预期状态；
+        未命中返回 False。
+        """
+        ...
+
+    async def save_status_cas(
+        self,
+        execution: Execution,
+        *,
+        expected_status: ExecutionStatus,
+    ) -> bool:
+        """带显式预期状态的 CAS 更新（inline 同步路径）。
+
         WHERE id AND status = expected_status；未命中返回 False。
         """
         ...
