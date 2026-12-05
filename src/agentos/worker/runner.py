@@ -344,6 +344,65 @@ async def run_worker(config: AppConfig) -> None:
             routing_key=INDEX_ROUTING_KEY,
         )
 
+        # Execution Worker 装配：独立队列消费 Execution 调度消息（阶段二最小闭环）。
+        # all/execution 角色启动；其余角色跳过（进程只承担自己角色的职责）。
+        execution_consumer: RabbitMQConsumer | None = None
+        if config.worker_role in ("all", "execution"):
+            from agentos.application.execution_backends.inline import (
+                InlineExecutionBackend,
+                ThreadExecutionBackend,
+            )
+            from agentos.infrastructure.tools.offload import run_blocking
+            from agentos.worker.execution_handler import ExecutionHandler
+            from agentos.worker.execution_lease import ExecutionLeaseRepository
+            from agentos.worker.message import ExecutionMessage
+
+            execution_lease_repo = ExecutionLeaseRepository(tenant_pools.pool_for_current)
+
+            def _tool_call_provider(execution: Any) -> Any:
+                # 第一阶段：Execution 不持久化调用参数，args 从提交方
+                # （阶段三 Loop）写入 executions.progress 前由 provider 兜底为空。
+                from agentos.domain.loop import ToolCall
+
+                return ToolCall(
+                    id=execution.tool_call_id,
+                    tool_name=execution.tool_name,
+                )
+
+            inline_backend = InlineExecutionBackend(
+                endpoint_executor=tool_executor,
+                tool_call_provider=_tool_call_provider,
+                timeout_seconds=30.0,
+            )
+
+            def _blocking_fn_provider(execution: Any) -> Any:
+                raise RuntimeError(
+                    f"工具 {execution.tool_name} 声明 thread 执行模式，"
+                    "但第一阶段尚未实现同步工具的执行器对接"
+                )
+
+            thread_backend = ThreadExecutionBackend(
+                blocking_fn_provider=_blocking_fn_provider,
+                runner=run_blocking,
+                timeout_seconds=30.0,
+            )
+            execution_handler = ExecutionHandler(
+                worker_id=worker_id,
+                uow_factory=typed_uow_factory,
+                lease_repo=execution_lease_repo,
+                inline_backend=inline_backend,
+                thread_backend=thread_backend,
+            )
+            execution_consumer = RabbitMQConsumer(
+                url=config.rabbitmq_url,
+                handler=execution_handler,
+                exchange_name=config.rabbitmq_exchange,
+                queue_name="agentos.executions.v1",
+                routing_key="agentos.executions",
+                concurrency=config.execution_concurrency,
+                message_decoder=ExecutionMessage.from_bytes,
+            )
+
         background_tasks.extend(
             [
                 asyncio.create_task(outbox_relay.run_forever(), name="outbox-relay"),
@@ -352,6 +411,10 @@ async def run_worker(config: AppConfig) -> None:
                 asyncio.create_task(task_consumer.run_forever(), name="task-consumer"),
             ]
         )
+        if execution_consumer is not None:
+            background_tasks.append(
+                asyncio.create_task(execution_consumer.run_forever(), name="execution-consumer")
+            )
         if cost_reconciler is not None:
             background_tasks.append(
                 asyncio.create_task(cost_reconciler.run_forever(), name="cost-reconciler")
