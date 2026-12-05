@@ -3,7 +3,8 @@
 -- 参数：$1=name[], $2=tenant_id
 SELECT DISTINCT ON (t.name) t.id, t.tenant_id, t.name, t.display_name, t.description,
        t.version, t.status, t.risk_level, t.origin, t.input_schema, t.output_schema,
-       t.schema_version, t.runtime_endpoint, t.metadata, t.created_at, t.updated_at
+       t.schema_version, t.runtime_endpoint, t.metadata, t.execution_policy,
+       t.execution_mode, t.timeout_seconds, t.created_at, t.updated_at
 FROM tool_registry t
 WHERE t.name = ANY($1)
   AND t.tenant_id IN ($2, '__platform__')

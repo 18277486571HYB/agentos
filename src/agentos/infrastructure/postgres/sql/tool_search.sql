@@ -18,7 +18,8 @@ WITH latest AS (
            t.id, t.tenant_id, t.name, t.display_name, t.description,
            t.version, t.status, t.risk_level, t.origin,
            t.input_schema, t.output_schema, t.schema_version,
-           t.runtime_endpoint, t.metadata, t.created_at, t.updated_at,
+           t.runtime_endpoint, t.metadata, t.execution_policy,
+       t.execution_mode, t.timeout_seconds, t.created_at, t.updated_at,
            to_tsvector('simple',
                translate(t.name, '.-_', '   ') || ' '
                || translate(t.display_name, '.-_', '   ') || ' '

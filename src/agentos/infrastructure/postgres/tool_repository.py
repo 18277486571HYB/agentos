@@ -95,6 +95,9 @@ def _row_to_tool(row: asyncpg.Record) -> Tool:
         created_at=_as_utc(row["created_at"]),
         updated_at=_as_utc(row["updated_at"]),
         origin=ToolOrigin(str(row["origin"])),
+        execution_policy=str(row.get("execution_policy") or "inline"),
+        execution_mode=str(row.get("execution_mode") or "async"),
+        timeout_seconds=row.get("timeout_seconds"),
     )
 
 
