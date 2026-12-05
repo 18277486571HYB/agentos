@@ -77,6 +77,14 @@ class Tool:
     origin: ToolOrigin = ToolOrigin.EXTERNAL
     # 可见范围：INTERNAL 的工具只有被显式授权的用户才能看到并调用。
     # 默认 PUBLIC，保证存量工具升级后行为不变。
+    # 执行策略（0025）：inline=提交事务内同步执行；durable=独立 Execution
+    # 生命周期（排队/租约/恢复）。默认 inline，存量工具行为不变。
+    execution_policy: str = "inline"
+    # 执行模式：async（异步 I/O）/ thread（同步阻塞，不可硬终止）/
+    # process（预留）/ remote（预留，第三方异步任务）。
+    execution_mode: str = "async"
+    # 单次执行超时；None 回落 LoopConfig.tool_timeout_seconds。
+    timeout_seconds: int | None = None
 
     @classmethod
     def create(

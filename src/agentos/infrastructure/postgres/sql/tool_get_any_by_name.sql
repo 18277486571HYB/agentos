@@ -4,7 +4,7 @@
 -- 参数：$1=name, $2=tenant_id
 SELECT id, tenant_id, name, display_name, description, version, status,
        risk_level, origin, input_schema, output_schema, schema_version,
-       runtime_endpoint, metadata, created_at, updated_at
+       runtime_endpoint, metadata, execution_policy, execution_mode, timeout_seconds, created_at, updated_at
 FROM tool_registry
 WHERE name = $1
   AND tenant_id = $2
