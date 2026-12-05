@@ -61,16 +61,18 @@ _STEP_TRANSITIONS: dict[StepStatus, frozenset[StepStatus]] = {
 }
 
 # ── Task ──
-# PENDING  → RUNNING / CANCELLED
-# RUNNING  → WAITING / PAUSED / COMPLETED / FAILED / CANCELLED
-# WAITING  → RUNNING / CANCELLED
-# PAUSED   → RUNNING / CANCELLED
-# FAILED   → CANCELLED  （系统归档，非重试）
+# PENDING           → RUNNING / CANCELLED
+# RUNNING           → WAITING / WAITING_EXECUTION / PAUSED / COMPLETED / FAILED / CANCELLED
+# WAITING           → RUNNING / CANCELLED
+# WAITING_EXECUTION → RUNNING / CANCELLED / FAILED
+# PAUSED            → RUNNING / CANCELLED
+# FAILED            → CANCELLED  （系统归档，非重试）
 _TASK_TRANSITIONS: dict[TaskStatus, frozenset[TaskStatus]] = {
     TaskStatus.PENDING: frozenset({TaskStatus.RUNNING, TaskStatus.CANCELLED}),
     TaskStatus.RUNNING: frozenset(
         {
             TaskStatus.WAITING,
+            TaskStatus.WAITING_EXECUTION,
             TaskStatus.PAUSED,
             TaskStatus.COMPLETED,
             TaskStatus.FAILED,
@@ -78,6 +80,9 @@ _TASK_TRANSITIONS: dict[TaskStatus, frozenset[TaskStatus]] = {
         }
     ),
     TaskStatus.WAITING: frozenset({TaskStatus.RUNNING, TaskStatus.CANCELLED}),
+    TaskStatus.WAITING_EXECUTION: frozenset(
+        {TaskStatus.RUNNING, TaskStatus.CANCELLED, TaskStatus.FAILED}
+    ),
     TaskStatus.PAUSED: frozenset({TaskStatus.RUNNING, TaskStatus.CANCELLED}),
     TaskStatus.COMPLETED: frozenset(),
     TaskStatus.FAILED: frozenset({TaskStatus.CANCELLED}),

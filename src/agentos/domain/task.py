@@ -20,19 +20,19 @@ class TaskStatus(StrEnum):
     """Task 生命周期状态。
 
     状态迁移：
-        PENDING   → RUNNING   : Worker 拾取任务开始执行
-        RUNNING   → WAITING   : 需要人工确认或外部输入（Permission 场景）
-        RUNNING   → PAUSED    : 用户主动暂停
-        RUNNING   → COMPLETED : 执行完成
-        RUNNING   → FAILED    : 不可恢复错误
-        WAITING   → RUNNING   : 输入到达/确认通过
-        PAUSED    → RUNNING   : 用户恢复
-        *         → CANCELLED : 用户或系统取消（COMPLETED 除外）
+        PENDING           → RUNNING / CANCELLED
+        RUNNING           → WAITING / WAITING_EXECUTION / PAUSED /
+                            COMPLETED / FAILED / CANCELLED
+        WAITING           → RUNNING / CANCELLED（审批恢复）
+        WAITING_EXECUTION → RUNNING / CANCELLED / FAILED（Execution 完成/失败恢复）
+        PAUSED            → RUNNING / CANCELLED
+        COMPLETED / FAILED / CANCELLED : 终态
     """
 
     PENDING = "pending"  # 等待 Worker 拾取
     RUNNING = "running"  # 正在执行
-    WAITING = "waiting"  # 等待人工确认或外部输入
+    WAITING = "waiting"  # 等待人工确认或外部输入（审批）
+    WAITING_EXECUTION = "waiting_execution"  # 长工具已提交 Execution，等待独立执行完成
     PAUSED = "paused"  # 用户主动暂停
     COMPLETED = "completed"  # 正常完成，终态
     FAILED = "failed"  # 不可恢复失败，终态
@@ -45,7 +45,13 @@ _TERMINAL_TASK_STATUSES: frozenset[TaskStatus] = frozenset(
 
 # 允许取消的非终态状态（COMPLETED 不可取消）
 _CANCELLABLE_STATUSES: frozenset[TaskStatus] = frozenset(
-    {TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.WAITING, TaskStatus.PAUSED}
+    {
+        TaskStatus.PENDING,
+        TaskStatus.RUNNING,
+        TaskStatus.WAITING,
+        TaskStatus.WAITING_EXECUTION,
+        TaskStatus.PAUSED,
+    }
 )
 
 
