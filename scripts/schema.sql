@@ -339,8 +339,10 @@ CREATE INDEX IF NOT EXISTS idx_executions_queued
     WHERE status = 'queued';
 
 -- ── execution_leases（Execution 执行租约，独立于 task_leases）───────────────
+-- Worker 控制面，不加 RLS；tenant_id 用于审计与多库路由定位。
 CREATE TABLE IF NOT EXISTS execution_leases (
     execution_id   UUID         PRIMARY KEY,
+    tenant_id      VARCHAR(128) NOT NULL,
     worker_id      TEXT         NOT NULL,
     fencing_token  BIGINT       NOT NULL DEFAULT 1,
     acquired_at    TIMESTAMPTZ  NOT NULL,
@@ -533,7 +535,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 -- 全表 RLS（行级安全）策略：fail-closed 多租户隔离。
 -- 由 0007 迁移引入；schema.sql 末尾同样包含，保证新库冷启动即带 RLS。
 
--- 20 张含 tenant_id 的业务表启用 RLS。
+-- 19 张含 tenant_id 的业务表启用 RLS。
 ALTER TABLE agent_runs          ENABLE ROW LEVEL SECURITY;
 ALTER TABLE agent_steps         ENABLE ROW LEVEL SECURITY;
 ALTER TABLE sessions            ENABLE ROW LEVEL SECURITY;
@@ -545,7 +547,6 @@ ALTER TABLE usage_records       ENABLE ROW LEVEL SECURITY;
 ALTER TABLE operations          ENABLE ROW LEVEL SECURITY;
 ALTER TABLE outbox              ENABLE ROW LEVEL SECURITY;
 ALTER TABLE executions          ENABLE ROW LEVEL SECURITY;
-ALTER TABLE execution_leases    ENABLE ROW LEVEL SECURITY;
 ALTER TABLE tool_registry       ENABLE ROW LEVEL SECURITY;
 ALTER TABLE tool_tenant_overrides ENABLE ROW LEVEL SECURITY;
 ALTER TABLE os_tool_grant_audit ENABLE ROW LEVEL SECURITY;
@@ -564,7 +565,7 @@ BEGIN
     FOREACH t IN ARRAY ARRAY[
         'agent_runs','agent_steps','sessions','tasks','agent_events',
         'approvals','artifacts','usage_records','operations','outbox',
-        'executions','execution_leases',
+        'executions',
         'agent_settings_audit','tool_tenant_overrides',
         'os_tool_grant_audit'
     ]
@@ -600,8 +601,9 @@ CREATE POLICY tenant_isolation ON agent_settings
     USING (tenant_id = current_setting('app.tenant_id', true) OR tenant_id = '*')
     WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
 
--- tenants（无 tenant_id）不加 RLS。task_leases 是 Worker 控制面（行主键无租户语义）；
--- execution_leases 行含 tenant_id，与业务表同口径加 RLS。
+-- tenants（无 tenant_id）不加 RLS。task_leases / execution_leases 均为 Worker
+-- 控制面（租约操作不走 UoW 事务，不注入 app.tenant_id），不加 RLS；
+-- execution_leases 的 tenant_id 列仅用于审计与多库路由定位。
 
 
 -- ── usage_idempotency_keys（计费幂等锁，不分区）──────────────────────────────

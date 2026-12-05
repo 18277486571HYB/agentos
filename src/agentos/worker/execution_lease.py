@@ -78,18 +78,20 @@ class ExecutionLeaseRepository:
         self,
         *,
         execution_id: uuid.UUID,
+        tenant_id: str,
         worker_id: str,
         ttl_seconds: int = 60,
     ) -> ExecutionLeaseSnapshot:
         """获取租约；已被持有且未超时时抛出 ExecutionLeaseConflictError。
 
-        过期时间由数据库 NOW() 计算。
+        tenant_id 写入租约行（RLS 同口径）；过期时间由数据库 NOW() 计算。
         """
         pool = await self._pool()
         async with pool.acquire() as conn:
             row = await conn.fetchrow(
                 _SQL_LEASE_ACQUIRE,
                 str(execution_id),
+                tenant_id,
                 worker_id,
                 ttl_seconds,
             )
