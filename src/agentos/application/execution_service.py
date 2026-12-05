@@ -220,6 +220,11 @@ class ExecutionService:
         一个事务内建单（QUEUED）+ Operation PENDING，随后独立事务写
         RUNNING→SUCCEEDED 终态 + Operation SUCCESS。执行期间不持有事务
         （防连接占用与行锁长持）。
+
+        双执行防护：submit() 会发布 EXECUTE 调度消息（Outbox 模式），若
+        Execution Worker 在本进程执行完成前抢先消费，工具会跑两遍。因此
+        内联路径建单后立即领取（QUEUED→RUNNING with worker_id='inline'），
+        Worker 侧 claim 的 CAS（expected=QUEUED）必然不命中而跳过。
         """
         execution = await self.submit(request)
         if execution.status != ExecutionStatus.QUEUED:
@@ -228,8 +233,17 @@ class ExecutionService:
 
         async with self._uow as uow:
             running = execution.start(worker_id="inline", fencing_token=0)
-            await uow.executions.save_status_cas(running, expected_status=ExecutionStatus.QUEUED)
+            claimed = await uow.executions.save_status_cas(
+                running, expected_status=ExecutionStatus.QUEUED
+            )
             await uow.commit()
+        if not claimed:
+            # 已被 Execution Worker 抢先领取：不重复执行，返回当前状态。
+            LOGGER.info(
+                "内联快路径建单后已被 Worker 领取，放弃内联执行",
+                extra={"execution_id": str(execution.id)},
+            )
+            return await self.get(tenant_id=request.tenant_id, execution_id=execution.id)
 
         succeeded = running.mark_succeeded(result=result, result_ref=result_ref)
         async with self._uow as uow:

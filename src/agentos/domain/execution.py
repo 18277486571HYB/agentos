@@ -230,10 +230,14 @@ class Execution:
         )
 
     def mark_timed_out(self, *, error: str = "") -> Execution:
-        """执行超时：真实执行超过上限（与排队超时区分）。"""
-        if self.status != ExecutionStatus.RUNNING:
+        """执行超时：真实执行超过上限（与排队超时区分）。
+
+        与状态机一致：RUNNING 与 CANCEL_REQUESTED 均可超时（取消请求已
+        发出但后端检测到执行已超限时，超时事实优先于等待取消确认）。
+        """
+        if self.status not in {ExecutionStatus.RUNNING, ExecutionStatus.CANCEL_REQUESTED}:
             raise InvalidExecutionTransitionError(
-                f"Execution {self.id} 只有 RUNNING 可以超时，当前 {self.status}"
+                f"Execution {self.id} 只有 RUNNING/CANCEL_REQUESTED 可以超时，当前 {self.status}"
             )
         return replace(
             self,
