@@ -11,7 +11,7 @@ import uuid
 from typing import TYPE_CHECKING, Any
 
 from agentos.application.session_access_policy import resolve_viewer_scope
-from agentos.application.skill_availability import assert_skills_available
+from agentos.application.skill_availability import resolve_session_skills
 from agentos.application.tool_authorization_service import assert_tools_allowed
 from agentos.domain.errors import ConflictError, NotFoundError
 from agentos.domain.runtime_policy import RuntimePolicyError, parse_runtime_policy
@@ -46,9 +46,18 @@ class SessionApplicationService:
                 user_id=user_id,
                 tool_names=list(config.get("tool_names") or []),
             )
-            await assert_skills_available(
-                uow, tenant_id=tenant_id, skill_names=list(config.get("skill_names") or [])
-            )
+            # skill_names 在同一事务内解析成版本锚定（name/version/
+            # content_hash）：此后该会话按版本加载，管理员上传新版本不影响
+            # 已锚定会话。config["skills"] 是执行口径，config["skill_names"]
+            # 保留为展示口径。
+            config = {
+                **config,
+                "skills": await resolve_session_skills(
+                    uow,
+                    tenant_id=tenant_id,
+                    skill_names=list(config.get("skill_names") or []),
+                ),
+            }
             session = Session.create(
                 tenant_id=tenant_id,
                 config=config,
@@ -114,9 +123,14 @@ class SessionApplicationService:
                 user_id=user_id,
                 tool_names=list(config.get("tool_names") or []),
             )
-            await assert_skills_available(
-                uow, tenant_id=tenant_id, skill_names=list(config.get("skill_names") or [])
-            )
+            config = {
+                **config,
+                "skills": await resolve_session_skills(
+                    uow,
+                    tenant_id=tenant_id,
+                    skill_names=list(config.get("skill_names") or []),
+                ),
+            }
             session = await uow.sessions.get(session_id, tenant_id)
             if session is None:
                 raise NotFoundError("Session", str(session_id))
