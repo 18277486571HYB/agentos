@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 
 from agentos.domain.approval import Approval, ApprovalAlreadyTerminalError, ApprovalStatus
 from agentos.domain.errors import ConflictError, NotFoundError
+from agentos.domain.event import AgentEvent, EventType
 from agentos.worker.message import TaskMessage
 
 LOGGER = logging.getLogger(__name__)
@@ -73,6 +74,7 @@ class ApprovalApplicationService:
             except ApprovalAlreadyTerminalError as exc:
                 raise ConflictError(str(exc)) from exc
             await uow.approvals.save(decided)
+            await self._append_decided_event(uow, decided)
             await self._publish_resume(uow, tenant_id=tenant_id, task_id=decided.task_id)
             await uow.commit()
         return decided
@@ -94,6 +96,7 @@ class ApprovalApplicationService:
             except ApprovalAlreadyTerminalError:
                 return approval
             await uow.approvals.save(expired)
+            await self._append_decided_event(uow, expired)
             await self._publish_resume(uow, tenant_id=tenant_id, task_id=expired.task_id)
             await uow.commit()
             LOGGER.info(
@@ -111,6 +114,35 @@ class ApprovalApplicationService:
             published = await self._publish_resume(uow, tenant_id=tenant_id, task_id=task_id)
             await uow.commit()
         return published
+
+    async def _append_decided_event(self, uow: UnitOfWork, approval: Approval) -> None:
+        """把决策事实写成事件：前端卡片靠它即时更新，SSE 依赖事件流回放。
+
+        审批事件不进入全文索引（索引器只收用户/模型/工具内容类事件），
+        因此不发布 EventIndexMessage。
+        """
+        session_raw = (approval.metadata or {}).get("session_id")
+        if not session_raw:
+            return
+        try:
+            session_id = uuid.UUID(str(session_raw))
+        except ValueError:
+            return
+        event = AgentEvent.create(
+            tenant_id=approval.tenant_id,
+            session_id=session_id,
+            event_type=EventType.APPROVAL_DECIDED,
+            task_id=approval.task_id,
+            correlation_id=approval.tool_call_id,
+            payload={
+                "approval_id": str(approval.id),
+                "tool_call_id": approval.tool_call_id or "",
+                "decision": approval.status.value,
+                "decided_by": approval.decided_by or "",
+                "reason": approval.decision_reason or "",
+            },
+        )
+        await uow.events.append(event)
 
     async def _publish_resume(
         self,
