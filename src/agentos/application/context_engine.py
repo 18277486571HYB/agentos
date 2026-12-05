@@ -48,7 +48,6 @@ class ContextCompressionResult:
     compressed_to_sequence: int
 
 
-
 def _event_to_message(event: AgentEvent, *, legacy_user: bool = False) -> ModelMessage | None:
     """把一条持久化事件转换成模型能理解的一条消息。
 
@@ -129,9 +128,7 @@ def _with_instructions(
     """按优先级把平台规则和 Session 指令放在历史前面。"""
     prefix: list[ModelMessage] = []
     if platform_instructions.strip():
-        prefix.append(
-            ModelMessage(role=MessageRole.SYSTEM, content=platform_instructions.strip())
-        )
+        prefix.append(ModelMessage(role=MessageRole.SYSTEM, content=platform_instructions.strip()))
     if instructions.strip():
         prefix.append(ModelMessage(role=MessageRole.SYSTEM, content=instructions.strip()))
     return tuple(prefix) + tuple(messages)
@@ -192,11 +189,7 @@ class ContextEngine:
         - ``reserved_tokens``：本次额外挂载但不在事件流中的文本 token 数，
           例如附件说明；它会计入最终输入预算，但不会被重复追加到历史消息中。
         """
-        event_history = (
-            list(events)
-            if events is not None
-            else []
-        )
+        event_history = list(events) if events is not None else []
         messages = await self.build_context(
             session_id=session_id,
             tenant_id=tenant_id,
@@ -205,9 +198,7 @@ class ContextEngine:
             events=event_history,
             current_input=current_input,
         )
-        final_messages = _with_instructions(
-            platform_instructions, instructions, messages
-        )
+        final_messages = _with_instructions(platform_instructions, instructions, messages)
         self._enforce_budget(
             list(final_messages),
             loop_config,
@@ -261,6 +252,11 @@ class ContextEngine:
         all_events.sort(key=lambda event: event.sequence or 0)
         if not all_events:
             return self._fallback_current_input(current_input)
+
+        # 失败任务的工具过程无法配对（任务中止后不会再写 TOOL_RESULT），留在
+        # 历史里会让同会话后续任务的整段消息校验失败；与 compress_context 同一
+        # 口径剔除，只保留各步结论正文。挂起（未终态）任务不受影响。
+        all_events = self._drop_failed_task_steps(all_events)
 
         compaction_event, uncovered_events = self._split_at_last_compaction(all_events)
         # 摘要事件单独注入；最近窗口原文优先保留。其它事件仍可作为语义检索
