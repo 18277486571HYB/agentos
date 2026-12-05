@@ -4,8 +4,8 @@
 -- 任一不匹配则整个 UPDATE 零行命中，旧 Worker 迟到写入被拒。
 -- 参数：$1=id, $2=tenant_id, $3=status, $4=worker_id, $5=error,
 --       $6=result, $7=result_ref, $8=external_ref,
---       $9=started_at, $10=heartbeat_at, $11=finished_at, $12=attempt,
---       $13=expected_status
+--       $9=started_at, $10=heartbeat_at, $11=finished_at,
+--       $12=fencing_token, $13=expected_status
 WITH valid_lease AS (
     SELECT execution_id
     FROM execution_leases
