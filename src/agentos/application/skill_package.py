@@ -165,6 +165,9 @@ def parse_skill_package(data: bytes) -> SkillPackage:
         content_hash=compute_package_hash(
             name=name,
             version=version,
+            display_name=display_name,
+            description=description,
+            tool_names=tool_names,
             instructions=instructions,
             resources=resources,
         ),
@@ -214,15 +217,24 @@ def compute_package_hash(
     *,
     name: str,
     version: str,
+    display_name: str,
+    description: str,
+    tool_names: list[str],
     instructions: str,
     resources: list[tuple[str, str]],
 ) -> str:
-    """按规范化内容计算 SHA-256；同名同版本的包内容一致则摘要一致。"""
+    """按规范化内容计算 SHA-256；同名同版本的包内容一致则摘要一致。
+
+    覆盖完整 manifest（display_name / description / tool_names 在内），
+    改描述或工具推荐也会改变摘要——它是包完整性锚点，不只是正文摘要。
+    """
     digest = hashlib.sha256()
-    digest.update(name.encode("utf-8"))
-    digest.update(b"\x00")
-    digest.update(version.encode("utf-8"))
-    digest.update(b"\x00")
+    for scalar in (name, version, display_name, description):
+        digest.update(scalar.encode("utf-8"))
+        digest.update(b"\x00")
+    for tool_name in tool_names:
+        digest.update(tool_name.encode("utf-8"))
+        digest.update(b"\x00")
     digest.update(instructions.encode("utf-8"))
     for path, content in sorted(resources):
         digest.update(b"\x00")

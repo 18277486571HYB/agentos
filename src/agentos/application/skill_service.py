@@ -23,6 +23,7 @@ from agentos.application.skill_governance import (
     validate_resource_path,
     validate_skill_declaration,
 )
+from agentos.application.skill_package import compute_package_hash
 from agentos.domain.errors import ConflictError, InvalidArgumentError, NotFoundError
 from agentos.domain.skill import Skill, SkillResource, SkillStatus, SkillStatusError
 
@@ -80,6 +81,19 @@ class SkillService:
             raise InvalidArgumentError("SKILL.md 正文超出长度上限")
         if len(description) > MAX_SKILL_DESCRIPTION_CHARS:
             raise InvalidArgumentError("description 超出长度上限")
+
+        # manifest 直传路径此前不计算包 hash（默认空字符串）；统一两条上传
+        # 路径的口径：调用方未显式传 hash 时按完整 manifest 规范化计算。
+        if not content_hash:
+            content_hash = compute_package_hash(
+                name=name,
+                version=version,
+                display_name=display_name,
+                description=description,
+                tool_names=tool_names or [],
+                instructions=instructions,
+                resources=resources or [],
+            )
 
         skill = Skill.create(
             tenant_id=tenant_id,
