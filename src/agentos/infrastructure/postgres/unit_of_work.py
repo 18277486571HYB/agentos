@@ -27,6 +27,7 @@ from agentos.infrastructure.postgres.authorization_snapshot_repository import (
     PostgresAuthorizationSnapshotRepository,
 )
 from agentos.infrastructure.postgres.event_store import PostgresAgentEventStore
+from agentos.infrastructure.postgres.execution_repository import PostgresExecutionRepository
 from agentos.infrastructure.postgres.operation_repository import PostgresOperationRepository
 from agentos.infrastructure.postgres.outbox_repository import PostgresOutboxRepository
 from agentos.infrastructure.postgres.plugin_repository import PostgresPluginRepository
@@ -46,6 +47,9 @@ from agentos.infrastructure.postgres.usage_repository import PostgresUsageReposi
 _SQL_LEASE_LOCK = (Path(__file__).parent / "sql" / "lease_lock_current.sql").read_text(
     encoding="utf-8"
 )
+_SQL_EXECUTION_LEASE_LOCK = (
+    Path(__file__).parent / "sql" / "execution_lease_lock_current.sql"
+).read_text(encoding="utf-8")
 
 
 class PostgresUnitOfWork:
@@ -70,6 +74,7 @@ class PostgresUnitOfWork:
         self.artifacts: PostgresArtifactRepository
         self.usage: PostgresUsageRepository
         self.operations: PostgresOperationRepository
+        self.executions: PostgresExecutionRepository
         self.outbox: PostgresOutboxRepository
         self.tools: PostgresToolRepository
         self.tool_auth: PostgresToolAuthorizationRepository
@@ -97,6 +102,7 @@ class PostgresUnitOfWork:
         self.artifacts = PostgresArtifactRepository(self._conn)
         self.usage = PostgresUsageRepository(self._conn)
         self.operations = PostgresOperationRepository(self._conn)
+        self.executions = PostgresExecutionRepository(self._conn)
         self.outbox = PostgresOutboxRepository(self._conn)
         self.tools = PostgresToolRepository(self._conn)
         self.tool_auth = PostgresToolAuthorizationRepository(self._conn)
@@ -121,6 +127,25 @@ class PostgresUnitOfWork:
         row = await self._conn.fetchrow(
             _SQL_LEASE_LOCK,
             str(task_id),
+            worker_id,
+            fencing_token,
+        )
+        return row is not None
+
+    async def lock_execution_lease(
+        self,
+        *,
+        execution_id: uuid.UUID,
+        worker_id: str,
+        fencing_token: int,
+    ) -> bool:
+        """在当前事务中锁住有效 Execution lease 行，阻止接管直到事务结束。
+
+        有效期由 SQL 内的 NOW() 判定，Worker 不传本地时钟。
+        """
+        row = await self._conn.fetchrow(
+            _SQL_EXECUTION_LEASE_LOCK,
+            str(execution_id),
             worker_id,
             fencing_token,
         )
