@@ -32,6 +32,7 @@ _SQL_UPDATE_STATUS = _load("execution_update_status.sql")
 _SQL_UPDATE_STATUS_FENCED = _load("execution_update_status_fenced.sql")
 _SQL_CLAIM_QUEUED = _load("execution_claim_queued.sql")
 _SQL_REQUEUE_STALE = _load("execution_requeue_stale.sql")
+_SQL_REQUEUE_BY_ID = _load("execution_requeue_by_id.sql")
 _SQL_LIST_BY_TASK = _load("execution_list_by_task.sql")
 _SQL_LIST_PENDING_BY_TASK = _load("execution_list_pending_by_task.sql")
 _SQL_LIST_STALE_RUNNING = _load("execution_list_stale_running.sql")
@@ -233,6 +234,19 @@ class PostgresExecutionRepository:
     async def requeue_stale(self, *, limit: int) -> list[Execution]:
         rows = await self._conn.fetch(_SQL_REQUEUE_STALE, limit)
         return [_row_to_execution(row) for row in rows]
+
+    async def requeue_by_id(self, *, execution_id: uuid.UUID, tenant_id: str) -> Execution | None:
+        """按精确 id 原子重排队一条过期执行；未命中（已被处理/attempt 用尽）返回 None。
+
+        SQL 侧同时校验 RUNNING、attempt 上限与 lease 过期；attempt 由 SQL 递增。
+        """
+        row = await self._conn.fetchrow(
+            _SQL_REQUEUE_BY_ID,
+            str(execution_id),
+            tenant_id,
+            datetime.now(UTC),
+        )
+        return _row_to_execution(row) if row else None
 
     async def list_by_task(self, tenant_id: str, task_id: uuid.UUID) -> list[Execution]:
         rows = await self._conn.fetch(_SQL_LIST_BY_TASK, tenant_id, str(task_id))

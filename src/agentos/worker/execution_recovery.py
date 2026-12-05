@@ -111,7 +111,13 @@ class ExecutionRecoveryScanner:
             await self._recover_one(execution)
 
     async def _recover_one(self, execution: Any) -> None:
-        """按执行模式恢复单条过期 Execution。"""
+        """按执行模式恢复单条过期 Execution。
+
+        重排队与消息发布在同一事务：requeue SQL 领取目标行（按 execution_id
+        精确定位，FOR UPDATE SKIP LOCKED），未命中说明已被其他扫描器处理；
+        命中即发布执行消息——重排队与调度原子生效，不会出现「已重置 QUEUED
+        却无人发布消息」的卡死行。
+        """
         if execution.mode not in _RETRYABLE_MODES:
             # 预留模式 / 远端任务：副作用可能已发出，禁止自动重排队。
             LOGGER.warning(
@@ -125,33 +131,47 @@ class ExecutionRecoveryScanner:
             return
         if execution.attempt >= execution.max_attempts:
             # 重试次数用尽：明确失败，等待 Agent 侧恢复时读到 FAILED 反馈模型。
+            # 失败终态同样发完成通知，驱动挂起的 Task 恢复。
             uow = self._uow_factory()
             async with uow as u:
-                await u.executions.save_status_cas(
+                if await u.executions.save_status_cas(
                     execution.mark_failed(error="执行重试次数已用尽"),
                     expected_status=ExecutionStatus.RUNNING,
-                )
-                await u.commit()
+                ):
+                    message = ExecutionMessage.for_completed(
+                        tenant_id=execution.tenant_id,
+                        execution_id=str(execution.id),
+                        task_id=str(execution.task_id),
+                        attempt=execution.attempt,
+                    )
+                    await u.outbox.publish(
+                        topic="agentos.execution.completed",
+                        payload=message.to_bytes(),
+                        idempotency_key=message.idempotency_key,
+                        tenant_id=execution.tenant_id,
+                    )
+                    await u.commit()
             LOGGER.warning(
                 "Execution 重试次数已用尽，标记 FAILED",
                 extra={"execution_id": str(execution.id), "attempt": execution.attempt},
             )
             return
 
-        # 原子重排队（requeue_stale 的 SQL 已含 lease 过期判定 + SKIP LOCKED，
-        # 并发扫描器不会重复领取）；领取成功后重投执行消息（幂等键带新 attempt）。
+        # 原子重排队 + 同事务发布执行消息（幂等键带新 attempt）。
         uow = self._uow_factory()
         async with uow as u:
-            requeued = await u.executions.requeue_stale(limit=1)
-            matched = any(item.id == execution.id for item in requeued)
-            if not matched:
-                # 已被其他扫描器/Worker 处理。
+            requeued = await u.executions.requeue_by_id(
+                execution_id=execution.id, tenant_id=execution.tenant_id
+            )
+            if requeued is None:
+                # 已被其他扫描器/Worker 处理（或 attempt 已在 SQL 侧耗尽）。
                 return
+            new_attempt = requeued.attempt
             message = ExecutionMessage.for_execute(
                 tenant_id=execution.tenant_id,
                 execution_id=str(execution.id),
                 task_id=str(execution.task_id),
-                attempt=execution.attempt + 1,
+                attempt=new_attempt,
             )
             await u.outbox.publish(
                 topic="agentos.executions",
@@ -162,6 +182,6 @@ class ExecutionRecoveryScanner:
             await u.commit()
         LOGGER.info(
             "过期 Execution 已重排队（attempt=%d）",
-            execution.attempt + 1,
+            new_attempt,
             extra={"execution_id": str(execution.id)},
         )
