@@ -47,6 +47,7 @@ class ErrorCode(StrEnum):
     ALREADY_EXISTS = "already_exists"
     ALREADY_TERMINAL = "already_terminal"
     OPTIMISTIC_LOCK_FAILURE = "optimistic_lock_failure"
+    EXECUTION_LEASE_LOST = "execution_lease_lost"
 
     # 未找到
     NOT_FOUND = "not_found"
@@ -207,6 +208,21 @@ class OptimisticLockError(AgentOSError):
         )
         self.resource_type = resource_type
         self.resource_id = resource_id
+
+
+class ExecutionLeaseLostError(AgentOSError):
+    """执行权已丢失（租约过期或被接管），当前写入者必须立即停止。
+
+    与乐观锁失败不同：这是终态，不可重试；重试由 RecoveryScanner
+    在更高层承担。
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(
+            message,
+            code=ErrorCode.EXECUTION_LEASE_LOST,
+            retryable=False,
+        )
 
 
 # ──────────────────────────────────────────────

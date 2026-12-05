@@ -19,7 +19,7 @@ import uuid
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from agentos.domain.errors import ContextCompressionError
+from agentos.domain.errors import ContextCompressionError, ExecutionLeaseLostError
 from agentos.domain.event import AgentEvent, EventType
 from agentos.domain.inline_attachment import InlineAttachment
 from agentos.domain.runtime_policy import RuntimePolicyError
@@ -316,8 +316,9 @@ class TaskHandler:
                 )
                 await u2.commit()
 
-        except LeaseExpiredError:
-            # 续租失败，租约已被接管，立即停止执行
+        except ExecutionLeaseLostError:
+            # 执行权已丢失（续租失败或事务内 fencing 校验失败），租约已被接管，
+            # 立即停止执行；消息正常确认，恢复由 RecoveryScanner 承担。
             LOGGER.error(
                 "租约已被接管，立即停止 Task 执行",
                 extra={"task_id": message.task_id, "worker_id": self._worker_id},
@@ -488,7 +489,7 @@ class TaskHandler:
                     fencing_token=fencing_token,
                     ttl_seconds=_LEASE_TTL_SECONDS,
                 )
-            except LeaseExpiredError:
+            except ExecutionLeaseLostError:
                 LOGGER.error(
                     "租约续租失败，通知主循环停止",
                     extra={"task_id": str(task_id)},

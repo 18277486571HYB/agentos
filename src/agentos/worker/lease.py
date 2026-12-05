@@ -22,6 +22,8 @@ from pathlib import Path
 
 import asyncpg  # type: ignore[import-untyped]
 
+from agentos.domain.errors import ExecutionLeaseLostError
+
 LOGGER = logging.getLogger(__name__)
 
 _SQL_DIR = Path(__file__).parent.parent / "infrastructure" / "postgres" / "sql"
@@ -61,7 +63,7 @@ class LeaseConflictError(Exception):
     """尝试获取已被其他 Worker 持有且未超时的租约时抛出。"""
 
 
-class LeaseExpiredError(Exception):
+class LeaseExpiredError(ExecutionLeaseLostError):
     """续租时发现租约已被接管（fencing_token 不匹配）时抛出。Worker 必须立即停止。"""
 
 

@@ -33,6 +33,7 @@ from agentos.domain.authorization_snapshot import AuthorizationContext
 from agentos.domain.errors import (
     ContextCompressionError,
     DeadlineExceededError,
+    ExecutionLeaseLostError,
     ExternalDependencyError,
     ForbiddenError,
     NotFoundError,
@@ -860,6 +861,10 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
             # 用户取消或 Lease 失效时停止后续模型/工具调用；工具副作用的最终状态
             # 由 _execute_one_tool 按 UNKNOWN 记录，不能把取消伪装成成功或确定失败。
             finish_reason = "cancelled"
+        except ExecutionLeaseLostError:
+            # 执行权已丢失：不能伪装成本任务的 error/cancelled 终态，
+            # 原样上抛交由 handler 的租约失效分支处理。
+            raise
         except ContextCompressionError as exc:
             # 上下文无法安全压缩或仍超预算时不能拿残缺历史继续问模型，
             # 否则模型可能生成看似正常但缺少事实依据的回答。
@@ -1008,7 +1013,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         )
         if current:
             return
-        raise RuntimeError("Task lease fencing 校验失败，禁止继续写入")
+        raise ExecutionLeaseLostError("Task lease fencing 校验失败，禁止继续写入")
 
     async def _create_run(
         self,
