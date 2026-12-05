@@ -3,7 +3,7 @@
 -- 参数：$1=id, $2=tenant_id, $3=agent_run_id, $4=status,
 --       $5=output_message, $6=error_message, $7=lease_id,
 --       $8=metadata, $9=updated_at, $10=finished_at,
---       $11=worker_id, $12=fencing_token, $14=expected_status
+--       $11=worker_id, $12=fencing_token, $13=expected_status
 WITH valid_lease AS (
     SELECT task_id
     FROM task_leases
@@ -25,6 +25,6 @@ SET agent_run_id   = $3,
 FROM valid_lease
 WHERE t.id = $1::uuid
   AND t.tenant_id = $2
-  AND ($14::text IS NULL OR t.status = $14::text)
+  AND ($13::text IS NULL OR t.status = $13::text)
   AND valid_lease.task_id = $1::text
 RETURNING t.id;
