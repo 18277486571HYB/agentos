@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 from agentos.application.authorization_context_judge import subject_allows_tool
 from agentos.application.ports.event_index_message import EventIndexMessage
+from agentos.application.ports.execution import ExecutionClient
 from agentos.application.ports.tool_executor import (
     ToolApprovalDeniedError,
     ToolApprovalRequiredError,
@@ -39,6 +40,7 @@ from agentos.domain.errors import (
     NotFoundError,
 )
 from agentos.domain.event import AgentEvent, EventType
+from agentos.domain.execution import ExecutionStatus
 from agentos.domain.inline_attachment import InlineAttachment
 from agentos.domain.loop import (
     DeltaKind,
@@ -220,6 +222,22 @@ class _ApprovalRequested(Exception):
         self.discovered = discovered
 
 
+class _ExecutionPending(Exception):
+    """本批工具调用中出现了已提交 durable Execution 的挂起，Loop 应收敛为等待执行。
+
+    混合批次中 inline 兄弟调用已正常落账（TOOL_RESULT/TOOL_ERROR 事件已写）；
+    durable 调用的 Execution 已提交（QUEUED/RUNNING），Execution Worker 完成后
+    由 Completion Handler 恢复任务。与审批挂起互斥：闸序上审批先于提交，
+    挂起批次内不会再产生新审批单。
+    """
+
+    def __init__(self, *, execution_id: str, tool_call_id: str, tool_name: str) -> None:
+        super().__init__(f"工具 {tool_name} 已提交 Execution（{execution_id}），等待执行完成")
+        self.execution_id = execution_id
+        self.tool_call_id = tool_call_id
+        self.tool_name = tool_name
+
+
 class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]):
     """把 AgentLoop 执行逻辑与 UnitOfWork 持久化串联起来的 Runner。
 
@@ -248,6 +266,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         context_engine_factory: Callable[[EventStore], AppContextEngine] | None = None,
         skill_content_store: Any | None = None,
         skill_searcher: Any | None = None,
+        execution_client: ExecutionClient | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._model_gateway = model_gateway
@@ -268,6 +287,9 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         # Skill 检索 ES 层（infrastructure.elasticsearch.ElasticsearchSkillSearcher）；
         # 未装配时 skills.search 回落内存关键词匹配——检索是加速层不是事实源。
         self._skill_searcher = skill_searcher
+        # ExecutionClient（durable 工具的持久化执行入口）；未注入时 durable
+        # 工具按既有内联路径执行（部署未升级 Execution Runtime 的兼容行为）。
+        self._execution_client = execution_client
 
     async def _stream_response(
         self,
@@ -665,6 +687,19 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                             },
                         )
                         break
+                    except _ExecutionPending as pending:
+                        # 恢复路径命中 durable 调用且 Execution 仍在执行：
+                        # 已完成的兄弟调用刚补完，剩余的继续等 Execution。
+                        finish_reason = "waiting_execution"
+                        LOGGER.info(
+                            "恢复执行中仍有调用等待 Execution 完成，任务继续挂起",
+                            extra={
+                                "task_id": str(task_id),
+                                "execution_id": pending.execution_id,
+                                "tool_name": pending.tool_name,
+                            },
+                        )
+                        break
                     if discovered_tools is None:
                         discovered_tools = set(newly_discovered)
                     else:
@@ -860,6 +895,22 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                         },
                     )
                     break
+                except _ExecutionPending as pending:
+                    # durable 工具已提交 Execution：挂起调用的 Operation 保持
+                    # PENDING（副作用未发出），Execution Worker 完成后由
+                    # Completion Handler 恢复任务。Loop 在此收敛为等待执行，
+                    # Task 状态由 handler 翻转（WAITING_EXECUTION）。
+                    finish_reason = "waiting_execution"
+                    LOGGER.info(
+                        "工具调用已提交 Execution，任务挂起等待执行完成",
+                        extra={
+                            "task_id": str(task_id),
+                            "execution_id": pending.execution_id,
+                            "tool_name": pending.tool_name,
+                            "tool_call_id": pending.tool_call_id,
+                        },
+                    )
+                    break
                 if discovered_tools is None:
                     discovered_tools = set(newly_discovered)
                 else:
@@ -914,10 +965,11 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
 
         finally:
             # 更新 AgentRun 终态；租约失效时禁止写入旧 Worker 的结果。
-            # waiting_approval 时 Run 保持 RUNNING：审批通过后任务重投续跑，
-            # 同一条 Run 会继续执行到真正终态，提前写终态反而锁死恢复路径
-            # （RUNNING→COMPLETED/FAILED/CANCELLED，无「等待」边沿）。
-            if approval_requested:
+            # waiting_approval / waiting_execution 时 Run 保持 RUNNING：审批通过
+            # 或 Execution 完成后任务重投续跑，同一条 Run 会继续执行到真正终态，
+            # 提前写终态反而锁死恢复路径（RUNNING→COMPLETED/FAILED/CANCELLED，
+            # 无「等待」边沿）。
+            if approval_requested or finish_reason == "waiting_execution":
                 final_run_status = None
             else:
                 final_run_status = (
@@ -929,8 +981,8 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 )
             if final_run_status is None:
                 LOGGER.info(
-                    "任务转入等待人工审批，AgentRun 保持 RUNNING",
-                    extra={"task_id": str(task_id)},
+                    "任务转入等待状态（审批/执行），AgentRun 保持 RUNNING",
+                    extra={"task_id": str(task_id), "finish_reason": finish_reason},
                 )
             else:
                 try:
@@ -1574,12 +1626,14 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         if not tasks:
             return []
         results = await asyncio.gather(*tasks, return_exceptions=True)
-        # 审批挂起信号从混合批次中提出来上抛：兄弟调用已在各自协程内落账
-        # （成功/失败/UNKNOWN 均已持久化），挂起的那个保持 PENDING。用首个
-        # 信号收敛整个批次为 waiting_approval；其余信号（同批多个高危调用）
-        # 各自的审批单已创建，批准/拒绝后按 call 逐个裁决。
+        # 挂起信号从混合批次中提出来上抛：兄弟调用已在各自协程内落账
+        # （成功/失败/UNKNOWN 均已持久化）。审批信号优先于执行挂起——闸序上
+        # 审批先于提交，同批出现两者时收敛为等待审批是安全默认。
         for item in results:
             if isinstance(item, _ApprovalRequested):
+                raise item
+        for item in results:
+            if isinstance(item, _ExecutionPending):
                 raise item
         if results and all(isinstance(item, BaseException) for item in results):
             # 全部失败：保持既有语义，把首个异常抛给调用方。
@@ -1683,27 +1737,74 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     cancel_event,
                 )
             else:
-                result = await self._await_with_cancel(
-                    self._tool_executor.execute(
-                        tool_call,
+                # durable 工具：提交 Execution 后挂起等待独立执行完成。
+                # 判定依据是工具注册信息（execution_policy），不是工具名单。
+                tool = await self._load_registered_tool(tool_call.tool_name, tenant_id)
+                if (
+                    self._execution_client is not None
+                    and tool is not None
+                    and tool.execution_policy == "durable"
+                ):
+                    execution = await self._submit_durable_execution(
                         tenant_id=tenant_id,
-                        run_id=str(run_id),
-                        step_id=tool_call.id,
-                        timeout_seconds=timeout_seconds,
-                        session_id=str(session_id),
-                        task_id=str(task_id),
-                        attachments=attachments,
+                        task_id=task_id,
+                        run_id=run_id,
+                        step_index=step_index,
+                        tool_call=tool_call,
+                        tool=tool,
                         user_id=user_id,
-                        session_tool_names=session_tool_names,
-                        authorization_context=authorization_context,
                         operation_id=operation_id,
-                        approval_policy=(settings or _DEFAULT_SETTINGS).approval_policy,
-                        approval_timeout_seconds=(
-                            settings or _DEFAULT_SETTINGS
-                        ).approval_timeout_seconds,
-                    ),
-                    cancel_event,
-                )
+                    )
+                    if execution.status in {ExecutionStatus.QUEUED, ExecutionStatus.RUNNING}:
+                        # 副作用尚未发出（Execution 刚提交）：Operation 保持
+                        # PENDING（语义即「意图已记录、尚未执行」）； Execution
+                        # Worker 完成后由 Completion Handler 恢复任务补结果。
+                        raise _ExecutionPending(
+                            execution_id=str(execution.id),
+                            tool_call_id=tool_call.id,
+                            tool_name=tool_call.tool_name,
+                        )
+                    if execution.status == ExecutionStatus.SUCCEEDED:
+                        # 幂等命中且已完成（恢复重提）：直接读结果当成本轮结果。
+                        output = await self._execution_client.load_result(execution)
+                        result = ToolResult(
+                            tool_call_id=tool_call.id, output=output or "", error=None
+                        )
+                    elif execution.status == ExecutionStatus.UNKNOWN:
+                        result = ToolResult(
+                            tool_call_id=tool_call.id,
+                            output="",
+                            error="execution_unknown",
+                        )
+                    else:
+                        # FAILED / CANCELLED / TIMED_OUT：按执行器错误反馈模型。
+                        result = ToolResult(
+                            tool_call_id=tool_call.id,
+                            output="",
+                            error=f"execution_{execution.status.value}",
+                        )
+                else:
+                    result = await self._await_with_cancel(
+                        self._tool_executor.execute(
+                            tool_call,
+                            tenant_id=tenant_id,
+                            run_id=str(run_id),
+                            step_id=tool_call.id,
+                            timeout_seconds=timeout_seconds,
+                            session_id=str(session_id),
+                            task_id=str(task_id),
+                            attachments=attachments,
+                            user_id=user_id,
+                            session_tool_names=session_tool_names,
+                            authorization_context=authorization_context,
+                            operation_id=operation_id,
+                            approval_policy=(settings or _DEFAULT_SETTINGS).approval_policy,
+                            approval_timeout_seconds=(
+                                settings or _DEFAULT_SETTINGS
+                            ).approval_timeout_seconds,
+                        ),
+                        cancel_event,
+                    )
             if result is None:
                 raise ToolExecutorError("工具执行未返回结果")
             if result.is_error:
@@ -1913,6 +2014,55 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
             raise _LoopCancelled
 
         return discovered
+
+    async def _load_registered_tool(self, tool_name: str, tenant_id: str) -> Any | None:
+        """按名称加载注册工具（durable 策略判定用）。
+
+        独立于执行闸的 _load_tool：这里只读策略字段，不要求 ACTIVE 之外的
+        任何授权（授权复核在提交后执行侧仍有），加载失败按 inline 走旧路径。
+        """
+        uow = self._uow_factory()
+        async with uow as u:
+            return await u.tools.get_by_name(tool_name, tenant_id)
+
+    async def _submit_durable_execution(
+        self,
+        *,
+        tenant_id: str,
+        task_id: uuid.UUID,
+        run_id: uuid.UUID,
+        step_index: int,
+        tool_call: ToolCall,
+        tool: Any,
+        user_id: str | None,
+        operation_id: str,
+    ) -> Any:
+        """提交 durable 执行：幂等键 = execution:{task_id}:{tool_call_id}。
+
+        恢复重提同一 ToolCall 时幂等命中原 Execution——不重复建单、不重复
+        发副作用。step_id 用 step_index 字符串（与 AgentStep 标识一致）。
+        """
+        assert self._execution_client is not None
+        timeout = (
+            tool.timeout_seconds if getattr(tool, "timeout_seconds", None) is not None else None
+        )
+        from agentos.application.ports.execution import ExecutionSubmitRequest
+
+        return await self._execution_client.submit(
+            ExecutionSubmitRequest(
+                tenant_id=tenant_id,
+                task_id=task_id,
+                run_id=run_id,
+                step_id=str(step_index),
+                tool_call=tool_call,
+                tool_name=tool_call.tool_name,
+                execution_mode=getattr(tool, "execution_mode", "async"),
+                timeout_seconds=timeout,
+                idempotency_key=f"execution:{task_id}:{tool_call.id}",
+                user_id=user_id,
+                intent=f"执行工具 {tool_call.tool_name}（step_index={step_index}）",
+            )
+        )
 
     async def _run_skill_tool(
         self,
