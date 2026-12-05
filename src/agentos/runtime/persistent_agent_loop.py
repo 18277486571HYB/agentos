@@ -2168,6 +2168,8 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 idempotency_key=f"execution:{task_id}:{tool_call.id}",
                 user_id=user_id,
                 intent=f"执行工具 {tool_call.tool_name}（step_index={step_index}）",
+                tool_args=dict(tool_call.args),
+                operation_id=operation_id,
             )
         )
 

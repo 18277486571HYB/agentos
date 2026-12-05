@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from dataclasses import replace
 
 from agentos.domain.errors import NotFoundError, PolicyViolationError
 from agentos.domain.execution import (
@@ -50,6 +51,9 @@ class SubmitExecutionRequest:
         "max_attempts",
         "timeout_seconds",
         "intent",
+        "tool_args",
+        "operation_id",
+        "attachments",
     )
 
     def __init__(
@@ -67,6 +71,9 @@ class SubmitExecutionRequest:
         max_attempts: int = 3,
         timeout_seconds: int | None = None,
         intent: str = "",
+        tool_args: dict[str, object] | None = None,
+        operation_id: str | None = None,
+        attachments: list[dict[str, str]] | None = None,
     ) -> None:
         self.tenant_id = tenant_id
         self.task_id = task_id
@@ -80,6 +87,12 @@ class SubmitExecutionRequest:
         self.max_attempts = max_attempts
         self.timeout_seconds = timeout_seconds
         self.intent = intent
+        # 工具调用参数：随 Execution 持久化（Worker 重建 ToolCall 必需）。
+        self.tool_args = tool_args or {}
+        # 调用方派生的 Operation ID（Loop 预检已建账本时传入，保持单条账本）。
+        self.operation_id = operation_id
+        # 内联附件（base64）：跨进程传递给 Execution Worker。
+        self.attachments = attachments
 
 
 class ExecutionService:
@@ -118,21 +131,41 @@ class ExecutionService:
                 timeout_seconds=request.timeout_seconds,
             )
 
-            # 2. Operation PENDING：副作用意图账本（operation_id = execution id 派生，
-            #    恢复时按执行记录反查，不再依赖随机 UUID）。
-            operation = Operation.create(
-                operation_id=execution.operation_id,
-                tenant_id=request.tenant_id,
-                category=f"tool_call.{request.tool_name}",
-                intent=request.intent or f"执行工具 {request.tool_name}",
-                metadata={
-                    "tool_call_id": request.tool_call_id,
-                    "execution_id": str(execution.id),
-                },
-            )
+            # 2. Operation PENDING：副作用意图账本。
+            #    调用方已用稳定派生 ID 建过账本（operation_id 传入）时复用同一条
+            #    ——不在 submission 里再建随机账本，保证一次调用恰一条 Operation。
+            if request.operation_id is not None:
+                existing_op = await uow.operations.get(request.operation_id, request.tenant_id)
+                if existing_op is None:
+                    raise PolicyViolationError(
+                        f"Execution 提交引用的 Operation 不存在：{request.operation_id}"
+                    )
+            else:
+                operation = Operation.create(
+                    operation_id=execution.operation_id,
+                    tenant_id=request.tenant_id,
+                    category=f"tool_call.{request.tool_name}",
+                    intent=request.intent or f"执行工具 {request.tool_name}",
+                    metadata={
+                        "tool_call_id": request.tool_call_id,
+                        "execution_id": str(execution.id),
+                    },
+                )
 
             # 3. 原子插入：唯一约束兜底并发；冲突说明另一事务刚提交，回落查询。
-            inserted = await uow.executions.insert(execution)
+            #    插入携带 tool_args/attachments（progress 前置字段）：Worker
+            #    重建 ToolCall 必需。调用方传入 operation_id 时覆写（单条账本）。
+            insert_progress: dict[str, object] = {
+                "tool_args": request.tool_args,
+                "attachments": request.attachments or [],
+            }
+            execution_with_args = replace(execution, progress=insert_progress)
+            if request.operation_id is not None:
+                inserted = await uow.executions.insert_with_operation_id(
+                    execution_with_args, request.operation_id
+                )
+            else:
+                inserted = await uow.executions.insert(execution_with_args)
             if not inserted:
                 existing = await uow.executions.get_by_tool_call(
                     tenant_id=request.tenant_id,
@@ -145,7 +178,8 @@ class ExecutionService:
                 raise PolicyViolationError(
                     f"Execution 提交冲突且无法找回原记录：{request.idempotency_key}"
                 )
-            await uow.operations.save(operation)
+            if request.operation_id is None:
+                await uow.operations.save(operation)
 
             # 4. 调度消息：与执行记录同事务提交（Outbox 模式）。
             message = ExecutionMessage.for_execute(

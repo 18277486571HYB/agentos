@@ -802,6 +802,13 @@ class ExecutionRepository(Protocol):
         """
         ...
 
+    async def insert_with_operation_id(self, execution: Execution, operation_id: str) -> bool:
+        """插入执行记录并把 operation_id 覆写为调用方派生的稳定值。
+
+        调用方（Loop 预检）已建账本时使用：Execution 与 Operation 一一对应。
+        """
+        ...
+
     async def get(self, execution_id: uuid.UUID, tenant_id: str) -> Execution | None:
         """按 id 查询执行记录；不存在或不属于该租户时返回 None。"""
         ...
