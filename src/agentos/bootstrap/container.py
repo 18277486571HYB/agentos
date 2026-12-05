@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from agentos.application.tenant_status_guard import TenantStatusGuard
     from agentos.application.usage_query_service import UsageQueryService
     from agentos.bootstrap.platform_plugin_sync import PlatformPluginSync
+    from agentos.bootstrap.platform_skill_sync import PlatformSkillSync
     from agentos.domain.ports import EventStore
     from agentos.domain.ports_settings import SettingsResolver, SettingsSnapshot
     from agentos.infrastructure.postgres.unit_of_work import PostgresUnitOfWork
@@ -79,6 +80,8 @@ class ApplicationContainer:
     tenant_manager: TenantManager | None = None
     # 平台插件向租户库的传播器（分库模式）：插件写操作后由路由触发。
     plugin_sync: PlatformPluginSync | None = None
+    # 平台 Skill 向租户库的传播器（分库模式）：启动时全量同步，写操作后即时触发。
+    skill_sync: PlatformSkillSync | None = None
     # 内置工具可见范围的跨库传播器（分库模式）：调整可见范围后由服务触发。
     # 租户状态守卫：entry 校验 suspended/deleted，避免暂停后旧令牌继续可用。
     tenant_status_guard: TenantStatusGuard | None = None
