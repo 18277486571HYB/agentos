@@ -31,7 +31,11 @@ from agentos.runtime.persistent_agent_loop import (
     PersistentLoopResult,
 )
 from agentos.worker.lease import Lease, LeaseConflictError, LeaseExpiredError, LeaseRepository
-from agentos.worker.message import TaskAction, TaskMessage
+from agentos.worker.message import ExecutionMessage, TaskAction, TaskMessage
+
+# ExecutionStatus.QUEUED 的字面量：取消传播时 QUEUED 直接取消（无需后端确认），
+# RUNNING/CANCEL_REQUESTED 需要投递取消消息。
+_EXC_QUEUED = "queued"
 
 if TYPE_CHECKING:
     from agentos.domain.ports import UnitOfWork
@@ -393,6 +397,22 @@ class TaskHandler:
                 return
             cancelled = task.with_status(TaskStatus.CANCELLED)
             await u.tasks.save(cancelled)
+            # 取消传播：Task 取消立即生效（用户意图优先），同时把该 Task 的
+            # 活动 Execution 逐个标记取消请求并投递取消消息——远端/长任务由
+            # Execution Worker 通知后端后异步收敛，不等 Task 终态。
+            pending_executions = await u.executions.list_pending_by_task(tenant_id, task_id)
+            cancel_messages: list[tuple[str, str, str]] = []
+            for execution in pending_executions:
+                if execution.status == _EXC_QUEUED:
+                    cancelled_exec = execution.cancel_queued()
+                else:
+                    cancelled_exec = execution.request_cancel()
+                if await u.executions.save_status_cas(
+                    cancelled_exec, expected_status=execution.status
+                ):
+                    cancel_messages.append(
+                        (str(execution.id), str(task_id), execution.status.value)
+                    )
             event = AgentEvent.create(
                 tenant_id=tenant_id,
                 session_id=task.session_id,
@@ -405,7 +425,29 @@ class TaskHandler:
                 session_id=task.session_id,
                 tenant_id=tenant_id,
             )
+            for exec_id, task_ref, prev_status in cancel_messages:
+                message_out = (
+                    ExecutionMessage.for_cancel(
+                        tenant_id=tenant_id,
+                        execution_id=exec_id,
+                        task_id=task_ref,
+                    )
+                    if prev_status != _EXC_QUEUED
+                    else None
+                )
+                if message_out is not None:
+                    await u.outbox.publish(
+                        topic="agentos.executions",
+                        payload=message_out.to_bytes(),
+                        idempotency_key=message_out.idempotency_key,
+                        tenant_id=tenant_id,
+                    )
             await u.commit()
+            LOGGER.info(
+                "Task 已取消，传播取消请求到 %d 条活动 Execution",
+                len(cancel_messages),
+                extra={"task_id": message.task_id, "tenant_id": tenant_id},
+            )
 
     async def _handle_recover(self, message: TaskMessage) -> None:
         """按 Recovery generation CAS 恢复过期 Task，并重新投递执行消息。"""
