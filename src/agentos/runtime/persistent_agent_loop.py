@@ -431,7 +431,8 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
             else None
         )
 
-        # 2. 创建 AgentRun
+        # 2. 创建（或复用）AgentRun；复用时步骤序号要从已持久化的最大值继续，
+        # 否则恢复轮会与挂起前已写入的 (run_id, step_index) 撞唯一约束。
         run = await self._create_run(
             tenant_id=tenant_id,
             agent_id="generic-agent",
@@ -441,8 +442,21 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
             lease_worker_id=lease_worker_id,
             fencing_token=fencing_token,
         )
-
         steps_executed = 0
+        if run.metadata.get("resumed"):
+            existing_steps = await self._count_run_steps(
+                run_id=run.id, tenant_id=tenant_id, lease_check=lease_check
+            )
+            if existing_steps:
+                steps_executed = existing_steps
+                LOGGER.info(
+                    "恢复续跑：步骤序号从已持久化的最大值继续",
+                    extra={
+                        "task_id": str(task_id),
+                        "run_id": str(run.id),
+                        "steps_executed": steps_executed,
+                    },
+                )
         final_output = ""
         finish_reason = "stop"
         error_message: str | None = None
@@ -567,6 +581,9 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                             session_tool_names=session_tool_names,
                             injected_tool_names=injected_tool_names,
                             authorization_context=authorization_context,
+                            # 恢复路径同样要带本次租户设置：漏传会让审批策略
+                            # 回落 none，被拒绝/超时的调用在重投后被直接放行。
+                            settings=settings,
                         )
                     except _ApprovalRequested as pending:
                         # 恢复路径再次命中需审批的调用（批次里还有未批准的）：
@@ -964,12 +981,11 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         lease_worker_id: str | None = None,
         fencing_token: int | None = None,
     ) -> AgentRun:
-        """创建 AgentRun 并持久化，返回 PENDING 状态的实体。"""
-        run = AgentRun.create(
-            tenant_id=tenant_id,
-            agent_id=agent_id,
-            metadata={"task_id": str(task_id)},
-        )
+        """创建 AgentRun 并持久化，返回 PENDING 状态的实体。
+
+        审批挂起后任务会被重投，此时复用该 Task 尚未终态的 Run：挂起期间
+        Run 刻意保持非终态，另建新 Run 会让旧 Run 永久停在 pending。
+        """
         if lease_check is not None:
             await lease_check()
         uow = self._uow_factory()
@@ -985,9 +1001,51 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 lease_worker_id=lease_worker_id,
                 fencing_token=fencing_token,
             )
+            existing = await u.runs.find_open_by_task(tenant_id=tenant_id, task_id=str(task_id))
+            if existing is not None:
+                # resumed 标记只放内存元数据（不回写库）：仅提示本进程「这是续跑」，
+                # 持久化语义仍由 Run 的非终态状态本身承载。
+                resumed = dict(existing.metadata)
+                resumed["resumed"] = True
+                marked = AgentRun(
+                    id=existing.id,
+                    tenant_id=existing.tenant_id,
+                    agent_id=existing.agent_id,
+                    status=existing.status,
+                    created_at=existing.created_at,
+                    updated_at=existing.updated_at,
+                    finished_at=existing.finished_at,
+                    metadata=resumed,
+                )
+                await u.commit()
+                LOGGER.info(
+                    "复用未终态的 AgentRun 继续执行",
+                    extra={"task_id": str(task_id), "run_id": str(existing.id)},
+                )
+                return marked
+            run = AgentRun.create(
+                tenant_id=tenant_id,
+                agent_id=agent_id,
+                metadata={"task_id": str(task_id)},
+            )
             await u.runs.save_run(run)
             await u.commit()
         return run
+
+    async def _count_run_steps(
+        self,
+        *,
+        run_id: uuid.UUID,
+        tenant_id: str,
+        lease_check: Callable[[], Awaitable[None]] | None = None,
+    ) -> int:
+        """统计 Run 已持久化的步骤数，作为续跑的 step_index 起点。"""
+        if lease_check is not None:
+            await lease_check()
+        uow = self._uow_factory()
+        async with uow as u:
+            steps = await u.runs.list_steps(tenant_id=tenant_id, run_id=run_id)
+        return len(steps)
 
     async def _rebuild_context(
         self,
@@ -1645,8 +1703,9 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     lease_worker_id=lease_worker_id,
                     fencing_token=fencing_token,
                 )
-                persisted = await uap.events.append(approval_event)
-                await self._publish_index_message(uap, persisted)
+                await uap.events.append(approval_event)
+                # 审批事件不进入全文索引：索引器只收用户/模型/工具内容类事件，
+                # 生命周期事件（含审批）留在事实源供 SSE 与审计读取。
                 await uap.commit()
             raise _ApprovalRequested(
                 approval_id=exc.approval_id,

@@ -32,6 +32,7 @@ def _load_sql(name: str) -> str:
 _SQL_RUN_INSERT = _load_sql("run_insert.sql")
 _SQL_RUN_SAVE = _load_sql("run_save.sql")
 _SQL_RUN_SELECT = _load_sql("run_select.sql")
+_SQL_RUN_SELECT_OPEN_BY_TASK = _load_sql("run_select_open_by_task.sql")
 _SQL_RUN_UPDATE_STATUS = _load_sql("run_update_status.sql")
 _SQL_STEP_INSERT = _load_sql("step_insert.sql")
 _SQL_STEP_SAVE = _load_sql("step_save.sql")
@@ -162,6 +163,11 @@ class PostgresRunRepository:
     async def get_run(self, *, tenant_id: str, run_id: uuid.UUID) -> AgentRun | None:
         """按租户和 ID 查询；不存在时返回 None。"""
         row = await self._fetchrow(_SQL_RUN_SELECT, tenant_id, run_id)
+        return _row_to_run(row) if row else None
+
+    async def find_open_by_task(self, *, tenant_id: str, task_id: str) -> AgentRun | None:
+        """返回 Task 下尚未终态的 Run；恢复续跑时复用它。"""
+        row = await self._fetchrow(_SQL_RUN_SELECT_OPEN_BY_TASK, tenant_id, task_id)
         return _row_to_run(row) if row else None
 
     async def update_run_status(

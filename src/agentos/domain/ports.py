@@ -237,6 +237,10 @@ class RunRepository(Protocol):
         """按 ID 查询 Run；不存在或不属于该租户时返回 None。"""
         ...
 
+    async def find_open_by_task(self, *, tenant_id: str, task_id: str) -> AgentRun | None:
+        """返回 Task 下尚未终态的 Run；审批恢复续跑时复用，避免产生僵尸 Run。"""
+        ...
+
     async def save_run(self, run: AgentRun) -> None:
         """新增或更新 Run（幂等）。"""
         ...
