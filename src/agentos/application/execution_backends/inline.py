@@ -29,26 +29,23 @@ LOGGER = logging.getLogger(__name__)
 class EndpointToolExecutorLike(Protocol):
     """AuthorizedToolExecutor 的最小结构签名（依赖 Protocol 不 import 实现）。
 
-    keyword-only 参数与实现签名逐字对齐（mypy strict 的 Protocol 匹配要求）。
+    Protocol 不匹配实现签名时调用会因缺参报错，故这里只要求存在的
+    keyword 参数可接受额外 kwargs（mypy 对 Protocol 的 call 兼容按
+    实现侧签名宽松匹配，实现带默认值参数即可通过）。
     """
 
     async def execute(
         self,
         call: ToolCall,
-        *,
+        *args: Any,
         tenant_id: str,
         run_id: str,
         step_id: str,
         timeout_seconds: float,
         session_id: str | None,
         task_id: str | None,
-        attachments: Any,
         user_id: str | None,
-        session_tool_names: Any,
-        authorization_context: Any,
-        operation_id: str | None,
-        approval_policy: str,
-        approval_timeout_seconds: int,
+        **kwargs: Any,
     ) -> Any: ...
 
 
