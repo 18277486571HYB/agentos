@@ -90,6 +90,15 @@ class AppConfig:
     worker_poll_interval_seconds: float = 1.0
     enable_token_streaming: bool = True
     log_level: str = "INFO"
+    # Worker 进程角色：all=完整单进程（默认，兼容旧部署）；agent=只跑任务
+    # 消费与恢复；execution=只跑 Execution 消费与恢复；control=只跑调度
+    # 扫描（Execution Recovery、审批 sweeper、成本对账等）。
+    worker_role: str = "all"
+    # Execution Worker 并发（独立于任务消费并发）。
+    execution_concurrency: int = _DEFAULT_RABBITMQ_CONCURRENCY
+    # Execution 租约 TTL 与续租间隔（秒）；与 Task Lease 相同的三分之一余量。
+    execution_lease_ttl_seconds: int = 60
+    execution_renew_interval_seconds: int = 20
     database_url: str = ""
     # 控制通道 DSN：跨租户全局扫描（Outbox/Lease/Recovery/成本对账）使用，
     # 该角色应为 BYPASSRLS（或本地超级用户）。缺省回落 database_url：
@@ -201,6 +210,20 @@ class AppConfig:
             ),
             enable_token_streaming=_read_bool(source, "AGENTOS_ENABLE_TOKEN_STREAMING", True),
             log_level=source.get("AGENTOS_LOG_LEVEL", _DEFAULT_LOG_LEVEL).upper(),
+            worker_role=source.get("AGENTOS_WORKER_ROLE", "all").lower(),
+            execution_concurrency=_read_int(
+                source,
+                "AGENTOS_EXECUTION_CONCURRENCY",
+                _DEFAULT_RABBITMQ_CONCURRENCY,
+                minimum=1,
+                maximum=100,
+            ),
+            execution_lease_ttl_seconds=_read_int(
+                source, "AGENTOS_EXECUTION_LEASE_TTL_SECONDS", 60, minimum=10, maximum=3600
+            ),
+            execution_renew_interval_seconds=_read_int(
+                source, "AGENTOS_EXECUTION_RENEW_INTERVAL_SECONDS", 20, minimum=5, maximum=600
+            ),
             database_url=source.get("AGENTOS_DATABASE_URL", ""),
             control_database_url=source.get("AGENTOS_CONTROL_DATABASE_URL", ""),
             tenant_database_url_template=source.get("AGENTOS_TENANT_DATABASE_URL_TEMPLATE", ""),

@@ -12,7 +12,20 @@ import math
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from typing import Protocol
+
     from agentos.worker.handlers import TaskHandler
+
+
+class _MessageHandler(Protocol):
+    """消费者 handler 的最小结构协议：TaskHandler 与 ExecutionHandler 均满足。
+
+    解码器由构造参数注入——不同队列承载不同消息协议（TaskMessage /
+    ExecutionMessage），确认/重试/DLQ 策略共用同一套封装。
+    """
+
+    async def handle(self, message: Any) -> None: ...
+
 
 LOGGER = logging.getLogger(__name__)
 
@@ -30,13 +43,14 @@ class RabbitMQConsumer:
     def __init__(
         self,
         url: str,
-        handler: TaskHandler,
+        handler: TaskHandler | _MessageHandler,
         exchange_name: str,
         queue_name: str,
         routing_key: str,
         max_retries: int = _DEFAULT_MAX_RETRIES,
         publish_timeout_seconds: float = _DEFAULT_PUBLISH_TIMEOUT_SECONDS,
         concurrency: int = _DEFAULT_CONCURRENCY,
+        message_decoder: Any = None,
     ) -> None:
         if not url:
             raise ValueError("RabbitMQ URL 不能为空")
@@ -61,6 +75,11 @@ class RabbitMQConsumer:
         self._max_retries = max_retries
         self._publish_timeout_seconds = publish_timeout_seconds
         self._concurrency = concurrency
+        # 消息解码器：缺省 TaskMessage（既有行为）；Execution 队列注入
+        # ExecutionMessage.from_bytes。解码失败统一走 DLQ。
+        from agentos.worker.message import TaskMessage
+
+        self._decode = message_decoder or TaskMessage.from_bytes
         self._inflight: set[asyncio.Task[None]] = set()
         self._dlx_name = f"{queue_name}.dlx"
         self._dlq_name = f"{queue_name}.dlq"
@@ -221,10 +240,10 @@ class RabbitMQConsumer:
 
     async def _dispatch(self, message: Any, exchange: Any, aio_pika: Any) -> None:
         """解析一条消息，并按处理结果确认、有限重发或转入 DLQ。"""
-        from agentos.worker.message import RetryPolicy, TaskMessage
+        from agentos.worker.message import RetryPolicy
 
         try:
-            task_msg = TaskMessage.from_bytes(message.body)
+            task_msg = self._decode(message.body)
         except Exception:
             LOGGER.warning("RabbitMQ 消息格式无效，已转入死信队列")
             await message.nack(requeue=False)

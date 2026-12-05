@@ -27,12 +27,28 @@ LOGGER = logging.getLogger(__name__)
 
 @runtime_checkable
 class EndpointToolExecutorLike(Protocol):
-    """AuthorizedToolExecutor 的最小结构签名（依赖 Protocol 不 import 实现）。"""
+    """AuthorizedToolExecutor 的最小结构签名（依赖 Protocol 不 import 实现）。
+
+    keyword-only 参数与实现签名逐字对齐（mypy strict 的 Protocol 匹配要求）。
+    """
 
     async def execute(
         self,
         call: ToolCall,
-        **kwargs: Any,
+        *,
+        tenant_id: str,
+        run_id: str,
+        step_id: str,
+        timeout_seconds: float,
+        session_id: str | None,
+        task_id: str | None,
+        attachments: Any,
+        user_id: str | None,
+        session_tool_names: Any,
+        authorization_context: Any,
+        operation_id: str | None,
+        approval_policy: str,
+        approval_timeout_seconds: int,
     ) -> Any: ...
 
 
