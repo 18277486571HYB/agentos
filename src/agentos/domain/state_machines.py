@@ -17,6 +17,7 @@ from typing import TypeVar
 
 from agentos.domain.approval import ApprovalStatus
 from agentos.domain.artifact import ArtifactStatus
+from agentos.domain.execution import ExecutionStatus
 from agentos.domain.operation import OperationStatus
 from agentos.domain.run import RunStatus, StepStatus
 from agentos.domain.session import SessionStatus
@@ -124,6 +125,38 @@ _OPERATION_TRANSITIONS: dict[OperationStatus, frozenset[OperationStatus]] = {
     OperationStatus.UNKNOWN: frozenset(),
 }
 
+# ── Execution ──
+# QUEUED           → RUNNING / CANCELLED（未开始，无需后端确认）
+# RUNNING          → SUCCEEDED / FAILED / TIMED_OUT / CANCEL_REQUESTED / UNKNOWN
+# CANCEL_REQUESTED → CANCELLED / SUCCEEDED / FAILED / TIMED_OUT
+#                    （取消晚到工具先行完成时结果仍有效）
+# 终态不再流转。UNKNOWN 禁止重排队，须核查。
+_EXECUTION_TRANSITIONS: dict[ExecutionStatus, frozenset[ExecutionStatus]] = {
+    ExecutionStatus.QUEUED: frozenset({ExecutionStatus.RUNNING, ExecutionStatus.CANCELLED}),
+    ExecutionStatus.RUNNING: frozenset(
+        {
+            ExecutionStatus.SUCCEEDED,
+            ExecutionStatus.FAILED,
+            ExecutionStatus.TIMED_OUT,
+            ExecutionStatus.CANCEL_REQUESTED,
+            ExecutionStatus.UNKNOWN,
+        }
+    ),
+    ExecutionStatus.CANCEL_REQUESTED: frozenset(
+        {
+            ExecutionStatus.CANCELLED,
+            ExecutionStatus.SUCCEEDED,
+            ExecutionStatus.FAILED,
+            ExecutionStatus.TIMED_OUT,
+        }
+    ),
+    ExecutionStatus.SUCCEEDED: frozenset(),
+    ExecutionStatus.FAILED: frozenset(),
+    ExecutionStatus.CANCELLED: frozenset(),
+    ExecutionStatus.TIMED_OUT: frozenset(),
+    ExecutionStatus.UNKNOWN: frozenset(),
+}
+
 # ── Artifact ──
 # PENDING → READY / FAILED
 # READY   → DELETED
@@ -151,6 +184,7 @@ _REGISTRY: dict[type, tuple[str, dict]] = {
     SessionStatus: ("Session", _SESSION_TRANSITIONS),
     ApprovalStatus: ("Approval", _APPROVAL_TRANSITIONS),
     OperationStatus: ("Operation", _OPERATION_TRANSITIONS),
+    ExecutionStatus: ("Execution", _EXECUTION_TRANSITIONS),
     ArtifactStatus: ("Artifact", _ARTIFACT_TRANSITIONS),
     TenantStatus: ("Tenant", _TENANT_TRANSITIONS),
 }
