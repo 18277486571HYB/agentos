@@ -62,6 +62,7 @@ from agentos.domain.tool import Tool
 from agentos.domain.tool_authorization import SYSTEM_CODE
 from agentos.domain.usage import UsageCategory, UsageRecord
 from agentos.prompts import load_base_agent_prompt
+from agentos.runtime._precheck_sentinel import DurablePrecheckPassed as _DurablePrecheckPassed
 from agentos.runtime.context import AgentContext
 from agentos.runtime.loop import AgentLoop
 from agentos.runtime.skill_loader import (
@@ -236,6 +237,12 @@ class _ExecutionPending(Exception):
         self.execution_id = execution_id
         self.tool_call_id = tool_call_id
         self.tool_name = tool_name
+
+
+# 预检哨兵工具名：下划线开头，与租户工具命名空间隔离；不会出现在模型
+# 的工具清单里（不注册到 tool_registry，仅在执行器注册表中存在）。
+# 哨兵异常类型 DurablePrecheckPassed 已在模块顶部导入（_DurablePrecheckPassed）。
+_DURABLE_PRECHECK_SENTINEL_TOOL = "__agentos_durable_precheck__"
 
 
 class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]):
@@ -1667,7 +1674,26 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
 
         返回本次检索新命中的工具名（非检索工具恒为空列表）。
         """
-        operation_id = str(uuid.uuid4())
+        # durable 判定先行：工具注册声明 durable 且 ExecutionClient 已注入时，
+        # 授权/审批闸仍由 AuthorizedToolExecutor 承担（见 _submit_durable_execution
+        # 的预检执行），Operation 由 ExecutionService 用 execution id 派生创建，
+        # 不在此处建随机 uuid 账本（避免一次调用多条 Operation、PENDING 悬挂）。
+        durable_tool: Any | None = None
+        if (
+            self._execution_client is not None
+            and tool_call.tool_name not in _SKILL_TOOL_NAMES
+            and tool_call.tool_name != TOOL_SEARCH_NAME
+        ):
+            durable_tool = await self._load_registered_tool(tool_call.tool_name, tenant_id)
+            if durable_tool is not None and durable_tool.execution_policy != "durable":
+                durable_tool = None
+
+        if durable_tool is None:
+            operation_id = str(uuid.uuid4())
+        else:
+            # 稳定派生：与 ExecutionService 建单的 operation_id 同源，
+            # 预检执行与提交共用同一条账本记录。
+            operation_id = f"exec-{task_id}-{tool_call.id}"
 
         # 写 Operation PENDING（外部副作用意图记录）
         op = Operation.create(
@@ -1734,20 +1760,31 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 )
             else:
                 # durable 工具：提交 Execution 后挂起等待独立执行完成。
-                # 判定依据是工具注册信息（execution_policy），不是工具名单。
-                tool = await self._load_registered_tool(tool_call.tool_name, tenant_id)
-                if (
-                    self._execution_client is not None
-                    and tool is not None
-                    and tool.execution_policy == "durable"
-                ):
+                # durable_tool 已在函数开头判定（非 None 即已注入 client 且
+                # 注册策略为 durable）。
+                if durable_tool is not None:
+                    # 闸序保留：先走一遍执行闸的预检（授权/范围/审批，dry-run
+                    # 不真正分派 endpoint），闸通过才允许提交 Execution。
+                    # 执行闸的 endpoint 分派用 ToolExecutorError 类哨兵短路：
+                    # 由 AuthorizedToolExecutor 提供 dry_run 能力（见其实现）。
+                    await self._precheck_tool_gates(
+                        tool_call=tool_call,
+                        tenant_id=tenant_id,
+                        run_id=run_id,
+                        task_id=task_id,
+                        user_id=user_id,
+                        session_tool_names=session_tool_names,
+                        authorization_context=authorization_context,
+                        operation_id=operation_id,
+                        settings=settings,
+                    )
                     execution = await self._submit_durable_execution(
                         tenant_id=tenant_id,
                         task_id=task_id,
                         run_id=run_id,
                         step_index=step_index,
                         tool_call=tool_call,
-                        tool=tool,
+                        tool=durable_tool,
                         user_id=user_id,
                         operation_id=operation_id,
                     )
@@ -1762,6 +1799,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                         )
                     if execution.status == ExecutionStatus.SUCCEEDED:
                         # 幂等命中且已完成（恢复重提）：直接读结果当成本轮结果。
+                        assert self._execution_client is not None
                         output = await self._execution_client.load_result(execution)
                         result = ToolResult(
                             tool_call_id=tool_call.id, output=output or "", error=None
@@ -2014,12 +2052,85 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
     async def _load_registered_tool(self, tool_name: str, tenant_id: str) -> Any | None:
         """按名称加载注册工具（durable 策略判定用）。
 
-        独立于执行闸的 _load_tool：这里只读策略字段，不要求 ACTIVE 之外的
-        任何授权（授权复核在提交后执行侧仍有），加载失败按 inline 走旧路径。
+        只读策略字段；授权/范围/审批闸不在此判定（由 _precheck_tool_gates
+        预检与执行侧复核承担）。加载失败返回 None（按 inline 走旧路径）。
         """
         uow = self._uow_factory()
         async with uow as u:
             return await u.tools.get_by_name(tool_name, tenant_id)
+
+    async def _precheck_tool_gates(
+        self,
+        *,
+        tool_call: ToolCall,
+        tenant_id: str,
+        run_id: uuid.UUID,
+        task_id: uuid.UUID,
+        user_id: str | None,
+        session_tool_names: Collection[str] | None,
+        authorization_context: AuthorizationContext | None,
+        operation_id: str,
+        settings: SettingsSnapshot | None,
+    ) -> None:
+        """durable 提交前的执行闸预检：范围/主体/授权/策略/配额/审批。
+
+        复用 AuthorizedToolExecutor 的全部闸序——通过执行器的一个「必失败
+        哨兵工具名」触发闸逻辑后，闸全部通过时在 endpoint 分派前抛出
+        哨兵异常，由本方法捕获（= 预检通过）。闸拒绝（范围外/无权限/
+        审批挂起/审批拒绝/配额超限）时异常原样传播：
+        - ToolApprovalRequiredError / ToolApprovalDeniedError 由
+          _execute_one_tool 的既有 except 分支处理（APPROVAL_REQUESTED
+          事件、挂起语义与 inline 完全一致）；
+        - ToolAuthorizationError / ToolNotFoundError 记 FAILED 反馈模型。
+        闸通过后副作用尚未发生（哨兵在分派前短路），提交 Execution 安全。
+        """
+        sentinel_call = ToolCall(
+            id=tool_call.id,
+            tool_name=_DURABLE_PRECHECK_SENTINEL_TOOL,
+            args=dict(tool_call.args),
+            call_type=tool_call.call_type,
+            arguments_json=tool_call.arguments_json,
+        )
+        try:
+            await self._tool_executor.execute(
+                sentinel_call,
+                tenant_id=tenant_id,
+                run_id=str(run_id),
+                step_id=tool_call.id,
+                timeout_seconds=5.0,
+                session_id=None,
+                task_id=str(task_id),
+                attachments=None,
+                user_id=user_id,
+                session_tool_names=session_tool_names,
+                authorization_context=authorization_context,
+                operation_id=operation_id,
+                approval_policy=(settings or _DEFAULT_SETTINGS).approval_policy,
+                approval_timeout_seconds=(settings or _DEFAULT_SETTINGS).approval_timeout_seconds,
+            )
+        except ToolApprovalRequiredError:
+            raise
+        except ToolApprovalDeniedError:
+            raise
+        except ToolNotFoundError:
+            raise
+        except ToolAuthorizationError:
+            raise
+        except _DurablePrecheckPassed:
+            # 闸全部通过、endpoint 分派前被哨兵短路：预检通过。
+            return
+        except Exception as exc:
+            # 哨兵实现抛 DurablePrecheckPassed（runtime._precheck_sentinel），
+            # 但 InProcessToolExecutor 会把任意工具异常包装成 ToolResult
+            # error 输出或 ToolExecutorError——哨兵的异常文本可被识别。
+            if "durable 预检通过" in str(exc):
+                return
+            raise
+        # 无异常返回 = 执行器把哨兵当普通工具执行成功了：不可能（哨兵注册
+        # 为必抛实现），出现即装配错误，显式失败而非静默放行。
+        raise ToolExecutorError(
+            f"durable 预检哨兵 {_DURABLE_PRECHECK_SENTINEL_TOOL!r} 未被短路，装配错误"
+        )
 
     async def _submit_durable_execution(
         self,
