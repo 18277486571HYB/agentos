@@ -3,8 +3,10 @@
 规则：
 - Handler 只负责消息路由和状态编排，不复制任何领域规则。
 - 所有业务逻辑通过应用服务（ApplicationService / AgentLoop）调用。
-- 每个消息处理开始前校验 Lease fencing_token，失败立即停止执行。
-- 续租通过后台 asyncio.Task 定期触发，续租失败时设置取消标志。
+- 执行权校验分两层：acquire 以数据库 NOW() 判定接管；持久化事务内
+  lock_task_lease 做 fencing 行锁，失去执行权的 Worker 无法提交写入。
+- 后台 asyncio.Task 定时续租，续租失败（含租约已过期）立即置位取消标志。
+- 跨进程取消的正路是 CANCEL_TASK 消息；低频状态轮询只兜消息丢失。
 """
 
 from __future__ import annotations
@@ -36,10 +38,12 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(__name__)
 
-# 续租间隔：租约 TTL 的一半，留出足够余量
-_RENEW_INTERVAL_SECONDS = 25
+# 续租间隔：租约 TTL 的三分之一，留出足够余量；TTL 60s 时每 20s 续租一次。
+# 续租失败（含租约已过期）立即置位 cancel_event，Worker 马上停止写入。
+_RENEW_INTERVAL_SECONDS = 20
 _LEASE_TTL_SECONDS = 60
-_CANCEL_POLL_INTERVAL_SECONDS = 1.0
+# 跨进程取消的兜底状态轮询：远慢于取消消息（即时），只兜消息丢失场景。
+_STATUS_POLL_INTERVAL_SECONDS = 12.0
 
 
 def _user_facing_error(exc: BaseException) -> str:
@@ -153,15 +157,25 @@ class TaskHandler:
         # 2. 注册活动 Task，使同进程取消消息可以立即打断执行
         cancel_event = asyncio.Event()
         renew_task: asyncio.Task[None] | None = None
+        status_watch_task: asyncio.Task[None] | None = None
         task = None
         try:
-            await self._lease_repo.assert_current(lease)
+            # acquire 刚在事务内以 NOW() 判定接管成功，此时租约必然有效；
+            # 后续执行权校验统一由持久化事务内的 lock_task_lease 承担，
+            # 这里不再做一次独立的 assert_current 往返。
             await self._register_active_task(task_id, cancel_event)
             renew_task = asyncio.create_task(
                 self._renew_loop(
                     task_id=task_id,
                     tenant_id=tenant_id,
                     fencing_token=lease.fencing_token,
+                    cancel_event=cancel_event,
+                )
+            )
+            status_watch_task = asyncio.create_task(
+                self._status_watch_loop(
+                    task_id=task_id,
+                    tenant_id=tenant_id,
                     cancel_event=cancel_event,
                 )
             )
@@ -226,7 +240,10 @@ class TaskHandler:
                     session_id=task.session_id,
                     input_message=task.input_message,
                     cancel_event=cancel_event,
-                    lease_check=lambda: self._lease_repo.assert_current(lease),
+                    # 执行权校验只落在两个地方：RenewLoop 的周期续租（失去
+                    # 执行权即置位 cancel_event），以及每个持久化事务内部的
+                    # lock_task_lease（fencing 行锁）。Loop 不再在写路径前
+                    # 额外做独立的 assert_current 往返。
                     lease_worker_id=lease.worker_id,
                     fencing_token=lease.fencing_token,
                     attachments=_decode_inline_attachments(message.payload),
@@ -325,12 +342,13 @@ class TaskHandler:
             )
         finally:
             cancel_event.set()
-            if renew_task is not None:
-                renew_task.cancel()
-                try:
-                    await renew_task
-                except (asyncio.CancelledError, Exception):
-                    pass
+            for bg_task in (renew_task, status_watch_task):
+                if bg_task is not None:
+                    bg_task.cancel()
+                    try:
+                        await bg_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
             await self._unregister_active_task(task_id)
             await self._lease_repo.release(
                 task_id=task_id,
@@ -443,42 +461,26 @@ class TaskHandler:
         fencing_token: int,
         cancel_event: asyncio.Event,
     ) -> None:
-        """续租循环并轮询 Task 状态，取消或租约失效时通知主循环。"""
-        elapsed = 0.0
+        """后台定时续租，并在续租失败时通知主循环停止。
+
+        职责与取消检测分离：
+        - 续租是本循环的唯一硬职责，按固定间隔触发；失败（含过期即失去
+          执行权）立即置位 cancel_event 并退出。
+        - 跨 Worker 取消经取消消息（同进程 registry）与低频状态兜底传播，
+          不在这里每秒轮询。状态兜底由 _status_watch_loop 单独承担。
+        """
         while not cancel_event.is_set():
             try:
                 await asyncio.wait_for(
                     cancel_event.wait(),
-                    timeout=_CANCEL_POLL_INTERVAL_SECONDS,
+                    timeout=_RENEW_INTERVAL_SECONDS,
                 )
                 break
             except TimeoutError:
-                elapsed += _CANCEL_POLL_INTERVAL_SECONDS
+                pass
 
-            # 跨 Worker 的取消通过数据库状态传播；同进程取消由 registry 立即设置。
-            try:
-                uow = self._uow_factory()
-                async with uow as u:
-                    task = await u.tasks.get(task_id, tenant_id)
-                if task is None or task.status in {
-                    TaskStatus.WAITING,
-                    TaskStatus.PAUSED,
-                    TaskStatus.COMPLETED,
-                    TaskStatus.FAILED,
-                    TaskStatus.CANCELLED,
-                }:
-                    cancel_event.set()
-                    break
-            except Exception:
-                LOGGER.warning(
-                    "轮询 Task 取消状态失败，下次继续检查",
-                    extra={"task_id": str(task_id)},
-                    exc_info=True,
-                )
-
-            if elapsed < _RENEW_INTERVAL_SECONDS:
-                continue
-            elapsed = 0.0
+            if cancel_event.is_set():
+                break
             try:
                 await self._lease_repo.renew(
                     task_id=task_id,
@@ -496,6 +498,49 @@ class TaskHandler:
             except Exception:
                 LOGGER.warning(
                     "续租异常，下次重试",
+                    extra={"task_id": str(task_id)},
+                    exc_info=True,
+                )
+
+    async def _status_watch_loop(
+        self,
+        task_id: uuid.UUID,
+        tenant_id: str,
+        cancel_event: asyncio.Event,
+    ) -> None:
+        """低频轮询 Task 状态，作为跨进程取消消息丢失的兜底。
+
+        跨 Worker 取消的正路是 CANCEL_TASK 消息 → registry 置位本地事件；
+        消息丢失（如 Worker 离线期间消息被 ack）时，这里按低频兜底发现
+        终态并停止本进程执行。等待审批（WAITING）是正常挂起态，不算取消。
+        """
+        while not cancel_event.is_set():
+            try:
+                await asyncio.wait_for(
+                    cancel_event.wait(),
+                    timeout=_STATUS_POLL_INTERVAL_SECONDS,
+                )
+                break
+            except TimeoutError:
+                pass
+
+            if cancel_event.is_set():
+                break
+            try:
+                uow = self._uow_factory()
+                async with uow as u:
+                    task = await u.tasks.get(task_id, tenant_id)
+                if task is None or task.status in {
+                    TaskStatus.PAUSED,
+                    TaskStatus.COMPLETED,
+                    TaskStatus.FAILED,
+                    TaskStatus.CANCELLED,
+                }:
+                    cancel_event.set()
+                    break
+            except Exception:
+                LOGGER.warning(
+                    "轮询 Task 取消状态失败，下次继续检查",
                     extra={"task_id": str(task_id)},
                     exc_info=True,
                 )

@@ -151,6 +151,9 @@ class PersistentLoopRequest:
     session_id: uuid.UUID
     input_message: str
     cancel_event: asyncio.Event
+    # 事务外长时等待（模型推理、工具执行）期间的执行权校验。持久化事务
+    # 内部的 fencing 行锁是权威校验，这里只负责在长等待返回后及时发现
+    # 失去执行权，避免带着失效租约继续调用模型产生无谓开销。
     lease_check: Callable[[], Awaitable[None]] | None = None
     lease_worker_id: str | None = None
     fencing_token: int | None = None
@@ -381,20 +384,26 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
 
         这个方法是一次 Agent 运行的总编排入口，整体流程固定为：
 
-        1. 校验当前 Worker 仍持有 Task Lease；
-        2. 读取 Session 的 Agent 配置、运行限制和工具范围；
-        3. 创建 ``AgentRun``，准备本次任务的附件上下文；
-        4. 循环执行「重建上下文 → 调用模型 → 持久化模型响应 → 执行工具」；
-        5. 模型不再请求工具、任务被取消、Lease 失效、模型失败或达到最大步数时，
+        1. 读取 Session 的 Agent 配置、运行限制和工具范围；
+        2. 创建 ``AgentRun``，准备本次任务的附件上下文；
+        3. 循环执行「重建上下文 → 调用模型 → 持久化模型响应 → 执行工具」；
+        4. 模型不再请求工具、任务被取消、Lease 失效、模型失败或达到最大步数时，
            结束循环；
-        6. 在 ``finally`` 中把 ``AgentRun`` 写成 COMPLETED、CANCELLED 或 FAILED。
+        5. 在 ``finally`` 中把 ``AgentRun`` 写成 COMPLETED、CANCELLED 或 FAILED。
 
         每一轮模型调用前都会从 EventStore 重建上下文，而不是继续依赖上一轮
         的内存消息列表。这样 Worker 崩溃、Lease 接管或任务恢复后，新执行者仍可
         根据已经持久化的事件继续运行。
 
-        ``lease_check`` 在所有业务持久化点前后校验 Worker 的 fencing token。
-        它是可选的，以便保留不使用 Worker lease 的纯运行时测试入口。
+        执行权校验分两层，职责不重叠：
+
+        - **持久化事务内**：每个写路径（Run/Step/Operation/Event/Task 状态）
+          都在同一个事务里 ``lock_task_lease`` 做 fencing 行锁校验，失去
+          执行权的 Worker 无法提交任何业务写入。这是权威判定。
+        - **事务外长时等待后**：``lease_check`` 只在模型推理、工具执行这类
+          可能长时间等待的操作返回后触发，让失效 Worker 尽快停止而无谓的
+          模型调用。续租失败（RenewLoop）同样会置位 cancel_event 达到一致
+          效果。它是可选的，以便保留不使用 Worker lease 的纯运行时测试入口。
 
         ``attachments`` 是随任务消息内联传入的附件，只在本次执行的内存中存在；
         工具按 ID 读取字节，任务结束即释放，不落库不落盘。
@@ -438,15 +447,12 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
             agent_id="generic-agent",
             task_id=task_id,
             session_id=session_id,
-            lease_check=lease_check,
             lease_worker_id=lease_worker_id,
             fencing_token=fencing_token,
         )
         steps_executed = 0
         if run.metadata.get("resumed"):
-            existing_steps = await self._count_run_steps(
-                run_id=run.id, tenant_id=tenant_id, lease_check=lease_check
-            )
+            existing_steps = await self._count_run_steps(run_id=run.id, tenant_id=tenant_id)
             if existing_steps:
                 steps_executed = existing_steps
                 LOGGER.info(
@@ -505,8 +511,6 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
             # 工具错误会被记录为 TOOL_ERROR，并在下一轮作为 tool 消息反馈给模型；
             # 数据库失败、Lease 失效、取消和模型调用失败则会终止本次 Loop。
             while steps_executed < loop_config.max_steps:
-                if lease_check is not None:
-                    await lease_check()
                 if cancel_event.is_set():
                     finish_reason = "cancelled"
                     break
@@ -573,7 +577,6 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                             # MODEL_RESPONSE 过滤为未落账调用；这里不能再拿全局
                             # 历史 call ID 过滤，否则重复 ID 会让恢复分支无进展。
                             completed_tool_call_ids=None,
-                            lease_check=lease_check,
                             lease_worker_id=lease_worker_id,
                             fencing_token=fencing_token,
                             attachments=attachments,
@@ -608,8 +611,6 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     continue
 
                 # 推理
-                if lease_check is not None:
-                    await lease_check()
                 model_config_value = dict(agent_config["model_config"])
                 # 单步输出上限：LoopConfig.max_tokens_per_step 是权威值，只有
                 # model_config 显式写了 max_tokens 时才以用户值为准（历史兼容）。
@@ -702,8 +703,6 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 if cancel_event.is_set():
                     finish_reason = "cancelled"
                     break
-                if lease_check is not None:
-                    await lease_check()
 
                 # 写入 MODEL_RESPONSE 事件和本轮 Step
                 await self._persist_step(
@@ -715,7 +714,6 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     response=response,
                     model_config=dict(agent_config["model_config"]),
                     agent_id=run.agent_id,
-                    lease_check=lease_check,
                     lease_worker_id=lease_worker_id,
                     fencing_token=fencing_token,
                 )
@@ -771,7 +769,6 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                         completed_tool_call_ids=None,
                         loop_config=loop_config,
                         cancel_event=cancel_event,
-                        lease_check=lease_check,
                         lease_worker_id=lease_worker_id,
                         fencing_token=fencing_token,
                         attachments=attachments,
@@ -874,7 +871,6 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                         task_id=task_id,
                         session_id=session_id,
                         status=final_run_status,
-                        lease_check=lease_check,
                         lease_worker_id=lease_worker_id,
                         fencing_token=fencing_token,
                     )
@@ -977,7 +973,6 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         agent_id: str,
         task_id: uuid.UUID,
         session_id: uuid.UUID,
-        lease_check: Callable[[], Awaitable[None]] | None = None,
         lease_worker_id: str | None = None,
         fencing_token: int | None = None,
     ) -> AgentRun:
@@ -986,8 +981,6 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         审批挂起后任务会被重投，此时复用该 Task 尚未终态的 Run：挂起期间
         Run 刻意保持非终态，另建新 Run 会让旧 Run 永久停在 pending。
         """
-        if lease_check is not None:
-            await lease_check()
         uow = self._uow_factory()
         async with uow as u:
             await self._lock_session_for_write(
@@ -1037,11 +1030,8 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         *,
         run_id: uuid.UUID,
         tenant_id: str,
-        lease_check: Callable[[], Awaitable[None]] | None = None,
     ) -> int:
         """统计 Run 已持久化的步骤数，作为续跑的 step_index 起点。"""
-        if lease_check is not None:
-            await lease_check()
         uow = self._uow_factory()
         async with uow as u:
             steps = await u.runs.list_steps(tenant_id=tenant_id, run_id=run_id)
@@ -1338,7 +1328,6 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         response: ModelResponse,
         model_config: dict[str, Any],
         agent_id: str = "generic-agent",
-        lease_check: Callable[[], Awaitable[None]] | None = None,
         lease_worker_id: str | None = None,
         fencing_token: int | None = None,
     ) -> None:
@@ -1349,8 +1338,6 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
             tenant_id=tenant_id,
             step_index=step_index,
         )
-        if lease_check is not None:
-            await lease_check()
         uow = self._uow_factory()
         async with uow as u:
             await self._lock_session_for_write(
@@ -1459,7 +1446,6 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         loop_config: LoopConfig,
         cancel_event: asyncio.Event,
         completed_tool_call_ids: Collection[str] | None = None,
-        lease_check: Callable[[], Awaitable[None]] | None = None,
         lease_worker_id: str | None = None,
         fencing_token: int | None = None,
         attachments: list[InlineAttachment] | None = None,
@@ -1497,7 +1483,6 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 tool_call=tc,
                 timeout_seconds=loop_config.tool_timeout_seconds,
                 cancel_event=cancel_event,
-                lease_check=lease_check,
                 lease_worker_id=lease_worker_id,
                 fencing_token=fencing_token,
                 attachments=attachments,
@@ -1541,7 +1526,6 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         tool_call: ToolCall,
         timeout_seconds: float,
         cancel_event: asyncio.Event,
-        lease_check: Callable[[], Awaitable[None]] | None = None,
         lease_worker_id: str | None = None,
         fencing_token: int | None = None,
         attachments: list[InlineAttachment] | None = None,
@@ -1566,8 +1550,6 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
             intent=f"执行工具 {tool_call.tool_name}（step_index={step_index}）",
             metadata={"tool_call_id": tool_call.id, "tool_name": tool_call.tool_name},
         )
-        if lease_check is not None:
-            await lease_check()
         uow = self._uow_factory()
         async with uow as u:
             await self._lock_session_for_write(
@@ -1778,9 +1760,6 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     "error_type": type(exc).__name__,
                 },
             )
-
-        if lease_check is not None:
-            await lease_check()
 
         # 更新 Operation 终态 + 写入 TOOL_RESULT / TOOL_ERROR 事件
         uow2 = self._uow_factory()
@@ -2061,13 +2040,10 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         task_id: uuid.UUID,
         session_id: uuid.UUID,
         status: RunStatus,
-        lease_check: Callable[[], Awaitable[None]] | None = None,
         lease_worker_id: str | None = None,
         fencing_token: int | None = None,
     ) -> None:
         """将 AgentRun 迁移到终态。"""
-        if lease_check is not None:
-            await lease_check()
         uow = self._uow_factory()
         async with uow as u:
             await self._lock_session_for_write(

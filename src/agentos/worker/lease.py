@@ -4,7 +4,11 @@
 - PostgreSQL 是租约状态的权威来源，不信任内存中的租约状态。
 - fencing_token 是单调递增的整数，执行任何写操作前必须校验当前租约仍有效。
 - 超时的租约可被其他 Worker 接管；接管前必须递增 fencing_token。
+- 到期即失去执行权：过期租约不能被原 Worker 续活（renew SQL 要求
+  expires_at > NOW()），否则 RecoveryScanner 重投后新执行者拿不到租约。
 - 续租失败时 Worker 必须立即停止执行，不得继续写入任何业务数据。
+- 所有过期判定与 TTL 计算统一用数据库 NOW()，Worker 不传本地时钟，
+  避免 Worker 与 PostgreSQL 时钟偏差造成边界误判。
 """
 
 from __future__ import annotations
@@ -13,7 +17,7 @@ import logging
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 
 import asyncpg  # type: ignore[import-untyped]
@@ -95,17 +99,17 @@ class LeaseRepository:
         worker_id: str,
         ttl_seconds: int = 60,
     ) -> Lease:
-        """尝试获取租约；已被持有且未超时时抛出 LeaseConflictError。"""
-        now = datetime.now(UTC)
-        expires_at = now + timedelta(seconds=ttl_seconds)
+        """尝试获取租约；已被持有且未超时时抛出 LeaseConflictError。
+
+        过期时间由数据库 NOW() 计算，避免 Worker 与 PostgreSQL 时钟偏差。
+        """
         pool = await self._pool()
         async with pool.acquire() as conn:
             row = await conn.fetchrow(
                 _SQL_LEASE_ACQUIRE,
                 str(task_id),
                 worker_id,
-                now,
-                expires_at,
+                ttl_seconds,
             )
         if row is None:
             raise LeaseConflictError(f"Task {task_id} 的租约已被其他 Worker 持有，无法获取")
@@ -125,16 +129,20 @@ class LeaseRepository:
         fencing_token: int,
         ttl_seconds: int = 60,
     ) -> Lease:
-        """续租；fencing_token 不匹配时（租约已被接管）抛出 LeaseExpiredError。"""
-        expires_at = datetime.now(UTC) + timedelta(seconds=ttl_seconds)
+        """续租；fencing_token 不匹配或租约已过期时抛出 LeaseExpiredError。
+
+        过期即失去执行权：SQL 额外要求 expires_at > NOW()，原 Worker 不能把
+        已失效的租约续活（否则 RecoveryScanner 重投后新执行者拿不到租约，
+        任务会永久卡在 pending）。过期时间同样由数据库 NOW() 计算。
+        """
         pool = await self._pool()
         async with pool.acquire() as conn:
             row = await conn.fetchrow(
                 _SQL_LEASE_RENEW,
-                expires_at,
                 str(task_id),
                 worker_id,
                 fencing_token,
+                ttl_seconds,
             )
         if row is None:
             raise LeaseExpiredError(
@@ -161,8 +169,10 @@ class LeaseRepository:
             )
 
     async def assert_current(self, lease: Lease) -> None:
-        """确认 lease 仍是当前有效 token；失效后禁止继续业务写入。"""
-        now = datetime.now(UTC)
+        """确认 lease 仍是当前有效 token；失效后禁止继续业务写入。
+
+        有效期判定由数据库 NOW() 完成，Worker 不传本地时钟。
+        """
         pool = await self._pool()
         async with pool.acquire() as conn:
             current = await conn.fetchval(
@@ -170,7 +180,6 @@ class LeaseRepository:
                 str(lease.task_id),
                 lease.worker_id,
                 lease.fencing_token,
-                now,
             )
         if current is None:
             raise LeaseExpiredError(
