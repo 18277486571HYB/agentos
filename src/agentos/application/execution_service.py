@@ -284,6 +284,9 @@ class ExecutionService:
                 raise NotFoundError("Execution", str(execution_id))
             if execution.is_terminal:
                 return execution
+            if execution.status == ExecutionStatus.CANCEL_REQUESTED:
+                # 已在取消流程中：重复请求幂等返回，不重复发消息。
+                return execution
 
             if execution.status == ExecutionStatus.QUEUED:
                 cancelled = execution.cancel_queued()

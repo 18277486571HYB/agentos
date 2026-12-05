@@ -33,9 +33,10 @@ from agentos.runtime.persistent_agent_loop import (
 from agentos.worker.lease import Lease, LeaseConflictError, LeaseExpiredError, LeaseRepository
 from agentos.worker.message import ExecutionMessage, TaskAction, TaskMessage
 
-# ExecutionStatus.QUEUED 的字面量：取消传播时 QUEUED 直接取消（无需后端确认），
-# RUNNING/CANCEL_REQUESTED 需要投递取消消息。
+# ExecutionStatus 字面量：取消传播时 QUEUED 直接取消（无需后端确认），
+# RUNNING 转取消请求并投递取消消息；CANCEL_REQUESTED 幂等跳过。
 _EXC_QUEUED = "queued"
+_EXC_RUNNING = "running"
 
 if TYPE_CHECKING:
     from agentos.domain.ports import UnitOfWork
@@ -405,8 +406,11 @@ class TaskHandler:
             for execution in pending_executions:
                 if execution.status == _EXC_QUEUED:
                     cancelled_exec = execution.cancel_queued()
-                else:
+                elif execution.status == _EXC_RUNNING:
+                    # CANCEL_REQUESTED 已是取消中，重复请求幂等跳过（不重复发消息）。
                     cancelled_exec = execution.request_cancel()
+                else:
+                    continue
                 if await u.executions.save_status_cas(
                     cancelled_exec, expected_status=execution.status
                 ):
