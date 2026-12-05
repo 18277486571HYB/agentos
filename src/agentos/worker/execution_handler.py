@@ -20,7 +20,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 
 from agentos.application.execution_backends.base import ExecutionBackend, ExecutionResult
 from agentos.domain.errors import ExecutionLeaseLostError
@@ -39,6 +39,9 @@ LOGGER = logging.getLogger(__name__)
 _RENEW_INTERVAL_SECONDS = 20
 _LEASE_TTL_SECONDS = 60
 
+# 完成通知 topic：与消费端（agentos.execution.completed）一致。
+EXECUTION_COMPLETED_TOPIC = "agentos.execution.completed"
+
 
 class ExecutionHandler:
     """Execution 消息处理器。"""
@@ -51,7 +54,6 @@ class ExecutionHandler:
         lease_repo: ExecutionLeaseRepository,
         inline_backend: ExecutionBackend,
         thread_backend: ExecutionBackend,
-        completion_publisher: Callable[[ExecutionMessage], Awaitable[None]] | None = None,
     ) -> None:
         self._worker_id = worker_id
         self._uow_factory = uow_factory
@@ -61,21 +63,29 @@ class ExecutionHandler:
             ExecutionMode.INLINE: inline_backend,
             ExecutionMode.THREAD: thread_backend,
         }
-        # 完成通知发布器：fenced 终态写入后调用（同一 UoW 事务内发布）；
-        # None 时只写状态不通知（单测与降级路径）。
-        self._completion_publisher = completion_publisher
 
     async def handle(self, message: ExecutionMessage) -> None:
-        """处理一条 Execution 消息；未知动作 skip。"""
-        if message.action == ExecutionAction.EXECUTE_EXECUTION:
-            await self._handle_execute(message)
-        elif message.action == ExecutionAction.CANCEL_EXECUTION:
-            await self._handle_cancel(message)
-        else:
-            LOGGER.warning(
-                "未知 ExecutionAction，跳过消息",
-                extra={"action": str(message.action), "execution_id": message.execution_id},
-            )
+        """处理一条 Execution 消息；未知动作 skip。
+
+        整个处理包裹在消息租户的数据库作用域内：租约池与 UoW 按当前租户
+        路由（多库部署），RLS 注入 app.tenant_id。与 TaskHandler.handle
+        同款包裹。
+        """
+        from agentos.infrastructure.postgres.tenant_context import tenant_scope
+
+        with tenant_scope(message.tenant_id):
+            if message.action == ExecutionAction.EXECUTE_EXECUTION:
+                await self._handle_execute(message)
+            elif message.action == ExecutionAction.CANCEL_EXECUTION:
+                await self._handle_cancel(message)
+            else:
+                LOGGER.warning(
+                    "未知 ExecutionAction，跳过消息",
+                    extra={
+                        "action": str(message.action),
+                        "execution_id": message.execution_id,
+                    },
+                )
 
     # ── 执行 ────────────────────────────────────────────────────────────
 
@@ -101,6 +111,7 @@ class ExecutionHandler:
                 execution,
                 error=f"执行模式 {execution.mode.value} 尚未实现",
             )
+            await self._release_quietly(execution)
             return
 
         cancel_event = asyncio.Event()
@@ -146,7 +157,7 @@ class ExecutionHandler:
                     pass
 
         if lease_lost:
-            # 租约被接管：静默停止，禁止再写状态。
+            # 租约被接管：静默停止，禁止再写状态，也不释放（租约归新持有者）。
             LOGGER.error(
                 "Execution 租约已被接管，立即停止",
                 extra={"execution_id": message.execution_id, "worker_id": self._worker_id},
@@ -155,17 +166,40 @@ class ExecutionHandler:
 
         if failure_reason is not None:
             await self._fail_with(execution, error=failure_reason)
+            await self._release_quietly(execution)
             return
         if result is None:
             await self._fail_with(execution, error="backend 未返回结果")
+            await self._release_quietly(execution)
             return
 
         await self._succeed(execution, result)
+        await self._release_quietly(execution)
+
+    async def _release_quietly(self, execution: Execution) -> None:
+        """执行结束后释放租约（失败静默——TTL 兜底过期，Recovery 可接管）。"""
+        try:
+            await self._lease_repo.release(
+                execution_id=execution.id,
+                worker_id=self._worker_id,
+                fencing_token=execution.fencing_token,
+            )
+        except Exception:
+            LOGGER.warning(
+                "Execution 租约释放失败，等待 TTL 过期",
+                extra={"execution_id": str(execution.id)},
+                exc_info=True,
+            )
 
     async def _claim(self, execution_id: uuid.UUID, tenant_id: str) -> Execution | None:
-        """原子领取 QUEUED 执行并获取租约；非 QUEUED 返回 None。"""
+        """原子领取 QUEUED 执行并获取租约；非 QUEUED 返回 None。
+
+        领取在 tenant_scope 内执行（调用方 handle 负责包裹）：租约池按
+        当前租户上下文路由到租户库，UoW 注入 app.tenant_id。
+        """
         lease = await self._lease_repo.acquire(
             execution_id=execution_id,
+            tenant_id=tenant_id,
             worker_id=self._worker_id,
             ttl_seconds=_LEASE_TTL_SECONDS,
         )
@@ -235,19 +269,28 @@ class ExecutionHandler:
                 )
 
     async def _succeed(self, execution: Execution, result: ExecutionResult) -> None:
-        """fenced 写 SUCCEEDED 终态 + Operation SUCCESS + 完成通知（同事务）。"""
+        """fenced 写 SUCCEEDED 终态 + Operation SUCCESS + 完成通知（同事务）。
+
+        expected_status 接受 RUNNING 与 CANCEL_REQUESTED：取消请求已发出但
+        工具先行完成时结果仍有效（领域状态机允许 cancel_requested→succeeded）。
+        """
         succeeded = execution.mark_succeeded(
             result={"output": result.output} if result.output else None,
             result_ref=result.result_ref,
         )
         uow = self._uow_factory()
         async with uow as u:
-            if not await u.executions.save_status_fenced(
-                succeeded,
-                worker_id=self._worker_id,
-                fencing_token=execution.fencing_token,
-                expected_status=ExecutionStatus.RUNNING,
-            ):
+            written = False
+            for expected in (ExecutionStatus.RUNNING, ExecutionStatus.CANCEL_REQUESTED):
+                if await u.executions.save_status_fenced(
+                    succeeded,
+                    worker_id=self._worker_id,
+                    fencing_token=execution.fencing_token,
+                    expected_status=expected,
+                ):
+                    written = True
+                    break
+            if not written:
                 LOGGER.error(
                     "Execution 终态写入被拒（租约校验失败）",
                     extra={"execution_id": str(execution.id)},
@@ -258,36 +301,55 @@ class ExecutionHandler:
                 await u.operations.save(
                     operation.resolve(OperationStatus.SUCCESS, result_summary="执行成功")
                 )
-            if self._completion_publisher is not None:
-                message = ExecutionMessage.for_execute(
-                    tenant_id=execution.tenant_id,
-                    execution_id=str(execution.id),
-                    task_id=str(execution.task_id),
-                    attempt=execution.attempt,
-                )
-                await u.outbox.publish(
-                    topic="agentos.executions.completed",
-                    payload=message.to_bytes(),
-                    idempotency_key=f"execution:completed:{execution.id}:{execution.attempt}",
-                    tenant_id=execution.tenant_id,
-                )
+            await self._publish_completion(u, execution, execution.attempt)
             await u.commit()
         LOGGER.info(
             "Execution 已完成",
             extra={"execution_id": str(execution.id), "tool_name": execution.tool_name},
         )
 
+    async def _publish_completion(
+        self, uow: UnitOfWork, execution: Execution, attempt: int
+    ) -> None:
+        """发布完成通知（同一事务内写 Outbox）。
+
+        完成通知不依赖注入的 publisher——ExecutionService.submit 之后
+        Agent 侧全靠它驱动恢复，缺失即 Task 永久挂起，因此直接写 Outbox
+        （Outbox 本身就是同事务提交的可靠投递，无需额外回调抽象）。
+        """
+        message = ExecutionMessage.for_completed(
+            tenant_id=execution.tenant_id,
+            execution_id=str(execution.id),
+            task_id=str(execution.task_id),
+            attempt=attempt,
+        )
+        await uow.outbox.publish(
+            topic=EXECUTION_COMPLETED_TOPIC,
+            payload=message.to_bytes(),
+            idempotency_key=message.idempotency_key,
+            tenant_id=execution.tenant_id,
+        )
+
     async def _fail_with(self, execution: Execution, *, error: str) -> None:
-        """fenced 写 FAILED 终态 + Operation FAILED。"""
+        """fenced 写 FAILED 终态 + Operation FAILED + 完成通知（同事务）。
+
+        失败同样要通知：Agent 挂起等待的是「批次全部进入可处理终态」，
+        失败的 Execution 不发通知会让 Task 永久卡在 WAITING_EXECUTION。
+        """
         failed = execution.mark_failed(error=error)
         uow = self._uow_factory()
         async with uow as u:
-            if not await u.executions.save_status_fenced(
-                failed,
-                worker_id=self._worker_id,
-                fencing_token=execution.fencing_token,
-                expected_status=ExecutionStatus.RUNNING,
-            ):
+            written = False
+            for expected in (ExecutionStatus.RUNNING, ExecutionStatus.CANCEL_REQUESTED):
+                if await u.executions.save_status_fenced(
+                    failed,
+                    worker_id=self._worker_id,
+                    fencing_token=execution.fencing_token,
+                    expected_status=expected,
+                ):
+                    written = True
+                    break
+            if not written:
                 LOGGER.error(
                     "Execution 失败写入被拒（租约校验失败）",
                     extra={"execution_id": str(execution.id)},
@@ -298,12 +360,21 @@ class ExecutionHandler:
                 await u.operations.save(
                     operation.resolve(OperationStatus.FAILED, result_summary=error)
                 )
+            await self._publish_completion(u, execution, execution.attempt)
             await u.commit()
 
     # ── 取消 ────────────────────────────────────────────────────────────
 
     async def _handle_cancel(self, message: ExecutionMessage) -> None:
-        """处理取消请求：通知 backend 后确认终态。"""
+        """处理取消请求：通知 backend 后按确认结果收敛终态。
+
+        backend.cancel 返回 True（后端确认已停止）才迁移 CANCELLED；
+        返回 False（thread 不可硬终止、inline 无句柄）时如实保持
+        CANCEL_REQUESTED——不伪造终态。真实收敛路径：
+        - 工具先行完成：_handle_execute 的 fenced 写按 CANCEL_REQUESTED
+          兜底接受（结果有效），并发完成通知；
+        - 一直没停：ExecutionRecoveryScanner 发现心跳过期后按模式处置。
+        """
         execution_id = uuid.UUID(message.execution_id)
         uow = self._uow_factory()
         async with uow as u:
@@ -312,18 +383,24 @@ class ExecutionHandler:
             return
 
         backend = self._backends.get(execution.mode)
+        confirmed = False
         if backend is not None:
-            await backend.cancel(execution_id)
+            confirmed = await backend.cancel(execution_id)
+        if not confirmed:
+            LOGGER.info(
+                "backend 无法确认停止，保持 CANCEL_REQUESTED 等待真实收敛",
+                extra={"execution_id": message.execution_id, "mode": execution.mode.value},
+            )
+            return
 
-        # backend.cancel 返回 False（thread 不可硬终止）时：执行若已完成则
-        # 结果有效（_handle_execute 会写 SUCCEEDED）；仍在跑则本处只能
-        # 如实标注——不伪造 CANCELLED，保持 CANCEL_REQUESTED 由 Recovery 收敛。
         cancelled = execution.mark_cancelled()
         uow2 = self._uow_factory()
         async with uow2 as u2:
             if await u2.executions.save_status_cas(
                 cancelled, expected_status=ExecutionStatus.CANCEL_REQUESTED
             ):
+                # 取消同样是可处理终态：发完成通知驱动 Agent 恢复。
+                await self._publish_completion(u2, cancelled, cancelled.attempt)
                 await u2.commit()
                 LOGGER.info(
                     "Execution 已取消",

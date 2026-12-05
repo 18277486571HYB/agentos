@@ -164,6 +164,7 @@ class ExecutionAction(StrEnum):
 
     EXECUTE_EXECUTION = "execute_execution"  # 触发 Execution Worker 领取并执行
     CANCEL_EXECUTION = "cancel_execution"  # 请求取消正在执行的 Execution
+    COMPLETED = "completed"  # 执行已进入可处理终态（完成/失败），通知恢复 Agent
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,6 +217,26 @@ class ExecutionMessage:
             action=ExecutionAction.CANCEL_EXECUTION,
             payload={},
             idempotency_key=f"execution:cancel:{execution_id}",
+        )
+
+    @classmethod
+    def for_completed(
+        cls,
+        *,
+        tenant_id: str,
+        execution_id: str,
+        task_id: str,
+        attempt: int,
+    ) -> ExecutionMessage:
+        """构造完成通知消息；幂等键带 attempt——重试重投不撞 Outbox 唯一键。"""
+        return cls(
+            message_id=str(uuid.uuid4()),
+            tenant_id=tenant_id,
+            execution_id=execution_id,
+            task_id=task_id,
+            action=ExecutionAction.COMPLETED,
+            payload={"attempt": attempt},
+            idempotency_key=f"execution:completed:{execution_id}:{attempt}",
         )
 
     def to_bytes(self) -> bytes:

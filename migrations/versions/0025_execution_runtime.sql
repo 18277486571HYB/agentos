@@ -69,8 +69,9 @@ CREATE INDEX IF NOT EXISTS idx_executions_queued
     WHERE status = 'queued';
 
 -- ── 2. execution_leases ────────────────────────────────────────────────────
--- 行含 tenant_id：与业务表同口径纳入 RLS（区别于 task_leases 的全局控制面，
--- Execution 租约按租户隔离，租户 Worker 只能看到本租户的执行租约）。
+-- 不加 RLS：租约操作走裸池连接（不在 UoW 事务内），与 task_leases 同为
+-- Worker 控制面。tenant_id 列保留用于审计与多库路由定位；行级隔离由
+-- 「租约只按 execution_id 定位、execution 行受 RLS 保护」间接保证。
 
 CREATE TABLE IF NOT EXISTS execution_leases (
     execution_id   UUID         PRIMARY KEY,
@@ -103,7 +104,7 @@ DO $$
 DECLARE
     t TEXT;
 BEGIN
-    FOREACH t IN ARRAY ARRAY['executions', 'execution_leases']
+    FOREACH t IN ARRAY ARRAY['executions']
     LOOP
         EXECUTE format('DROP POLICY IF EXISTS tenant_isolation ON %I', t);
         EXECUTE format(
@@ -115,3 +116,6 @@ BEGIN
     END LOOP;
 END
 $$;
+
+-- execution_leases 撤销 RLS（租约控制面与 task_leases 同口径）。
+DROP POLICY IF EXISTS tenant_isolation ON execution_leases;
