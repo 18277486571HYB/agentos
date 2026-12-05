@@ -23,6 +23,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from typing import Annotated, Any
@@ -225,7 +226,8 @@ async def _read_package(file: UploadFile) -> PluginPackage:
             status_code=413,
             detail=f"插件包过大，上限为 {MAX_PACKAGE_BYTES} 字节",
         )
-    return parse_plugin_package(data)
+    # zip 解析是同步 CPU 操作，防御性 offload 到线程池，不阻塞事件循环。
+    return await asyncio.to_thread(parse_plugin_package, data)
 
 
 def _preview_response(package: PluginPackage) -> PluginPackagePreview:

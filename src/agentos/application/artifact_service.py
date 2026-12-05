@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -60,7 +61,9 @@ class ArtifactApplicationService:
                 raise NotFoundError("Artifact", str(artifact_id))
         path = self._resolve_path(artifact)
         try:
-            content = path.read_bytes()
+            # 产物可能很大，同步 read_bytes 会阻塞 API 事件循环；
+            # 写路径已用 to_thread 隔离，读路径对称处理。
+            content = await asyncio.to_thread(path.read_bytes)
         except OSError as exc:
             raise NotFoundError("Artifact", str(artifact_id)) from exc
         return artifact, content
