@@ -14,9 +14,10 @@ from __future__ import annotations
 
 import hashlib
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
+from agentos.application.ports.skill_sync_message import SkillSyncMessage
 from agentos.application.skill_governance import (
     MAX_INSTRUCTIONS_CHARS,
     MAX_SKILL_DESCRIPTION_CHARS,
@@ -44,10 +45,14 @@ class SkillService:
         uow_factory: UowFactory,
         *,
         require_review: bool = False,
+        sync_targets_provider: Callable[[], Awaitable[list[str]]] | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         # 独立于插件的审核开关：AGENTOS_SKILL_REQUIRE_REVIEW。
         self._require_review = require_review
+        # 平台 Skill 传播的目标租户枚举器（API 装配层注入）；None 时平台
+        # 写操作不产出同步消息（单库模式/未装配，传播由启动补偿兜底）。
+        self._sync_targets_provider = sync_targets_provider
 
     async def upload_skill(
         self,
@@ -127,6 +132,7 @@ class SkillService:
             await uow.skills.save(skill)
             for row in resource_rows:
                 await uow.skills.save_resource(row)
+            await self._publish_sync_messages(uow, skill, tenant_id, "upload")
             await uow.commit()
         return skill
 
@@ -141,6 +147,7 @@ class SkillService:
             except SkillStatusError as exc:
                 raise ConflictError(str(exc)) from exc
             await uow.skills.save(approved)
+            await self._publish_sync_messages(uow, approved, tenant_id, "approve")
             await uow.commit()
         return approved
 
@@ -155,6 +162,7 @@ class SkillService:
             except SkillStatusError as exc:
                 raise ConflictError(str(exc)) from exc
             await uow.skills.save(installed)
+            await self._publish_sync_messages(uow, installed, tenant_id, "install")
             await uow.commit()
         return installed
 
@@ -169,6 +177,7 @@ class SkillService:
             except SkillStatusError as exc:
                 raise ConflictError(str(exc)) from exc
             await uow.skills.save(disabled)
+            await self._publish_sync_messages(uow, disabled, tenant_id, "uninstall")
             await uow.commit()
         return disabled
 
@@ -211,6 +220,38 @@ class SkillService:
         if resource is None:
             raise NotFoundError("SkillResource", path)
         return resource
+
+    async def _publish_sync_messages(
+        self,
+        uow: UnitOfWork,
+        skill: Skill,
+        tenant_id: str,
+        operation: str,
+    ) -> None:
+        """在同一事务里写 Skill 同步 Outbox 消息（平台作用域写操作）。
+
+        租户作用域的 Skill 只存在于本租户库，无需传播。平台作用域写进
+        控制库后必须复制进每个租户库：此前由路由层在 API 进程内直接扇出，
+        租户库暂不可用时该租户长期拿旧版本；改走 Outbox 后由 Worker 消费
+        重试（3 次后进 DLQ），传播可靠性由消息链保证。
+        """
+        if tenant_id != PLATFORM_TENANT_ID or self._sync_targets_provider is None:
+            return
+        targets = await self._sync_targets_provider()
+        for target in targets:
+            message = SkillSyncMessage(
+                tenant_id=tenant_id,
+                target_tenant_id=target,
+                operation=operation,
+                skill_name=skill.name,
+                version=skill.version,
+            )
+            await uow.outbox.publish(
+                topic="agentos.skills.sync",
+                payload=message.to_bytes(),
+                idempotency_key=message.idempotency_key,
+                tenant_id=tenant_id,
+            )
 
 
 def _content_hash(content: str) -> str:

@@ -157,20 +157,14 @@ def _get_service(request: Request) -> SkillService:
         raise HTTPException(status_code=503, detail="服务未就绪")
     config = request.app.state.config
     require_review = bool(getattr(config, "skill_require_review", False))
-    return SkillService(uow_factory=uow_factory, require_review=require_review)
-
-
-async def _propagate_to_tenant_databases(request: Request, tenant_id: str) -> None:
-    """平台作用域的写操作传播到租户库（分库模式）；失败不阻断，启动补偿。"""
-    if tenant_id != PLATFORM_TENANT_ID:
-        return
-    sync = getattr(request.app.state.container, "skill_sync", None)
-    if sync is None:
-        return
-    try:
-        await sync.sync_all()
-    except Exception:
-        LOGGER.exception("平台 Skill 向租户库传播失败（API 重启时会重试）")
+    # 平台 Skill 传播的目标租户枚举器：分库模式枚举租户库，单库模式为空列表
+    # （不产出同步消息，传播空操作）。
+    sync_targets_provider = getattr(request.app.state.container, "skill_sync_targets", None)
+    return SkillService(
+        uow_factory=uow_factory,
+        require_review=require_review,
+        sync_targets_provider=sync_targets_provider,
+    )
 
 
 # ── zip Skill 包 ──────────────────────────────────────────────────────────
@@ -234,7 +228,6 @@ async def upload_skill(
         )
     except ConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    await _propagate_to_tenant_databases(request, tenant_id)
     return _to_response(skill)
 
 
@@ -283,7 +276,6 @@ async def upload_skill_package(
         )
     except ConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    await _propagate_to_tenant_databases(request, tenant_id)
     return _to_response(skill)
 
 
@@ -387,7 +379,6 @@ async def approve_skill(
         "Skill 已审批",
         extra={"skill_id": str(skill.id), "tenant_id": tenant_id, "actor": principal.user_id},
     )
-    await _propagate_to_tenant_databases(request, tenant_id)
     return _to_response(skill)
 
 
@@ -408,7 +399,6 @@ async def install_skill(
         raise HTTPException(status_code=404, detail="Skill 不存在") from exc
     except ConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    await _propagate_to_tenant_databases(request, tenant_id)
     return _to_response(skill)
 
 
@@ -429,5 +419,4 @@ async def uninstall_skill(
         raise HTTPException(status_code=404, detail="Skill 不存在") from exc
     except ConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    await _propagate_to_tenant_databases(request, tenant_id)
     return _to_response(skill)

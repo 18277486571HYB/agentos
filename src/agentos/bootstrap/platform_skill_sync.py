@@ -87,6 +87,31 @@ class PlatformSkillSync:
             extra={"tenant_id": tenant_id},
         )
 
+    async def snapshot_for(self, *, name: str, version: str) -> _Snapshot | None:
+        """按 (name, version) 从控制库读取单个 Skill 快照（同步消息消费用）。
+
+        找不到返回 None——消息引用了已删除的 Skill，消费方应按不可重试处理。
+        """
+        if not self._pool_manager.multi_db_enabled:
+            return None
+        uow = self._source_uow_factory()
+        with tenant_scope(PLATFORM_TENANT_ID):
+            async with uow as u:
+                skill = await u.skills.get_by_name_version(name, version, PLATFORM_TENANT_ID)
+                if skill is None:
+                    return None
+                resources = await u.skills.list_resources(
+                    skill_id=skill.id, tenant_id=PLATFORM_TENANT_ID
+                )
+                snapshot = _Snapshot()
+                snapshot.skills.append((skill, resources))
+        return snapshot
+
+    async def apply_snapshot(self, snapshot: _Snapshot, *, target_tenant_id: str) -> None:
+        """把快照写入指定租户库（同步消息消费用）。"""
+        pool = await self._pool_manager.pool_for(target_tenant_id)
+        await self._apply(pool, snapshot)
+
     async def _snapshot(self) -> _Snapshot:
         """读取控制库中平台归主的 Skill 及其资源。"""
         uow = self._source_uow_factory()

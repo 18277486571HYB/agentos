@@ -344,6 +344,26 @@ async def run_worker(config: AppConfig) -> None:
             routing_key=INDEX_ROUTING_KEY,
         )
 
+        # 平台 Skill 同步消费者：API 把平台作用域写操作写进 Outbox（topic
+        # agentos.skills.sync），这里逐租户库复制。单库模式 handler 直接跳过。
+        from agentos.bootstrap.platform_skill_sync import PlatformSkillSync
+        from agentos.worker.skill_sync_consumer import SkillSyncConsumer
+        from agentos.worker.skill_sync_handler import SkillSyncHandler
+
+        skill_sync = PlatformSkillSync(
+            source_uow_factory=typed_control_uow_factory,
+            pool_manager=tenant_pools,
+        )
+        skill_sync_handler = SkillSyncHandler(
+            sync=skill_sync,
+            multi_db_enabled=tenant_pools.multi_db_enabled,
+        )
+        skill_sync_consumer = SkillSyncConsumer(
+            url=config.rabbitmq_url,
+            handler=skill_sync_handler,
+            exchange_name=config.rabbitmq_exchange,
+        )
+
         background_tasks.extend(
             [
                 asyncio.create_task(outbox_relay.run_forever(), name="outbox-relay"),
@@ -362,6 +382,9 @@ async def run_worker(config: AppConfig) -> None:
         # 永真判断已移除：index_consumer 无条件构造，这里必然非空。
         background_tasks.append(
             asyncio.create_task(index_consumer.run_forever(), name="event-index-consumer")
+        )
+        background_tasks.append(
+            asyncio.create_task(skill_sync_consumer.run_forever(), name="skill-sync-consumer")
         )
         if settings_bus is not None:
             settings_listen_task = asyncio.create_task(

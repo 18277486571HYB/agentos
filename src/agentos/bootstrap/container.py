@@ -82,6 +82,8 @@ class ApplicationContainer:
     plugin_sync: PlatformPluginSync | None = None
     # 平台 Skill 向租户库的传播器（分库模式）：启动时全量同步，写操作后即时触发。
     skill_sync: PlatformSkillSync | None = None
+    # 平台 Skill 同步消息的目标租户枚举器（分库模式）：SkillService 写 outbox 用。
+    skill_sync_targets: Any | None = None
     # 内置工具可见范围的跨库传播器（分库模式）：调整可见范围后由服务触发。
     # 租户状态守卫：entry 校验 suspended/deleted，避免暂停后旧令牌继续可用。
     tenant_status_guard: TenantStatusGuard | None = None

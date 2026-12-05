@@ -337,6 +337,17 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 compressor_model=config.compressor_model,
             )
 
+        # 平台 Skill 同步消息的目标租户枚举器：分库模式枚举租户库（目录），
+        # 单库模式空列表（SkillService 不产出同步消息）。
+        async def _skill_sync_targets() -> list[str]:
+            if not tenant_pools.multi_db_enabled:
+                return []
+            from agentos.bootstrap.tenant_routing import list_authorization_tenant_ids
+
+            return await list_authorization_tenant_ids(
+                tenant_pools, control_pool=metrics_pool or pool
+            )
+
         app.state.container = replace(
             app.state.container,
             run_repository=repo,
@@ -347,6 +358,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             context_engine_factory=_context_engine_factory,
             plugin_sync=platform_plugin_sync,
             skill_sync=platform_skill_sync,
+            skill_sync_targets=_skill_sync_targets,
             usage_service=UsageQueryService(uow_factory=typed_uow_factory),
         )
         LOGGER.info(
