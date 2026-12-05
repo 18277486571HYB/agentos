@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable
-from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
 
@@ -115,13 +114,15 @@ class PostgresUnitOfWork:
         worker_id: str,
         fencing_token: int,
     ) -> bool:
-        """在当前事务中锁住有效 lease 行，阻止接管直到事务结束。"""
+        """在当前事务中锁住有效 lease 行，阻止接管直到事务结束。
+
+        有效期由 SQL 内的 NOW() 判定，Worker 不传本地时钟。
+        """
         row = await self._conn.fetchrow(
             _SQL_LEASE_LOCK,
             str(task_id),
             worker_id,
             fencing_token,
-            datetime.now(UTC),
         )
         return row is not None
 

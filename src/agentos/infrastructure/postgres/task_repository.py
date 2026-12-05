@@ -165,7 +165,11 @@ class PostgresTaskRepository:
         fencing_token: int,
         expected_status: TaskStatus | None = None,
     ) -> bool:
-        """仅在当前 Worker 持有有效 lease 时更新 Task，并锁住 lease 行。"""
+        """仅在当前 Worker 持有有效 lease 时更新 Task，并锁住 lease 行。
+
+        lease 有效性由 SQL 内的 NOW() 判定，Worker 不再传入本地时钟，
+        避免 Worker 与 PostgreSQL 时钟偏差造成边界误判。
+        """
         row = await self._conn.fetchrow(
             _SQL_SAVE_FENCED,
             str(task.id),
@@ -180,7 +184,6 @@ class PostgresTaskRepository:
             task.finished_at,
             worker_id,
             fencing_token,
-            datetime.now(UTC),
             expected_status.value if expected_status is not None else None,
         )
         return row is not None
