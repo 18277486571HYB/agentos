@@ -201,7 +201,9 @@ class TaskHandler:
                 if task is None or task.is_terminal:
                     return
                 if session.status == SessionStatus.WAITING:
-                    # 审批通过后重投续跑：Session 与 Task 一起回到 RUNNING。
+                    # 审批通过/Execution 完成后重投续跑：Session 与 Task 一起
+                    # 回到 RUNNING（Task 侧 WAITING_EXECUTION 由 save_fenced
+                    # 的 expected_status CAS 保护）。
                     await u.sessions.save(session.with_status(SessionStatus.RUNNING))
 
                 if not await u.lock_task_lease(
@@ -256,6 +258,16 @@ class TaskHandler:
                 # 高危工具等待人工审批：Task/Session 转 WAITING（fenced），
                 # finally 统一释放 lease；决策/超时后任务重投恢复执行。
                 await self._mark_waiting_for_approval(
+                    task_id=task_id,
+                    tenant_id=tenant_id,
+                    lease=lease,
+                )
+                return
+            if result.finish_reason == "waiting_execution":
+                # durable 工具已提交 Execution：Task/Session 转 WAITING_EXECUTION
+                # （fenced），finally 统一释放 lease；Execution Worker 完成后由
+                # Completion Handler 恢复任务，不经 RecoveryScanner（候选排除）。
+                await self._mark_waiting_for_execution(
                     task_id=task_id,
                     tenant_id=tenant_id,
                     lease=lease,
@@ -597,6 +609,61 @@ class TaskHandler:
             await u.commit()
         LOGGER.info(
             "Task 已转入等待人工审批",
+            extra={"task_id": str(task_id), "tenant_id": tenant_id},
+        )
+
+    async def _mark_waiting_for_execution(
+        self,
+        *,
+        task_id: uuid.UUID,
+        tenant_id: str,
+        lease: Lease,
+    ) -> None:
+        """将执行中的 Task/Session 迁移到 WAITING_EXECUTION（等待长工具执行完成）。
+
+        与 _mark_waiting_for_approval 同款 fenced 写法：lease fencing 校验失败
+        说明本 Worker 已失去执行权，交出状态写入。WAITING_EXECUTION 之后
+        finally 释放 lease，任务由 Execution 完成通知驱动恢复（Completion
+        Handler bump generation 重投），不经 RecoveryScanner。
+        """
+        uow = self._uow_factory()
+        async with uow as u:
+            task = await u.tasks.get(task_id, tenant_id)
+            if task is None or task.is_terminal:
+                return
+            session = await u.sessions.get_for_update(task.session_id, tenant_id)
+            if session is None:
+                LOGGER.warning(
+                    "Task 转等待执行时找不到 Session，跳过 Session 状态更新",
+                    extra={"task_id": str(task_id), "tenant_id": tenant_id},
+                )
+            if not await u.lock_task_lease(
+                task_id=task_id,
+                worker_id=lease.worker_id,
+                fencing_token=lease.fencing_token,
+            ):
+                raise LeaseExpiredError("Task lease fencing 校验失败")
+            waiting = task.with_status(TaskStatus.WAITING_EXECUTION)
+            if not await u.tasks.save_fenced(
+                waiting,
+                worker_id=lease.worker_id,
+                fencing_token=lease.fencing_token,
+                expected_status=TaskStatus.RUNNING,
+            ):
+                raise LeaseExpiredError("Task lease fencing 校验失败")
+            if session is not None and session.status == SessionStatus.RUNNING:
+                await u.sessions.save(session.with_status(SessionStatus.WAITING))
+            waiting_event = AgentEvent.create(
+                tenant_id=tenant_id,
+                session_id=task.session_id,
+                event_type=EventType.TASK_PAUSED,
+                task_id=task_id,
+                payload={"reason": "waiting_execution"},
+            )
+            await u.events.append(waiting_event)
+            await u.commit()
+        LOGGER.info(
+            "Task 已转入等待 Execution 完成",
             extra={"task_id": str(task_id), "tenant_id": tenant_id},
         )
 
