@@ -875,6 +875,14 @@ class ExecutionRepository(Protocol):
         """
         ...
 
+    async def requeue_by_id(self, *, execution_id: uuid.UUID, tenant_id: str) -> Execution | None:
+        """按精确 id 原子重排队一条过期执行；未命中返回 None。
+
+        SQL 侧校验 RUNNING / attempt 上限 / lease 过期；attempt 由 SQL 递增，
+        重排队与消息发布在同一事务原子生效。
+        """
+        ...
+
     async def list_by_task(self, tenant_id: str, task_id: uuid.UUID) -> list[Execution]:
         """列出任务的全部执行记录（审计/恢复判断）。"""
         ...
