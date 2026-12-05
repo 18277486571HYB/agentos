@@ -36,6 +36,12 @@ class ExecutionSubmitRequest:
     user_id: str | None = None
     max_attempts: int = 3
     intent: str = ""
+    # 工具调用参数：随 Execution 持久化，Worker 重建 ToolCall 必需。
+    tool_args: dict[str, object] | None = None
+    # 内联附件（base64 字典列表）：跨进程传递给 Execution Worker。
+    attachments: list[dict[str, str]] | None = None
+    # 调用方派生的 Operation ID（Loop 预检已建账本时传入，保持单条账本）。
+    operation_id: str | None = None
 
 
 @runtime_checkable

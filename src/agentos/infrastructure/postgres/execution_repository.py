@@ -112,6 +112,35 @@ class PostgresExecutionRepository:
             execution.idempotency_key,
             _jsonb(execution.progress),
             execution.created_at,
+            None,  # operation_id_override：调用方派生时由 insert_with_operation_id 使用
+        )
+        return row is not None
+
+    async def insert_with_operation_id(self, execution: Execution, operation_id: str) -> bool:
+        """插入执行记录并把 operation_id 覆写为调用方派生的稳定值。
+
+        Loop 预检已建账本（exec-{task_id}-{tool_call_id}）时使用：
+        Execution 与 Operation 一一对应，不再生成第二条随机账本。
+        """
+        row = await self._conn.fetchrow(
+            _SQL_INSERT,
+            str(execution.id),
+            execution.tenant_id,
+            execution.user_id,
+            str(execution.task_id),
+            str(execution.run_id) if execution.run_id else None,
+            execution.step_id,
+            execution.tool_call_id,
+            execution.operation_id,
+            execution.tool_name,
+            execution.mode.value,
+            execution.status.value,
+            execution.max_attempts,
+            execution.timeout_seconds,
+            execution.idempotency_key,
+            _jsonb(execution.progress),
+            execution.created_at,
+            operation_id,
         )
         return row is not None
 
