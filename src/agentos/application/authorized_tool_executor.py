@@ -39,6 +39,7 @@ from agentos.application.ports.tool_executor import (
     ToolAuthorizationError,
     ToolExecutorError,
     ToolNotFoundError,
+    ToolPrecheckPassed,
 )
 from agentos.domain.authorization_snapshot import (
     AuthorizationContext,
@@ -149,6 +150,7 @@ class AuthorizedToolExecutor:
         operation_id: str | None = None,
         approval_policy: str = "none",
         approval_timeout_seconds: int = 900,
+        dry_run: bool = False,
     ) -> ToolResult:
         """解析工具 → 校验会话范围与授权 → 校验权限快照 → 审批闸 → 分派执行。
 
@@ -230,6 +232,10 @@ class AuthorizedToolExecutor:
         endpoint = tool.runtime_endpoint
         if not endpoint:
             raise ToolExecutorError(f"工具 {call.tool_name!r} 未配置 runtime_endpoint，无法调用")
+        if dry_run:
+            # durable 提交前的执行闸预检：全部闸（范围/主体/授权/策略/
+            # 配额/审批）已放行，endpoint 未分派——真实工具零执行。
+            raise ToolPrecheckPassed(f"工具 {call.tool_name!r} 执行闸预检通过（dry-run）")
         return await self._endpoint_executor.execute_endpoint(
             call,
             endpoint=endpoint,

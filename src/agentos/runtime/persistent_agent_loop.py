@@ -27,6 +27,7 @@ from agentos.application.ports.tool_executor import (
     ToolExecutor,
     ToolExecutorError,
     ToolNotFoundError,
+    ToolPrecheckPassed,
 )
 from agentos.application.usage_ledger import save_usage_metrics
 from agentos.capability.attachment_catalog import DEFAULT_CATALOG
@@ -62,7 +63,6 @@ from agentos.domain.tool import Tool
 from agentos.domain.tool_authorization import SYSTEM_CODE
 from agentos.domain.usage import UsageCategory, UsageRecord
 from agentos.prompts import load_base_agent_prompt
-from agentos.runtime._precheck_sentinel import DurablePrecheckPassed as _DurablePrecheckPassed
 from agentos.runtime.context import AgentContext
 from agentos.runtime.loop import AgentLoop
 from agentos.runtime.skill_loader import (
@@ -237,12 +237,6 @@ class _ExecutionPending(Exception):
         self.execution_id = execution_id
         self.tool_call_id = tool_call_id
         self.tool_name = tool_name
-
-
-# 预检哨兵工具名：下划线开头，与租户工具命名空间隔离；不会出现在模型
-# 的工具清单里（不注册到 tool_registry，仅在执行器注册表中存在）。
-# 哨兵异常类型 DurablePrecheckPassed 已在模块顶部导入（_DurablePrecheckPassed）。
-_DURABLE_PRECHECK_SENTINEL_TOOL = "__agentos_durable_precheck__"
 
 
 class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]):
@@ -1765,8 +1759,6 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 if durable_tool is not None:
                     # 闸序保留：先走一遍执行闸的预检（授权/范围/审批，dry-run
                     # 不真正分派 endpoint），闸通过才允许提交 Execution。
-                    # 执行闸的 endpoint 分派用 ToolExecutorError 类哨兵短路：
-                    # 由 AuthorizedToolExecutor 提供 dry_run 能力（见其实现）。
                     await self._precheck_tool_gates(
                         tool_call=tool_call,
                         tenant_id=tenant_id,
@@ -2074,26 +2066,18 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
     ) -> None:
         """durable 提交前的执行闸预检：范围/主体/授权/策略/配额/审批。
 
-        复用 AuthorizedToolExecutor 的全部闸序——通过执行器的一个「必失败
-        哨兵工具名」触发闸逻辑后，闸全部通过时在 endpoint 分派前抛出
-        哨兵异常，由本方法捕获（= 预检通过）。闸拒绝（范围外/无权限/
-        审批挂起/审批拒绝/配额超限）时异常原样传播：
+        以 ``dry_run=True`` 复用 AuthorizedToolExecutor 的全部闸序：闸全部
+        通过时执行器在 endpoint 分派前抛 ``ToolPrecheckPassed``（真实工具
+        零执行、副作用零发生），本方法捕获即视为预检通过。闸拒绝时异常
+        原样传播：
         - ToolApprovalRequiredError / ToolApprovalDeniedError 由
           _execute_one_tool 的既有 except 分支处理（APPROVAL_REQUESTED
           事件、挂起语义与 inline 完全一致）；
         - ToolAuthorizationError / ToolNotFoundError 记 FAILED 反馈模型。
-        闸通过后副作用尚未发生（哨兵在分派前短路），提交 Execution 安全。
         """
-        sentinel_call = ToolCall(
-            id=tool_call.id,
-            tool_name=_DURABLE_PRECHECK_SENTINEL_TOOL,
-            args=dict(tool_call.args),
-            call_type=tool_call.call_type,
-            arguments_json=tool_call.arguments_json,
-        )
         try:
-            await self._tool_executor.execute(
-                sentinel_call,
+            result = await self._tool_executor.execute(
+                tool_call,
                 tenant_id=tenant_id,
                 run_id=str(run_id),
                 step_id=tool_call.id,
@@ -2107,29 +2091,16 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 operation_id=operation_id,
                 approval_policy=(settings or _DEFAULT_SETTINGS).approval_policy,
                 approval_timeout_seconds=(settings or _DEFAULT_SETTINGS).approval_timeout_seconds,
+                dry_run=True,
             )
-        except ToolApprovalRequiredError:
-            raise
-        except ToolApprovalDeniedError:
-            raise
-        except ToolNotFoundError:
-            raise
-        except ToolAuthorizationError:
-            raise
-        except _DurablePrecheckPassed:
-            # 闸全部通过、endpoint 分派前被哨兵短路：预检通过。
+        except ToolPrecheckPassed:
+            # 闸全部通过、endpoint 分派前短路：预检通过。
             return
-        except Exception as exc:
-            # 哨兵实现抛 DurablePrecheckPassed（runtime._precheck_sentinel），
-            # 但 InProcessToolExecutor 会把任意工具异常包装成 ToolResult
-            # error 输出或 ToolExecutorError——哨兵的异常文本可被识别。
-            if "durable 预检通过" in str(exc):
-                return
-            raise
-        # 无异常返回 = 执行器把哨兵当普通工具执行成功了：不可能（哨兵注册
-        # 为必抛实现），出现即装配错误，显式失败而非静默放行。
+        # 执行器忽略了 dry_run 并真实执行了工具（返回 ToolResult）：装配错误。
+        # 显式失败而非静默放行，避免随后提交 Execution 造成二次执行。
         raise ToolExecutorError(
-            f"durable 预检哨兵 {_DURABLE_PRECHECK_SENTINEL_TOOL!r} 未被短路，装配错误"
+            f"执行器未实现 dry_run 预检，工具 {tool_call.tool_name!r} 已被真实执行；"
+            f"请确认注入的是 AuthorizedToolExecutor（返回值：{result!r}）"
         )
 
     async def _submit_durable_execution(
