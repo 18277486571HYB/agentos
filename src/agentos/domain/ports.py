@@ -27,6 +27,7 @@ from agentos.domain.authorization_snapshot import (
     AuthorizationSnapshotSubject,
 )
 from agentos.domain.event import AgentEvent
+from agentos.domain.execution import Execution, ExecutionLease, ExecutionStatus
 from agentos.domain.loop import DeltaCallback, LoopConfig, ModelResponse
 from agentos.domain.operation import Operation
 from agentos.domain.plugin import Plugin, PluginStatus
@@ -785,6 +786,145 @@ class OperationRepository(Protocol):
         ...
 
 
+@runtime_checkable
+class ExecutionRepository(Protocol):
+    """Execution 执行生命周期持久化端口。
+
+    Execution 是一次具体工具调用的独立执行记录：Agent 提交、Execution Worker
+    领取执行、完成后恢复 Agent。恢复语义：按 (tenant_id, task_id, tool_call_id)
+    精确找回，SUCCEEDED 免重执行，UNKNOWN 禁止盲目重试。
+    """
+
+    async def insert(self, execution: Execution) -> bool:
+        """新增 QUEUED 执行记录；幂等键冲突时返回 False（已存在）。
+
+        由数据库 UNIQUE(tenant_id, idempotency_key) 兜底并发提交。
+        """
+        ...
+
+    async def get(self, execution_id: uuid.UUID, tenant_id: str) -> Execution | None:
+        """按 id 查询执行记录；不存在或不属于该租户时返回 None。"""
+        ...
+
+    async def get_by_tool_call(
+        self, *, tenant_id: str, task_id: uuid.UUID, tool_call_id: str
+    ) -> Execution | None:
+        """按工具调用关联查询（恢复路径：找回原执行，不重新提交）。"""
+        ...
+
+    async def save_status(self, execution: Execution) -> bool:
+        """按预期状态 CAS 更新执行记录（inline 同步路径，无 lease 校验）。
+
+        WHERE id AND status = expected_status；未命中返回 False。
+        """
+        ...
+
+    async def save_status_fenced(
+        self,
+        execution: Execution,
+        *,
+        worker_id: str,
+        fencing_token: int,
+        expected_status: ExecutionStatus | None = None,
+    ) -> bool:
+        """fenced 更新：事务内校验有效 Execution Lease 后写入（durable 路径）。
+
+        校验 execution_leases 的 worker_id + fencing_token + expires_at > NOW()；
+        任一不匹配或 expected_status CAS 未命中返回 False，禁止写入。
+        """
+        ...
+
+    async def claim_queued(
+        self,
+        *,
+        worker_id: str,
+        fencing_token: int,
+        limit: int,
+    ) -> list[Execution]:
+        """原子领取一批 QUEUED 执行（FOR UPDATE SKIP LOCKED，QUEUED→RUNNING）。"""
+        ...
+
+    async def requeue_stale(
+        self,
+        *,
+        limit: int,
+    ) -> list[Execution]:
+        """领取一批 RUNNING 但 Execution Lease 已过期的执行并重排队（attempt+1）。
+
+        仅本地可幂等重试的任务；调用方（ExecutionRecovery）需检查 attempts。
+        """
+        ...
+
+    async def list_by_task(self, tenant_id: str, task_id: uuid.UUID) -> list[Execution]:
+        """列出任务的全部执行记录（审计/恢复判断）。"""
+        ...
+
+    async def list_pending_by_task(self, tenant_id: str, task_id: uuid.UUID) -> list[Execution]:
+        """列出任务仍在等待真实结果的执行（queued/running/cancel_requested）。
+
+        Completion Handler 判断「批次是否全部完成」的唯一依据。
+        """
+        ...
+
+    async def list_stale_running(self, *, before: datetime, limit: int) -> list[Execution]:
+        """列出 RUNNING 且心跳早于 before 的执行（Recovery 扫描候选）。"""
+        ...
+
+    async def heartbeat(self, execution_id: uuid.UUID, tenant_id: str) -> None:
+        """更新心跳时间戳（Worker 续租时同步调用）。"""
+        ...
+
+
+@runtime_checkable
+class ExecutionLeaseRepository(Protocol):
+    """Execution Lease 持久化端口（独立于 Task Lease，独立 fencing token）。
+
+    保护工具执行的生命周期：Worker 崩溃/卡死后由 Execution Recovery 接管。
+    """
+
+    async def acquire(
+        self,
+        *,
+        execution_id: uuid.UUID,
+        worker_id: str,
+        ttl_seconds: int,
+    ) -> ExecutionLease:
+        """获取租约；已被持有且未超时（接管判定 expires_at < NOW()）时抛冲突。
+
+        接管时 fencing_token + 1；时间统一取数据库 NOW()。
+        """
+        ...
+
+    async def renew(
+        self,
+        *,
+        execution_id: uuid.UUID,
+        worker_id: str,
+        fencing_token: int,
+        ttl_seconds: int,
+    ) -> ExecutionLease:
+        """续租；token 不匹配或已过期时抛出失效错误（到期即失去执行权）。"""
+        ...
+
+    async def release(
+        self,
+        *,
+        execution_id: uuid.UUID,
+        worker_id: str,
+        fencing_token: int,
+    ) -> None:
+        """释放租约；token 不匹配时静默忽略（已被接管）。"""
+        ...
+
+    async def assert_current(self, lease: ExecutionLease) -> None:
+        """确认 lease 仍是当前有效 token；失效后禁止继续业务写入。"""
+        ...
+
+    async def get(self, execution_id: uuid.UUID) -> ExecutionLease | None:
+        """查询当前租约；不存在时返回 None。"""
+        ...
+
+
 # ──────────────────────────────────────────────
 # UnitOfWork Port（事务边界）
 # ──────────────────────────────────────────────
@@ -807,6 +947,7 @@ class UnitOfWork(Protocol):
     artifacts: ArtifactRepository
     usage: UsageRepository
     operations: OperationRepository
+    executions: ExecutionRepository
     tools: ToolRepository
     tool_auth: ToolAuthorizationRepository
     authorization_snapshot: AuthorizationSnapshotRepository
@@ -824,6 +965,16 @@ class UnitOfWork(Protocol):
         fencing_token: int,
     ) -> bool:
         """在当前事务中锁定并验证 Task lease，供 fencing 写入使用。"""
+        ...
+
+    async def lock_execution_lease(
+        self,
+        *,
+        execution_id: uuid.UUID,
+        worker_id: str,
+        fencing_token: int,
+    ) -> bool:
+        """在当前事务中锁定并验证 Execution lease，供 fenced 终态写入使用。"""
         ...
 
     async def commit(self) -> None:
