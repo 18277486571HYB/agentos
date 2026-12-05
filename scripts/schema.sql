@@ -294,6 +294,63 @@ CREATE TABLE IF NOT EXISTS task_leases (
 CREATE INDEX IF NOT EXISTS idx_task_leases_expires_at
     ON task_leases (expires_at);
 
+-- ── executions（工具执行生命周期，0025）─────────────────────────────────────
+CREATE TABLE IF NOT EXISTS executions (
+    id              UUID         PRIMARY KEY,
+    tenant_id       VARCHAR(128) NOT NULL,
+    user_id         VARCHAR(256) NULL,
+    task_id         UUID         NOT NULL,
+    run_id          UUID         NULL,
+    step_id         TEXT         NULL,
+    tool_call_id    TEXT         NOT NULL,
+    operation_id    TEXT         NOT NULL,
+    tool_name       VARCHAR(256) NOT NULL,
+    mode            VARCHAR(16)  NOT NULL,
+    status          VARCHAR(32)  NOT NULL DEFAULT 'queued',
+    worker_id       TEXT         NULL,
+    fencing_token   BIGINT       NOT NULL DEFAULT 0,
+    attempt         INTEGER      NOT NULL DEFAULT 0,
+    max_attempts    INTEGER      NOT NULL DEFAULT 3,
+    timeout_seconds INTEGER      NULL CHECK (timeout_seconds IS NULL OR (timeout_seconds >= 1 AND timeout_seconds <= 3600)),
+    idempotency_key TEXT         NOT NULL,
+    external_ref    TEXT         NULL,
+    result_ref      TEXT         NULL,
+    result          JSONB        NULL,
+    progress        JSONB        NOT NULL DEFAULT '{}',
+    error           TEXT         NULL,
+    created_at      TIMESTAMPTZ  NOT NULL,
+    started_at      TIMESTAMPTZ  NULL,
+    heartbeat_at    TIMESTAMPTZ  NULL,
+    finished_at     TIMESTAMPTZ  NULL,
+    UNIQUE (tenant_id, idempotency_key),
+    UNIQUE (tenant_id, task_id, tool_call_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_executions_pending_task
+    ON executions (tenant_id, task_id)
+    WHERE status IN ('queued', 'running', 'cancel_requested');
+
+CREATE INDEX IF NOT EXISTS idx_executions_stale
+    ON executions (heartbeat_at)
+    WHERE status = 'running';
+
+CREATE INDEX IF NOT EXISTS idx_executions_queued
+    ON executions (created_at)
+    WHERE status = 'queued';
+
+-- ── execution_leases（Execution 执行租约，独立于 task_leases）───────────────
+CREATE TABLE IF NOT EXISTS execution_leases (
+    execution_id   UUID         PRIMARY KEY,
+    worker_id      TEXT         NOT NULL,
+    fencing_token  BIGINT       NOT NULL DEFAULT 1,
+    acquired_at    TIMESTAMPTZ  NOT NULL,
+    expires_at     TIMESTAMPTZ  NOT NULL,
+    renewed_at     TIMESTAMPTZ  NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_execution_leases_expires_at
+    ON execution_leases (expires_at);
+
 -- ── tool_registry ────────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS tool_registry (
     id               UUID         PRIMARY KEY,
@@ -315,6 +372,15 @@ CREATE TABLE IF NOT EXISTS tool_registry (
     UNIQUE (tenant_id, name, version),
     CONSTRAINT tool_registry_origin_check CHECK (origin IN ('builtin', 'external'))
 );
+
+-- 执行策略（0025）：决定工具走内联同步还是持久化 Execution 生命周期。
+-- 存量工具默认 inline + async，旧代码不读这些列，行为不变。
+ALTER TABLE tool_registry ADD COLUMN IF NOT EXISTS execution_policy VARCHAR(16)
+    NOT NULL DEFAULT 'inline' CHECK (execution_policy IN ('inline', 'durable'));
+ALTER TABLE tool_registry ADD COLUMN IF NOT EXISTS execution_mode VARCHAR(16)
+    NOT NULL DEFAULT 'async' CHECK (execution_mode IN ('async', 'thread', 'process', 'remote'));
+ALTER TABLE tool_registry ADD COLUMN IF NOT EXISTS timeout_seconds INTEGER NULL
+    CHECK (timeout_seconds IS NULL OR (timeout_seconds >= 1 AND timeout_seconds <= 3600));
 
 CREATE INDEX IF NOT EXISTS idx_tool_registry_tenant_status
     ON tool_registry (tenant_id, status);
@@ -467,7 +533,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 -- 全表 RLS（行级安全）策略：fail-closed 多租户隔离。
 -- 由 0007 迁移引入；schema.sql 末尾同样包含，保证新库冷启动即带 RLS。
 
--- 18 张含 tenant_id 的业务表启用 RLS。
+-- 20 张含 tenant_id 的业务表启用 RLS。
 ALTER TABLE agent_runs          ENABLE ROW LEVEL SECURITY;
 ALTER TABLE agent_steps         ENABLE ROW LEVEL SECURITY;
 ALTER TABLE sessions            ENABLE ROW LEVEL SECURITY;
@@ -478,6 +544,8 @@ ALTER TABLE artifacts           ENABLE ROW LEVEL SECURITY;
 ALTER TABLE usage_records       ENABLE ROW LEVEL SECURITY;
 ALTER TABLE operations          ENABLE ROW LEVEL SECURITY;
 ALTER TABLE outbox              ENABLE ROW LEVEL SECURITY;
+ALTER TABLE executions          ENABLE ROW LEVEL SECURITY;
+ALTER TABLE execution_leases    ENABLE ROW LEVEL SECURITY;
 ALTER TABLE tool_registry       ENABLE ROW LEVEL SECURITY;
 ALTER TABLE tool_tenant_overrides ENABLE ROW LEVEL SECURITY;
 ALTER TABLE os_tool_grant_audit ENABLE ROW LEVEL SECURITY;
@@ -496,6 +564,7 @@ BEGIN
     FOREACH t IN ARRAY ARRAY[
         'agent_runs','agent_steps','sessions','tasks','agent_events',
         'approvals','artifacts','usage_records','operations','outbox',
+        'executions','execution_leases',
         'agent_settings_audit','tool_tenant_overrides',
         'os_tool_grant_audit'
     ]
@@ -531,7 +600,8 @@ CREATE POLICY tenant_isolation ON agent_settings
     USING (tenant_id = current_setting('app.tenant_id', true) OR tenant_id = '*')
     WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
 
--- tenants（无 tenant_id）与 task_leases（Worker 控制面）不加 RLS。
+-- tenants（无 tenant_id）不加 RLS。task_leases 是 Worker 控制面（行主键无租户语义）；
+-- execution_leases 行含 tenant_id，与业务表同口径加 RLS。
 
 
 -- ── usage_idempotency_keys（计费幂等锁，不分区）──────────────────────────────
