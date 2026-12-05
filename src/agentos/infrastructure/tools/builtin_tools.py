@@ -20,6 +20,7 @@ from typing import Any, NamedTuple
 from agentos.capability.attachment_catalog import DEFAULT_CATALOG
 from agentos.domain.artifact import ArtifactType
 from agentos.infrastructure.tools.inprocess_executor import register_tool
+from agentos.infrastructure.tools.offload import run_blocking
 from agentos.infrastructure.tools.tool_context import ToolInvocationContext, WrittenArtifact
 
 _ATTACHMENT_ONLY_NOTE = (
@@ -103,7 +104,9 @@ async def _read_attachment_text(args: dict[str, Any], ctx: ToolInvocationContext
     except Exception as exc:  # 解析器失败需给模型可读原因，便于修正而非静默失败
         return f"[错误] 无法读取附件 {attachment_id}：{exc}"
 
-    text = _extract_text(resolved.content, resolved.extension)
+    # pypdf/python-docx 解析是同步 CPU 重活，大文档可达分钟级，
+    # 必须进专用线程池，否则会冻结事件循环饿死续租等后台协程。
+    text = await run_blocking(lambda: _extract_text(resolved.content, resolved.extension))
     if text.startswith(_ERROR_PREFIX):
         # 解析失败或图片：原样返回，不再套目录。
         return text
@@ -376,7 +379,8 @@ async def _write_document(
     extension = display_name.rpartition(".")[2].lower() if "." in display_name else ""
     if extension == "docx":
         try:
-            payload = _build_docx(text, title=title)
+            # python-docx 生成是同步 CPU 重活，offload 到线程池避免阻塞事件循环。
+            payload = await run_blocking(lambda: _build_docx(text, title=title))
         except ImportError:
             return (
                 "[错误] 当前环境缺少 python-docx，无法生成 .docx；"
@@ -387,7 +391,8 @@ async def _write_document(
         return await _save_artifact(ctx, display_name, payload, _DOCX_MIME, ArtifactType.DOCUMENT)
     if extension == "pdf":
         try:
-            payload = _build_pdf(text, title=title)
+            # reportlab 渲染是同步 CPU 重活，offload 到线程池避免阻塞事件循环。
+            payload = await run_blocking(lambda: _build_pdf(text, title=title))
         except ImportError:
             return (
                 "[错误] 当前环境缺少 reportlab，无法生成 .pdf；"

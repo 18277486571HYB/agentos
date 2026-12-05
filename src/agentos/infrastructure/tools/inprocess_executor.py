@@ -6,11 +6,17 @@
 执行器只负责：查注册表 → 组装受信任上下文 → 调用函数 → 包装结果。
 上下文里的附件解析器由注入的 ``AttachmentResolverFactory`` 构造，执行器自身
 不 import、也不了解任何具体的附件解析实现。
+
+注册约定：工具函数可以是 async 或同步的。同步函数自动进专用线程池执行
+（同步代码无法被事件循环打断，直接调用会阻塞续租/恢复扫描等全部后台协程），
+因此同步工具必须是纯计算——不能调用 ``ctx`` 上的 async 方法
+（attachment_resolver / artifact_sink 在线程内不可用）。
 """
 
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -21,6 +27,7 @@ from agentos.application.ports.tool_executor import (
 )
 from agentos.domain.inline_attachment import InlineAttachment
 from agentos.domain.loop import ToolCall, ToolResult
+from agentos.infrastructure.tools.offload import run_blocking
 from agentos.infrastructure.tools.tool_context import (
     ArtifactSinkFactory,
     AttachmentResolverFactory,
@@ -29,8 +36,9 @@ from agentos.infrastructure.tools.tool_context import (
 
 LOGGER = logging.getLogger(__name__)
 
-# In-Process 工具函数类型：接收 (args, ctx)，返回 str 输出
-ToolFn = Callable[[dict[str, Any], ToolInvocationContext], Awaitable[str]]
+# In-Process 工具函数类型：接收 (args, ctx)，返回 str 输出。
+# 允许同步返回：执行器自动 offload 到专用线程池。
+ToolFn = Callable[[dict[str, Any], ToolInvocationContext], "str | Awaitable[str]"]
 
 # 全局注册表：工具名 → 处理函数
 _REGISTRY: dict[str, ToolFn] = {}
@@ -101,7 +109,14 @@ class InProcessToolExecutor:
             artifact_sink=sink,
         )
         try:
-            output = await asyncio.wait_for(fn(call.args, ctx), timeout=timeout_seconds)
+            if inspect.iscoroutinefunction(fn):
+                output = await asyncio.wait_for(fn(call.args, ctx), timeout=timeout_seconds)
+            else:
+                # 同步工具自动进专用线程池：同步代码无法被事件循环打断，
+                # 直接调用会阻塞续租/恢复扫描等全部后台协程。
+                output = await asyncio.wait_for(
+                    run_blocking(lambda: fn(call.args, ctx)), timeout=timeout_seconds
+                )
             return ToolResult(tool_call_id=call.id, output=str(output), error=None)
         except TimeoutError as exc:
             raise ToolTimeoutError(
