@@ -63,11 +63,17 @@ SKILL_READ_RESOURCE_SCHEMA: dict[str, Any] = {
 class _SkillContentStorePort(Protocol):
     """Loop 侧对内容读取的最小依赖面（与 DbSkillContentStore 结构兼容）。"""
 
-    async def load_instructions_by_name(self, *, name: str, tenant_id: str) -> Any | None: ...
+    async def load_instructions_by_name(
+        self, *, name: str, tenant_id: str, version: str | None = None
+    ) -> Any | None: ...
 
-    async def list_resource_paths(self, *, name: str, tenant_id: str) -> Any: ...
+    async def list_resource_paths(
+        self, *, name: str, tenant_id: str, version: str | None = None
+    ) -> Any: ...
 
-    async def read_resource(self, *, name: str, path: str, tenant_id: str) -> tuple[Any, str]: ...
+    async def read_resource(
+        self, *, name: str, path: str, tenant_id: str, version: str | None = None
+    ) -> tuple[Any, str]: ...
 
 
 def skill_load_definition() -> ToolDefinition:
@@ -120,15 +126,19 @@ async def run_skill_load(
     name: str,
     tenant_id: str,
     session_skill_names: frozenset[str] | None,
+    session_skill_versions: dict[str, str] | None = None,
 ) -> tuple[str, str]:
     """执行一次 skills.load：范围校验 → 读正文 → 格式化。
 
     返回 (输出文本, Skill 的 content_hash)；content_hash 由 Loop 写进
     TOOL_RESULT 事件 payload，恢复时锚定版本。
-    Skill 不存在或非 ACTIVE 抛 NotFoundError；范围外抛 ForbiddenError。
+    Session 锚定了版本（``session_skill_versions`` 含该 name）时按版本
+    精确加载——行存在即可读，管理员后续停用不影响已锚定会话。
+    Skill 不存在抛 NotFoundError；范围外抛 ForbiddenError。
     """
     check_in_scope(name, session_skill_names)
-    loaded = await store.load_instructions_by_name(name=name, tenant_id=tenant_id)
+    version = session_skill_versions.get(name) if session_skill_versions else None
+    loaded = await store.load_instructions_by_name(name=name, tenant_id=tenant_id, version=version)
     if loaded is None:
         raise NotFoundError("Skill", name)
     return format_loaded_skill(loaded), loaded.content_hash
@@ -142,10 +152,17 @@ async def run_skill_read_resource(
     path: str,
     tenant_id: str,
     session_skill_names: frozenset[str] | None,
+    session_skill_versions: dict[str, str] | None = None,
 ) -> tuple[str, str]:
-    """执行一次 skills.read_resource：范围校验 → 读资源 → 格式化。"""
+    """执行一次 skills.read_resource：范围校验 → 读资源 → 格式化。
+
+    版本锚定语义与 ``run_skill_load`` 相同。
+    """
     check_in_scope(name, session_skill_names)
-    skill, content = await store.read_resource(name=name, path=path, tenant_id=tenant_id)
+    version = session_skill_versions.get(name) if session_skill_versions else None
+    skill, content = await store.read_resource(
+        name=name, path=path, tenant_id=tenant_id, version=version
+    )
     if skill is None:
         raise NotFoundError("Skill", name)
     return (

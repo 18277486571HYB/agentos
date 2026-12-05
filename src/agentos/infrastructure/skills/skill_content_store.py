@@ -55,38 +55,56 @@ class DbSkillContentStore:
     def __init__(self, uow_factory: UowFactory) -> None:
         self._uow_factory = uow_factory
 
-    async def load_instructions_by_name(self, *, name: str, tenant_id: str) -> LoadedSkill | None:
-        """按名称读取 ACTIVE Skill 的正文；平台 Skill 一并可读。
+    async def load_instructions_by_name(
+        self,
+        *,
+        name: str,
+        tenant_id: str,
+        version: str | None = None,
+    ) -> LoadedSkill | None:
+        """读取 Skill 正文；平台 Skill 一并可读。
 
-        同名多版本时取最新创建的一行（list 按创建时间倒序，第一个 ACTIVE）。
+        ``version`` 为 None 时取同名最新创建的 ACTIVE 行（旧会话兼容路径）；
+        指定版本时按 (name, version) 精确加载——Session 锚定路径，行存在
+        即可读（后续被停用不影响已锚定会话，恢复与重放的确定性来源）。
         """
         async with self._uow_factory() as uow:
-            skills = await uow.skills.list_by_tenant(tenant_id, names=[name])
-        for skill in skills:
-            if skill.is_loadable:
-                return LoadedSkill(
-                    name=skill.name,
-                    version=skill.version,
-                    display_name=skill.display_name,
-                    instructions=skill.instructions,
-                    content_hash=skill.content_hash,
-                )
-        return None
+            if version is not None:
+                skill = await uow.skills.get_by_name_version(name, version, tenant_id)
+            else:
+                skills = await uow.skills.list_by_tenant(tenant_id, names=[name])
+                skill = next((s for s in skills if s.is_loadable), None)
+        if skill is None:
+            return None
+        return LoadedSkill(
+            name=skill.name,
+            version=skill.version,
+            display_name=skill.display_name,
+            instructions=skill.instructions,
+            content_hash=skill.content_hash,
+        )
 
-    async def list_resource_paths(self, *, name: str, tenant_id: str) -> ResourceListing:
+    async def list_resource_paths(
+        self,
+        *,
+        name: str,
+        tenant_id: str,
+        version: str | None = None,
+    ) -> ResourceListing:
         """列出某 Skill 的资源路径清单（模型用它决定 read_resource 的目标）。"""
         async with self._uow_factory() as uow:
-            skills = await uow.skills.list_by_tenant(tenant_id, names=[name])
-            for skill in skills:
-                if skill.is_loadable:
-                    resources = await uow.skills.list_resources(
-                        skill_id=skill.id, tenant_id=tenant_id
-                    )
-                    return ResourceListing(
-                        skill_name=skill.name,
-                        paths=tuple(r.path for r in resources),
-                    )
-        raise NotFoundError("Skill", name)
+            if version is not None:
+                skill = await uow.skills.get_by_name_version(name, version, tenant_id)
+            else:
+                skills = await uow.skills.list_by_tenant(tenant_id, names=[name])
+                skill = next((s for s in skills if s.is_loadable), None)
+            if skill is None:
+                raise NotFoundError("Skill", name)
+            resources = await uow.skills.list_resources(skill_id=skill.id, tenant_id=tenant_id)
+            return ResourceListing(
+                skill_name=skill.name,
+                paths=tuple(r.path for r in resources),
+            )
 
     async def read_resource(
         self,
@@ -94,31 +112,35 @@ class DbSkillContentStore:
         name: str,
         path: str,
         tenant_id: str,
+        version: str | None = None,
     ) -> tuple[LoadedSkill, str]:
         """读取 Skill 的资源内容；返回（Skill 锚点, 资源文本）。
 
         路径校验在治理层完成，穿越/绝对路径在这里就拒绝；
+        ``version`` 语义与 ``load_instructions_by_name`` 相同；
         找不到 Skill 或资源时抛 NotFoundError。
         """
         validate_resource_path(path)
         async with self._uow_factory() as uow:
-            skills = await uow.skills.list_by_tenant(tenant_id, names=[name])
-            for skill in skills:
-                if not skill.is_loadable:
-                    continue
-                resource = await uow.skills.get_resource(
-                    skill_id=skill.id, path=path, tenant_id=tenant_id
-                )
-                if resource is None:
-                    raise NotFoundError("SkillResource", path)
-                return (
-                    LoadedSkill(
-                        name=skill.name,
-                        version=skill.version,
-                        display_name=skill.display_name,
-                        instructions=skill.instructions,
-                        content_hash=skill.content_hash,
-                    ),
-                    resource.content,
-                )
-        raise NotFoundError("Skill", name)
+            if version is not None:
+                skill = await uow.skills.get_by_name_version(name, version, tenant_id)
+            else:
+                skills = await uow.skills.list_by_tenant(tenant_id, names=[name])
+                skill = next((s for s in skills if s.is_loadable), None)
+            if skill is None:
+                raise NotFoundError("Skill", name)
+            resource = await uow.skills.get_resource(
+                skill_id=skill.id, path=path, tenant_id=tenant_id
+            )
+            if resource is None:
+                raise NotFoundError("SkillResource", path)
+            return (
+                LoadedSkill(
+                    name=skill.name,
+                    version=skill.version,
+                    display_name=skill.display_name,
+                    instructions=skill.instructions,
+                    content_hash=skill.content_hash,
+                ),
+                resource.content,
+            )

@@ -463,6 +463,20 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
             )
             or None
         )
+        # Session 写入时锚定的版本（name → version）：skills.load /
+        # skills.read_resource 按它精确加载，管理员上传新版本不影响本会话。
+        # 旧会话 config 无 skills 字段时为 None，按名称取最新 ACTIVE（兼容）。
+        session_skill_versions: dict[str, str] | None = None
+        raw_anchors = agent_config.get("skills")
+        if isinstance(raw_anchors, list):
+            versions = {
+                item["name"]: str(item["version"])
+                for item in raw_anchors
+                if isinstance(item, dict)
+                and isinstance(item.get("name"), str)
+                and isinstance(item.get("version"), str)
+            }
+            session_skill_versions = versions or None
 
         # Run 级授权上下文：Run 开始时从进程缓存构造一次，Run 内全部工具调用
         # 与 tools.search 复用。执行闸每次调用按快照版本 + TTL 判新鲜度，过期
@@ -626,6 +640,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                             user_id=session_user_id,
                             session_tool_names=session_tool_names,
                             session_skill_names=session_skill_names,
+                            session_skill_versions=session_skill_versions,
                             injected_tool_names=injected_tool_names,
                             authorization_context=authorization_context,
                             # 恢复路径同样要带本次租户设置：漏传会让审批策略
@@ -819,6 +834,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                         user_id=session_user_id,
                         session_tool_names=session_tool_names,
                         session_skill_names=session_skill_names,
+                        session_skill_versions=session_skill_versions,
                         injected_tool_names=injected_tool_names,
                         authorization_context=authorization_context,
                         settings=settings,
@@ -1501,6 +1517,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         user_id: str | None = None,
         session_tool_names: Collection[str] | None = None,
         session_skill_names: frozenset[str] | None = None,
+        session_skill_versions: dict[str, str] | None = None,
         injected_tool_names: Collection[str] = (),
         authorization_context: AuthorizationContext | None = None,
         settings: SettingsSnapshot | None = None,
@@ -1541,6 +1558,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 user_id=user_id,
                 session_tool_names=session_tool_names,
                 session_skill_names=session_skill_names,
+                session_skill_versions=session_skill_versions,
                 injected_tool_names=injected_tool_names,
                 authorization_context=authorization_context,
                 settings=settings,
@@ -1585,6 +1603,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         user_id: str | None = None,
         session_tool_names: Collection[str] | None = None,
         session_skill_names: frozenset[str] | None = None,
+        session_skill_versions: dict[str, str] | None = None,
         injected_tool_names: Collection[str] = (),
         authorization_context: AuthorizationContext | None = None,
         settings: SettingsSnapshot | None = None,
@@ -1654,6 +1673,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                         tool_call=tool_call,
                         tenant_id=tenant_id,
                         session_skill_names=session_skill_names,
+                        session_skill_versions=session_skill_versions,
                         timeout_seconds=timeout_seconds,
                     ),
                     cancel_event,
@@ -1896,6 +1916,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         tool_call: ToolCall,
         tenant_id: str,
         session_skill_names: frozenset[str] | None,
+        session_skill_versions: dict[str, str] | None = None,
         timeout_seconds: float,
     ) -> tuple[ToolResult, dict[str, str] | None]:
         """执行一次 Skill 元能力（search / load / read_resource）。
@@ -1940,6 +1961,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                         name=name,
                         tenant_id=tenant_id,
                         session_skill_names=session_skill_names,
+                        session_skill_versions=session_skill_versions,
                     ),
                     timeout_seconds,
                 )
@@ -1957,9 +1979,13 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     ),
                     None,
                 )
+            anchor = {"name": name, "content_hash": content_hash}
+            version = (session_skill_versions or {}).get(name)
+            if version:
+                anchor["version"] = version
             return (
                 ToolResult(tool_call_id=tool_call.id, output=output, error=None),
-                {"name": name, "content_hash": content_hash},
+                anchor,
             )
         # skills.read_resource
         name = str(tool_call.args.get("name", "")).strip()
@@ -1982,6 +2008,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     path=path,
                     tenant_id=tenant_id,
                     session_skill_names=session_skill_names,
+                    session_skill_versions=session_skill_versions,
                 ),
                 timeout_seconds,
             )
@@ -1996,9 +2023,13 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 ),
                 None,
             )
+        anchor = {"name": name, "path": path, "content_hash": content_hash}
+        version = (session_skill_versions or {}).get(name)
+        if version:
+            anchor["version"] = version
         return (
             ToolResult(tool_call_id=tool_call.id, output=output, error=None),
-            {"name": name, "path": path, "content_hash": content_hash},
+            anchor,
         )
 
     async def _run_skill_search(
