@@ -469,6 +469,35 @@ async def run_worker(config: AppConfig) -> None:
                 message_decoder=ExecutionMessage.from_bytes,
             )
 
+        # Execution 完成恢复（阶段四）：completion consumer 消费
+        # agentos.execution.completed，把完成事实转成 Task 恢复重投。
+        completion_consumer: RabbitMQConsumer | None = None
+        execution_recovery_scanner: Any = None
+        if config.worker_role in ("all", "execution"):
+            from agentos.worker.execution_completion_handler import ExecutionCompletionHandler
+
+            completion_handler = ExecutionCompletionHandler(typed_uow_factory)
+            completion_consumer = RabbitMQConsumer(
+                url=config.rabbitmq_url,
+                handler=completion_handler,
+                exchange_name=config.rabbitmq_exchange,
+                queue_name="agentos.execution.completed.v1",
+                routing_key="agentos.execution.completed",
+                concurrency=1,
+                message_decoder=ExecutionMessage.from_bytes,
+            )
+        if config.worker_role in ("all", "control"):
+            from agentos.worker.execution_recovery import ExecutionRecoveryScanner
+
+            execution_recovery_scanner = ExecutionRecoveryScanner(
+                control_pool,
+                typed_uow_factory,
+                scan_interval_seconds=30.0,
+                heartbeat_stale_seconds=max(config.execution_lease_ttl_seconds * 2, 120),
+                control_uow_factory=typed_control_uow_factory,
+                scan_pools_provider=_scan_pools,
+            )
+
         background_tasks.extend(
             [
                 asyncio.create_task(outbox_relay.run_forever(), name="outbox-relay"),
@@ -480,6 +509,18 @@ async def run_worker(config: AppConfig) -> None:
         if execution_consumer is not None:
             background_tasks.append(
                 asyncio.create_task(execution_consumer.run_forever(), name="execution-consumer")
+            )
+        if completion_consumer is not None:
+            background_tasks.append(
+                asyncio.create_task(
+                    completion_consumer.run_forever(), name="execution-completion-consumer"
+                )
+            )
+        if execution_recovery_scanner is not None:
+            background_tasks.append(
+                asyncio.create_task(
+                    execution_recovery_scanner.run_forever(), name="execution-recovery-scanner"
+                )
             )
         if cost_reconciler is not None:
             background_tasks.append(
