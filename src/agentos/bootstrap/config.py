@@ -58,6 +58,11 @@ _DEFAULT_PLUGIN_ENDPOINT_ALLOWLIST = ""
 # 保持平台管理员上传即用的行为；对外部来源开放的部署应开启。
 _DEFAULT_PLUGIN_REQUIRE_REVIEW = False
 _DEFAULT_SKILL_REQUIRE_REVIEW = False
+# Skill 检索 ES 索引（读别名 / 版本化写索引）。两者都为空时整个 Skill
+# ES 检索层不装配，skills.search 回落内存关键词匹配——检索是加速层。
+_DEFAULT_SKILL_ES_INDEX_NAME = ""
+_DEFAULT_SKILL_ES_WRITE_INDEX_NAME = ""
+
 # 租户配额：每小时 token / 工具调用上限，0 表示不限制。可被租户级设置覆盖。
 _DEFAULT_QUOTA_TOKEN_LIMIT_PER_HOUR = 0
 _DEFAULT_QUOTA_TOOL_CALLS_LIMIT_PER_HOUR = 0
@@ -167,6 +172,9 @@ class AppConfig:
     plugin_require_review: bool = _DEFAULT_PLUGIN_REQUIRE_REVIEW
     # Skill 上传后是否需要显式审批才能被 Session 引用；独立于插件审核开关。
     skill_require_review: bool = _DEFAULT_SKILL_REQUIRE_REVIEW
+    # Skill 检索 ES 索引（读别名 / 版本化写索引）：为空时 skills.search 回落内存匹配。
+    skill_es_index_name: str = _DEFAULT_SKILL_ES_INDEX_NAME
+    skill_es_write_index_name: str = _DEFAULT_SKILL_ES_WRITE_INDEX_NAME
     # 租户配额（每小时）；0 表示不限制，可被租户级设置覆盖。
     quota_token_limit_per_hour: int = _DEFAULT_QUOTA_TOKEN_LIMIT_PER_HOUR
     quota_tool_calls_limit_per_hour: int = _DEFAULT_QUOTA_TOOL_CALLS_LIMIT_PER_HOUR
@@ -377,6 +385,12 @@ class AppConfig:
             ),
             skill_require_review=_read_bool(
                 source, "AGENTOS_SKILL_REQUIRE_REVIEW", _DEFAULT_SKILL_REQUIRE_REVIEW
+            ),
+            skill_es_index_name=source.get(
+                "AGENTOS_SKILL_ES_INDEX_NAME", _DEFAULT_SKILL_ES_INDEX_NAME
+            ),
+            skill_es_write_index_name=source.get(
+                "AGENTOS_SKILL_ES_WRITE_INDEX_NAME", _DEFAULT_SKILL_ES_WRITE_INDEX_NAME
             ),
             quota_token_limit_per_hour=_read_int(
                 source,

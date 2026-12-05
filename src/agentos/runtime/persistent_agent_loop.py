@@ -55,7 +55,7 @@ from agentos.domain.operation import Operation
 from agentos.domain.ports_settings import SettingsSnapshot
 from agentos.domain.run import AgentRun, AgentStep, RunStatus
 from agentos.domain.runtime_policy import parse_runtime_policy
-from agentos.domain.skill import SkillStatus
+from agentos.domain.skill import Skill, SkillStatus
 from agentos.domain.tool import Tool
 from agentos.domain.tool_authorization import SYSTEM_CODE
 from agentos.domain.usage import UsageCategory, UsageRecord
@@ -247,6 +247,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         authorization_cache: AuthorizationSnapshotCache | None = None,
         context_engine_factory: Callable[[EventStore], AppContextEngine] | None = None,
         skill_content_store: Any | None = None,
+        skill_searcher: Any | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._model_gateway = model_gateway
@@ -264,6 +265,9 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         # Skill 元能力不可用——Session 配了 skill_names 也只会得到明确报错，
         # 而不是退化为查库读正文（保持依赖注入边界，测试可替换）。
         self._skill_content_store = skill_content_store
+        # Skill 检索 ES 层（infrastructure.elasticsearch.ElasticsearchSkillSearcher）；
+        # 未装配时 skills.search 回落内存关键词匹配——检索是加速层不是事实源。
+        self._skill_searcher = skill_searcher
 
     async def _stream_response(
         self,
@@ -2076,7 +2080,25 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
             raise ToolExecutorError(f"skills.search 执行超时（{timeout_seconds}s）") from None
         except Exception as exc:
             raise ToolExecutorError(f"skills.search 查询失败：{type(exc).__name__}") from exc
-        hits = search_skills(list(candidates), query, len(session_skill_names))
+        candidate_list = list(candidates)
+        # ES 检索优先：BM25 只负责排序，命中名称再从本次候选集中取完整对象
+        # （版本锚定与展示字段以 DB 为准）。ES 故障或未装配回落内存匹配。
+        ranked: list[Skill] | None = None
+        if self._skill_searcher is not None:
+            ranked_names = await self._skill_searcher.ranked_names(
+                query=query,
+                tenant_id=tenant_id,
+                allowed_names=sorted(session_skill_names),
+                limit=len(session_skill_names),
+            )
+            if ranked_names is not None:
+                by_name = {skill.name: skill for skill in candidate_list}
+                ranked = [by_name[name] for name in ranked_names if name in by_name]
+        hits = (
+            ranked
+            if ranked is not None
+            else search_skills(candidate_list, query, len(session_skill_names))
+        )
         return (
             ToolResult(tool_call_id=tool_call.id, output=format_skill_results(hits), error=None),
             None,

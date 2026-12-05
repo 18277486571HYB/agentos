@@ -256,7 +256,52 @@ async def run_worker(config: AppConfig) -> None:
             settings_bus = RedisSettingsInvalidationBus(config.redis_url, settings_resolver)
         # Skill 内容读取器：skills.load / skills.read_resource 经它访问正文与
         # 资源。与 Loop 共用按租户路由的 UoW 工厂，读取发生在 tenant_scope 内。
+        # Skill 检索 ES 层（读别名 + 写索引）：未配置索引名时整体不装配，
+        # skills.search 回落内存关键词匹配。
+        from agentos.infrastructure.elasticsearch.skill_search_index import (
+            ElasticsearchSkillSearcher,
+            SkillSearchIndexer,
+        )
         from agentos.infrastructure.skills.skill_content_store import DbSkillContentStore
+
+        skill_searcher: ElasticsearchSkillSearcher | None = None
+        skill_indexer: SkillSearchIndexer | None = None
+        if config.skill_es_index_name and config.skill_es_write_index_name and config.es_url:
+            skill_indexer = SkillSearchIndexer(
+                es_client=es_client,
+                index_name=config.skill_es_write_index_name,
+                content_analyzer=config.es_content_analyzer,
+            )
+            await skill_indexer.ensure_index(
+                read_alias=config.skill_es_index_name,
+                write_index=config.skill_es_write_index_name,
+            )
+            skill_searcher = ElasticsearchSkillSearcher(
+                es_client=es_client,
+                indexer=skill_indexer,
+                index_name=config.skill_es_index_name,
+            )
+            # 启动全量重建：兜住 ES 停机期间管理操作直写丢失的更新（幂等 doc_id）。
+            # 控制面扇出逐租户库收集，全部收集齐后一次重建（reindex_all 内部
+            # 先清空再写入）；单个租户库失败只记日志，索引层不是事实源。
+            try:
+                all_skills: list[Any] = []
+                for scan_tenant_id, scan_pool in await tenant_pools.known_tenant_pools():
+                    try:
+                        from agentos.infrastructure.postgres.unit_of_work import (
+                            PostgresUnitOfWork as _ScanUow,
+                        )
+
+                        async with _ScanUow(scan_pool) as scan_uow:
+                            all_skills.extend(await scan_uow.skills.list_by_tenant(scan_tenant_id))
+                    except Exception:
+                        LOGGER.exception(
+                            "租户库 Skill 索引重建收集失败（跳过该库）",
+                            extra={"tenant_id": scan_tenant_id},
+                        )
+                await skill_indexer.reindex_all(all_skills)
+            except Exception:
+                LOGGER.exception("Skill 检索索引启动重建失败（检索回落内存匹配）")
 
         loop_runner = _build_persistent_agent_loop(
             uow_factory=typed_uow_factory,
@@ -270,6 +315,7 @@ async def run_worker(config: AppConfig) -> None:
             default_settings=settings_defaults.snapshot(DEFAULT_CATALOG),
             authorization_cache=authorization_cache,
             skill_content_store=DbSkillContentStore(uow_factory=typed_uow_factory),
+            skill_searcher=skill_searcher,
         )
 
         cost_reconciler = _build_cost_reconciler(
@@ -569,6 +615,7 @@ def _build_persistent_agent_loop(
     default_settings: Any = None,
     authorization_cache: Any = None,
     skill_content_store: Any = None,
+    skill_searcher: Any = None,
 ) -> Any:
     """组装 PersistentAgentLoop；publisher 为 None 时走非流式路径。"""
     from agentos.runtime.persistent_agent_loop import PersistentAgentLoop
@@ -584,6 +631,7 @@ def _build_persistent_agent_loop(
         default_settings=default_settings,
         authorization_cache=authorization_cache,
         skill_content_store=skill_content_store,
+        skill_searcher=skill_searcher,
         context_engine_factory=context_engine_factory,
     )
 
