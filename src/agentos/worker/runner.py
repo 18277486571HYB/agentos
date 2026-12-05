@@ -230,7 +230,7 @@ async def run_worker(config: AppConfig) -> None:
         from agentos.capability.attachment_catalog import DEFAULT_CATALOG
 
         settings_defaults = SettingsDefaults.from_config(config)
-        settings_resolver = _build_settings_resolver(pool, settings_defaults)
+        settings_resolver = _build_settings_resolver(typed_uow_factory, settings_defaults)
 
         # 进程内授权缓存：工具执行器与快照同步服务共享同一实例。
         # 先于 tool_executor 创建，保证执行期读到的是同步服务写入的那份。
@@ -302,11 +302,9 @@ async def run_worker(config: AppConfig) -> None:
         )
         # 审批过期与 WAITING 兜底扫描：waiting 已排除出 RecoveryScanner 候选，
         # 等待审批任务的 liveness 全靠决策接口与本扫描器。
-        from agentos.application.approval_service import ApprovalApplicationService
         from agentos.worker.approval_expiry_sweeper import ApprovalExpirySweeper
 
         approval_sweeper = ApprovalExpirySweeper(
-            approval_service=ApprovalApplicationService(uow_factory=typed_control_uow_factory),
             uow_factory=typed_control_uow_factory,
             pool=control_pool,
             scan_pools_provider=_scan_pools,
@@ -604,19 +602,23 @@ def _build_cost_reconciler(
     )
 
 
-def _build_settings_resolver(pool: asyncpg.Pool, defaults: SettingsDefaults) -> Any:
+def _build_settings_resolver(
+    uow_factory: Callable[[], UnitOfWork], defaults: SettingsDefaults
+) -> Any:
     """构建 Worker 进程的设置解析器（带进程内缓存，TTL 兜底）。
 
     默认值来自 .env（`defaults`），使数据库数据丢失时仍由文件层兜底。
+
+    必须传按租户路由的 UoW 工厂（``typed_uow_factory``），不能传主连接池：
+    多库模式下租户覆盖写在租户库，绑定主池会永远读到平台默认，审批策略、
+    配额等租户设置全部失效。调用发生在 handler 的 tenant_scope 内，路由
+    能解析到正确库。
     """
     from agentos.application.settings_resolver import CachedSettingsResolver
     from agentos.capability.attachment_catalog import DEFAULT_CATALOG
 
-    def _uow_factory() -> PostgresUnitOfWork:
-        return PostgresUnitOfWork(pool)
-
     return CachedSettingsResolver(
-        uow_factory=cast(Callable[[], UnitOfWork], _uow_factory),
+        uow_factory=uow_factory,
         catalog=DEFAULT_CATALOG,
         descriptors=defaults.descriptors(),
     )

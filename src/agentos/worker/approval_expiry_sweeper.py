@@ -35,13 +35,11 @@ class ApprovalExpirySweeper:
     def __init__(
         self,
         *,
-        approval_service: ApprovalApplicationService,
         uow_factory: UowFactory,
         pool: asyncpg.Pool,
         scan_pools_provider: Callable[[], Awaitable[list[asyncpg.Pool]]] | None = None,
         scan_interval_seconds: float = 60.0,
     ) -> None:
-        self._approval_service = approval_service
         # 单库扫描走控制库（BYPASSRLS，跨租户可见）；与 RecoveryScanner 同款。
         self._scan_uow_factory: UowFactory = uow_factory
         self._pool = pool
@@ -83,13 +81,18 @@ class ApprovalExpirySweeper:
                 LOGGER.exception("ApprovalExpirySweeper 单库扫描异常，跳过该库")
 
     async def _scan_in_uow(self, uow_factory: UowFactory) -> None:
-        """单库内的一轮：过期迁移 + 兜底重投，各自独立事务。"""
+        """单库内的一轮：过期迁移 + 兜底重投，各自独立事务。
+
+        决策服务必须用本库的 UoW 工厂构造：多库部署下审批单在租户库，
+        用控制库连接去 get 会一律 NotFound（分库前单库能跑通，分库后失效）。
+        """
         now = datetime.now(UTC)
+        service = ApprovalApplicationService(uow_factory=uow_factory)
         async with uow_factory() as u:
             expired = await u.approvals.list_expired_global(now)
         for approval in expired:
             try:
-                await self._approval_service.expire_and_resume(
+                await service.expire_and_resume(
                     tenant_id=approval.tenant_id,
                     approval_id=approval.id,
                 )
@@ -110,14 +113,22 @@ class ApprovalExpirySweeper:
                     pending = await u.approvals.list_pending_by_task(claim.task_id, claim.tenant_id)
                 if pending:
                     continue
-                # 无 PENDING 审批单：决策竞态或恢复链路中断，按当前代次重投。
-                message = TaskMessage.for_execute(
-                    tenant_id=claim.tenant_id,
-                    task_id=str(claim.task_id),
-                    session_id=str(claim.session_id),
-                    generation=claim.generation,
-                )
+                # 无 PENDING 审批单：决策竞态或恢复链路中断。必须 bump 代次后
+                # 重投——沿用旧代次会撞上一条恢复消息的幂等键，被 Outbox 的
+                # ON CONFLICT DO NOTHING 静默吞掉，兜底反而失效。
                 async with uow_factory() as u2:
+                    bumped = await u2.tasks.bump_generation_for_resume(
+                        claim.task_id, claim.tenant_id
+                    )
+                    if bumped is None:
+                        # CAS 未命中：任务已离开 waiting（已被恢复或取消）。
+                        continue
+                    message = TaskMessage.for_execute(
+                        tenant_id=claim.tenant_id,
+                        task_id=str(claim.task_id),
+                        session_id=str(bumped.session_id),
+                        generation=bumped.generation,
+                    )
                     await u2.outbox.publish(
                         topic="agentos.tasks",
                         payload=message.to_bytes(),
