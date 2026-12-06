@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import logging
 import uuid
-from collections.abc import Collection
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -148,6 +147,8 @@ class ContextEngine:
     ) -> None:
         self._event_reader = event_reader
         self._event_writer = event_writer or event_reader
+        # 过渡期保留：ContextEngine 不再自动检索历史，历史由 history.* 工具按需读取。
+        # 参数仅为构造兼容保留，检索器实例仍装配给历史工具使用。
         self._retriever = retriever
         self._compressor = compressor
         self._usage_recorder = usage_recorder
@@ -197,6 +198,7 @@ class ContextEngine:
             loop_config=loop_config,
             events=event_history,
             current_input=current_input,
+            current_task_id=task_id,
         )
         final_messages = _with_instructions(platform_instructions, instructions, messages)
         self._enforce_budget(
@@ -225,17 +227,23 @@ class ContextEngine:
         loop_config: LoopConfig,
         events: list[AgentEvent] | None = None,
         current_input: str | None = None,
+        current_task_id: uuid.UUID | None = None,
     ) -> list[ModelMessage]:
         """构造发送给模型的消息列表，不包含独立的 ``tools`` 参数。
 
-        事件会被分成三类，最终按「摘要 → 检索历史 → 最近窗口 → 当前输入」组装：
+        上下文只由三部分组成：**摘要 → 最近窗口 → 当前输入**。
 
         1. **摘要事件**：最新的 ``CONTEXT_COMPACTED``，代表它覆盖的早期历史，
-           直接作为一条 system 消息注入；摘要事件本身不参加语义检索。
-        2. **最近窗口**：摘要之后最新的若干完整对话轮次，优先保留原文；这些事件
-           已经在最终上下文中，因此从语义检索候选中排除，避免重复占用预算。
-        3. **检索候选**：除摘要事件和最近窗口以外的所有历史事件。包括摘要覆盖的
-           原始事件，语义检索仍可以从中找回当前问题需要的精确事实。
+           直接作为一条 system 消息注入。
+        2. **最近窗口**：摘要之后最新的若干完整对话轮次，优先保留原文。
+        3. **当前输入**：本轮用户消息；事件流已包含时不重复追加。
+
+        历史检索不再由 ContextEngine 自动触发：缺失的历史由模型通过
+        ``history.search`` / ``history.get_chain`` 按需获取。检索失败也不会
+        回退成「完整较早历史」——那会静默塞满窗口并掩盖失败。
+
+        临时（ephemeral）工具结果（如历史检索片段）只在产生它的当前任务内
+        可见；之前任务的结果不进基础上下文，避免检索原文反复污染后续对话。
 
         ``events`` 是调用方已经读取的事件快照；传入时不会再次读取事件存储。
         调用方不传快照时使用空历史，适用于已经在外层完成事件读取的上下文组装。
@@ -243,10 +251,11 @@ class ContextEngine:
 
         参数说明：
         - ``session_id`` / ``tenant_id``：限定历史事件的会话和租户范围；
-        - ``query``：用于检索历史的当前问题文本；
-        - ``loop_config``：最近窗口、检索数量和分区预算策略；
+        - ``query``：当前问题文本（保留参数以兼容调用方，不再触发自动检索）；
+        - ``loop_config``：最近窗口与分区预算策略；
         - ``events``：可选的事件快照；
-        - ``current_input``：本轮用户输入，若事件流中尚未包含则追加一条 user 消息。
+        - ``current_input``：本轮用户输入，若事件流中尚未包含则追加一条 user 消息；
+        - ``current_task_id``：当前任务 ID，用于判定 ephemeral 结果是否属于本轮。
         """
         all_events = list(events) if events is not None else []
         all_events.sort(key=lambda event: event.sequence or 0)
@@ -257,47 +266,25 @@ class ContextEngine:
         # 历史里会让同会话后续任务的整段消息校验失败；与 compress_context 同一
         # 口径剔除，只保留各步结论正文。挂起（未终态）任务不受影响。
         all_events = self._drop_failed_task_steps(all_events)
+        all_events = self._drop_ephemeral_tool_results(all_events, current_task_id=current_task_id)
 
         compaction_event, uncovered_events = self._split_at_last_compaction(all_events)
-        # 摘要事件单独注入；最近窗口原文优先保留。其它事件仍可作为语义检索
-        # 候选，即使它们已经被摘要覆盖，检索可以补回精确事实。
+        legacy_task_ids = self._legacy_task_ids(uncovered_events)
         recent_tail, _ = self._split_recent_tail(
             uncovered_events,
             loop_config.context_recent_window,
-            self._legacy_task_ids(uncovered_events),
+            legacy_task_ids,
             max_tokens=self._recent_window_budget(loop_config),
         )
-        recent_sequences = {event.sequence for event in recent_tail if event.sequence is not None}
-        retrieval_candidates = [
-            event
-            for event in all_events
-            if event.event_type != EventType.CONTEXT_COMPACTED
-            and event.sequence not in recent_sequences
-        ]
-        legacy_task_ids = self._legacy_task_ids(retrieval_candidates)
-        older_history_events = retrieval_candidates
-
-        merged = await self._select_window_events(
-            older_history_events=older_history_events,
-            recent_tail=recent_tail,
-            base_tokens=(
-                self._history_tokens(compaction_event, [], legacy_task_ids)
-                + estimate_tokens(current_input or "")
-            ),
-            legacy_task_ids=legacy_task_ids,
-            session_id=session_id,
-            tenant_id=tenant_id,
-            query=query,
-            loop_config=loop_config,
-            excluded_sequences=recent_sequences,
-        )
+        # 并行工具结果按模型声明的调用顺序重排，恢复时消息顺序与原始响应一致。
+        recent_tail = self._order_tool_result_events(recent_tail)
 
         messages: list[ModelMessage] = []
         if compaction_event is not None:
             summary = _event_to_message(compaction_event)
             if summary is not None:
                 messages.append(summary)
-        for event in merged:
+        for event in recent_tail:
             message = self._event_message(event, legacy_task_ids)
             if message is not None:
                 messages.append(message)
@@ -344,6 +331,9 @@ class ContextEngine:
 
         compaction_event, uncovered_events = self._split_at_last_compaction(all_events)
         uncovered_events = self._drop_failed_task_steps(uncovered_events)
+        # 临时检索结果不进摘要：摘要会长期留在上下文里，把检索原文写进摘要
+        # 等于让一次性片段永久占据预算。
+        uncovered_events = self._drop_ephemeral_tool_results(uncovered_events, current_task_id=None)
         legacy_task_ids = self._legacy_task_ids(uncovered_events)
         # 保留的最近窗口受「摘要目标体积」约束：目标比例的语义是
         # 「压缩后应落在什么量级」，因此尾窗口单独一项就不能超过它，
@@ -443,74 +433,6 @@ class ContextEngine:
             event=persisted_event,
             compressed_to_sequence=older_history_events[-1].sequence or 0,
         )
-
-    async def _select_window_events(
-        self,
-        *,
-        older_history_events: list[AgentEvent],
-        recent_tail: list[AgentEvent],
-        base_tokens: int,
-        legacy_task_ids: set[uuid.UUID],
-        session_id: uuid.UUID,
-        tenant_id: str,
-        query: str,
-        loop_config: LoopConfig,
-        excluded_sequences: Collection[int] = frozenset(),
-    ) -> list[AgentEvent]:
-        """按语义检索整个会话历史中的相关事件；检索失败时退回完整较早历史。
-
-        装得下就整段发送：检索只是「装不下时」的取舍手段，不应该在预算
-        充裕时把没召回的原文藏起来——那同样是静默丢语义。退回完整窗口
-        不会丢任何历史，代价只是上下文更大——一旦超过阈值，后续的摘要
-        流程会接手。绝不退回「窗口尾部若干条」那种静默丢弃。
-        """
-        if not older_history_events:
-            return self._merge_events(older_history_events, recent_tail)
-
-        full_tokens = (
-            self._history_tokens(None, older_history_events + recent_tail, legacy_task_ids)
-            + base_tokens
-        )
-        if full_tokens <= loop_config.context_input_budget_tokens:
-            return self._merge_events(older_history_events, recent_tail)
-        if not query:
-            return self._merge_events(older_history_events, recent_tail)
-
-        max_sequence = max(
-            (event.sequence or 0 for event in older_history_events + recent_tail),
-            default=0,
-        )
-        try:
-            retrieved = await self._retriever.retrieve(
-                query=query,
-                session_id=session_id,
-                tenant_id=tenant_id,
-                max_sequence=max_sequence,
-                top_k=loop_config.context_retrieval_top_k,
-            )
-        except Exception as exc:
-            LOGGER.warning("历史上下文检索失败，退回完整较早历史：%s", exc)
-            return self._merge_events(older_history_events, recent_tail)
-
-        # 压缩摘要由 build_context 单独放在消息前缀中；检索结果不能再次带入，
-        # 否则同一条 CONTEXT_COMPACTED 会占用两份上下文预算。
-        retrieved = [
-            event
-            for event in retrieved
-            if event.event_type != EventType.CONTEXT_COMPACTED
-            and event.sequence not in excluded_sequences
-        ]
-        # 检索预算只控制最终可放入上下文的历史体积；候选召回仍由 top_k 控制。
-        retrieval_tokens = 0
-        bounded: list[AgentEvent] = []
-        for event in retrieved:
-            event_tokens = _event_tokens(event, legacy_task_ids)
-            if retrieval_tokens + event_tokens > self._retrieval_budget(loop_config):
-                break
-            bounded.append(event)
-            retrieval_tokens += event_tokens
-        retrieved = bounded
-        return self._merge_events(retrieved, recent_tail)
 
     async def _summarize(
         self,
@@ -770,6 +692,65 @@ class ContextEngine:
         return kept
 
     @staticmethod
+    def _drop_ephemeral_tool_results(
+        events: list[AgentEvent],
+        *,
+        current_task_id: uuid.UUID | None,
+    ) -> list[AgentEvent]:
+        """剔除不属于当前任务的临时工具结果，并同步摘除其 tool_calls。
+
+        临时结果（如 history.search 的检索片段）由工具输出自己声明
+        ``context_policy=ephemeral``，不按工具名硬编码。它们产生当轮可见
+        （同一任务内保留），但不应反复进入后续任务的基础上下文或摘要。
+
+        结果被剔除后，对应 ``MODEL_RESPONSE`` 中的工具调用也要摘掉：工具消息
+        与调用声明必须成对，否则整段历史消息校验失败。摘除后正文为空的
+        assistant 消息没有信息量，一并丢弃。
+        """
+        dropped_calls: dict[uuid.UUID | None, set[str]] = {}
+        kept: list[AgentEvent] = []
+        for event in events:
+            if (
+                event.event_type in {EventType.TOOL_RESULT, EventType.TOOL_ERROR}
+                and event.payload.get("context_policy") == "ephemeral"
+                and (current_task_id is None or event.task_id != current_task_id)
+            ):
+                call_id = event.payload.get("tool_call_id") or event.correlation_id
+                if isinstance(call_id, str):
+                    dropped_calls.setdefault(event.task_id, set()).add(call_id)
+                continue
+            kept.append(event)
+        if not dropped_calls:
+            return events
+
+        result: list[AgentEvent] = []
+        for event in kept:
+            task_dropped = dropped_calls.get(event.task_id)
+            raw_calls = event.payload.get("tool_calls")
+            if (
+                task_dropped
+                and event.event_type == EventType.MODEL_RESPONSE
+                and isinstance(raw_calls, list)
+            ):
+                remaining = [
+                    call
+                    for call in raw_calls
+                    if not (
+                        isinstance(call, dict)
+                        and (call.get("id") or call.get("tool_call_id")) in task_dropped
+                    )
+                ]
+                if len(remaining) != len(raw_calls):
+                    if not remaining and not str(event.payload.get("content", "")).strip():
+                        continue
+                    result.append(
+                        replace(event, payload={**event.payload, "tool_calls": remaining})
+                    )
+                    continue
+            result.append(event)
+        return result
+
+    @staticmethod
     def _legacy_task_ids(events: list[AgentEvent]) -> set[uuid.UUID]:
         user_task_ids = {
             event.task_id
@@ -791,14 +772,6 @@ class ContextEngine:
             loop_config.context_summary_budget_tokens
             if loop_config.context_summary_budget_tokens > 0
             else min(10_000, loop_config.context_input_budget_tokens)
-        )
-
-    @staticmethod
-    def _retrieval_budget(loop_config: LoopConfig) -> int:
-        return (
-            loop_config.context_retrieval_budget_tokens
-            if loop_config.context_retrieval_budget_tokens > 0
-            else min(16_000, loop_config.context_input_budget_tokens)
         )
 
     @staticmethod
@@ -889,18 +862,6 @@ class ContextEngine:
             cut = max(cut, token_cut)
 
         return events[cut:], events[:cut]
-
-    @staticmethod
-    def _merge_events(
-        retrieved: list[AgentEvent],
-        tail: list[AgentEvent],
-    ) -> list[AgentEvent]:
-        by_sequence: dict[int, AgentEvent] = {}
-        for event in retrieved + tail:
-            if event.sequence is not None:
-                by_sequence[event.sequence] = event
-        merged = [by_sequence[sequence] for sequence in sorted(by_sequence)]
-        return ContextEngine._order_tool_result_events(merged)
 
     @staticmethod
     def _order_tool_result_events(events: list[AgentEvent]) -> list[AgentEvent]:
