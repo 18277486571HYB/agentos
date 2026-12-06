@@ -129,6 +129,11 @@ class ExecutionRecoveryScanner:
                 },
             )
             return
+        if execution.status == ExecutionStatus.CANCEL_REQUESTED:
+            # 取消请求发出后持有者死亡：本地执行随进程结束，取消事实成立。
+            # 不收敛会让 Execution 永久停在取消中、Task 永久 waiting_execution。
+            await self._converge_abandoned_cancel(execution)
+            return
         if execution.attempt >= execution.max_attempts:
             # 重试次数用尽：明确失败，等待 Agent 侧恢复时读到 FAILED 反馈模型。
             # 失败终态同样发完成通知，驱动挂起的 Task 恢复。
@@ -138,6 +143,13 @@ class ExecutionRecoveryScanner:
                     execution.mark_failed(error="执行重试次数已用尽"),
                     expected_status=ExecutionStatus.RUNNING,
                 ):
+                    from agentos.application.execution_service import (
+                        resolve_operation_if_pending,
+                    )
+
+                    await resolve_operation_if_pending(
+                        u, execution.operation_id, execution.tenant_id, "执行重试次数已用尽"
+                    )
                     message = ExecutionMessage.for_completed(
                         tenant_id=execution.tenant_id,
                         execution_id=str(execution.id),
@@ -183,5 +195,42 @@ class ExecutionRecoveryScanner:
         LOGGER.info(
             "过期 Execution 已重排队（attempt=%d）",
             new_attempt,
+            extra={"execution_id": str(execution.id)},
+        )
+
+    async def _converge_abandoned_cancel(self, execution: Any) -> None:
+        """收敛「取消请求已发出、持有者已死亡」的执行：CANCEL_REQUESTED → CANCELLED。
+
+        本地模式（inline/async/thread）的执行协程随 Worker 进程结束，
+        取消事实成立；写终态、收敛账本、发完成通知同一事务，驱动 Task 恢复。
+        CAS 未命中说明已被其他路径收敛，静默跳过。
+        """
+        cancelled = execution.mark_cancelled()
+        uow = self._uow_factory()
+        async with uow as u:
+            if not await u.executions.save_status_cas(
+                cancelled, expected_status=ExecutionStatus.CANCEL_REQUESTED
+            ):
+                return
+            from agentos.application.execution_service import resolve_operation_if_pending
+
+            await resolve_operation_if_pending(
+                u, execution.operation_id, execution.tenant_id, "执行已取消（持有者失联）"
+            )
+            message = ExecutionMessage.for_completed(
+                tenant_id=execution.tenant_id,
+                execution_id=str(execution.id),
+                task_id=str(execution.task_id),
+                attempt=execution.attempt,
+            )
+            await u.outbox.publish(
+                topic="agentos.execution.completed",
+                payload=message.to_bytes(),
+                idempotency_key=message.idempotency_key,
+                tenant_id=execution.tenant_id,
+            )
+            await u.commit()
+        LOGGER.info(
+            "失联的取消中 Execution 已收敛为 CANCELLED",
             extra={"execution_id": str(execution.id)},
         )

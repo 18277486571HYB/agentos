@@ -13,7 +13,10 @@ import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-from agentos.application.execution_backends.base import ExecutionResult
+from agentos.application.execution_backends.base import (
+    ExecutionResult,
+    decode_execution_attachments,
+)
 from agentos.domain.inline_attachment import InlineAttachment
 from agentos.domain.loop import ToolCall
 
@@ -91,7 +94,7 @@ class InlineExecutionBackend:
                 timeout_seconds=execution.timeout_seconds or self._timeout_seconds,
                 session_id=None,
                 task_id=str(execution.task_id),
-                attachments=None,
+                attachments=decode_execution_attachments(execution),
                 user_id=execution.user_id,
                 session_tool_names=None,
                 authorization_context=None,

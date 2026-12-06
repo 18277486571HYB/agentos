@@ -414,6 +414,15 @@ class TaskHandler:
                 if await u.executions.save_status_cas(
                     cancelled_exec, expected_status=execution.status
                 ):
+                    if execution.status == _EXC_QUEUED:
+                        # 排队中直接取消：副作用确定未发出，账本同事务收敛。
+                        from agentos.application.execution_service import (
+                            resolve_operation_if_pending,
+                        )
+
+                        await resolve_operation_if_pending(
+                            u, execution.operation_id, tenant_id, "任务取消，执行未开始"
+                        )
                     cancel_messages.append(
                         (str(execution.id), str(task_id), execution.status.value)
                     )
@@ -708,9 +717,41 @@ class TaskHandler:
             )
             await u.events.append(waiting_event)
             await u.commit()
+        # 竞态兜底：Execution 可能在本任务标记 WAITING_EXECUTION 之前就已
+        # 完成（完成通知先到、见 Task 仍 RUNNING 被幂等跳过）。标记提交后
+        # 立即复查批次，全部终态则直接恢复重投，不依赖通知再次到来。
+        await self._resume_if_no_pending_execution(task_id=task_id, tenant_id=tenant_id)
         LOGGER.info(
             "Task 已转入等待 Execution 完成",
             extra={"task_id": str(task_id), "tenant_id": tenant_id},
+        )
+
+    async def _resume_if_no_pending_execution(self, *, task_id: uuid.UUID, tenant_id: str) -> None:
+        """挂起后复查：没有等待中的 Execution 就代次 +1 重投 EXECUTE。"""
+        uow = self._uow_factory()
+        async with uow as u:
+            pending = await u.executions.list_pending_by_task(tenant_id, task_id)
+            if pending:
+                return
+            claim = await u.tasks.bump_generation_for_resume(task_id, tenant_id)
+            if claim is None:
+                return
+            message = TaskMessage.for_execute(
+                tenant_id=tenant_id,
+                task_id=str(task_id),
+                session_id=str(claim.session_id),
+                generation=claim.generation,
+            )
+            await u.outbox.publish(
+                topic="agentos.tasks",
+                payload=message.to_bytes(),
+                idempotency_key=message.idempotency_key,
+                tenant_id=tenant_id,
+            )
+            await u.commit()
+        LOGGER.info(
+            "任务挂起时执行批次已全部完成，立即恢复重投",
+            extra={"task_id": str(task_id), "generation": claim.generation},
         )
 
     async def _mark_cancelled(

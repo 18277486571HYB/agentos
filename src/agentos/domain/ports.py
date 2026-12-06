@@ -171,6 +171,16 @@ class TaskRepository(Protocol):
         """
         ...
 
+    async def list_waiting_execution(
+        self, *, before: datetime, limit: int = 100
+    ) -> list[RecoveryClaim]:
+        """跨租户列举挂起超阈值的 WAITING_EXECUTION 任务（兜底扫描用）。
+
+        waiting_execution 不在 RecoveryScanner 候选内，完成通知驱动的恢复
+        一旦丢消息，此查询就是唯一的 liveness 来源。
+        """
+        ...
+
     async def bump_generation_for_resume(
         self,
         task_id: uuid.UUID,
