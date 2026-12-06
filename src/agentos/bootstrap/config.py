@@ -31,6 +31,11 @@ _DEFAULT_CHUNK_THRESHOLD_TOKENS = 800
 _DEFAULT_CHUNK_SIZE_TOKENS = 500
 _DEFAULT_CHUNK_OVERLAP_TOKENS = 60
 _DEFAULT_CHUNK_MAX_TOKENS = 700
+# 历史 Chunk 检索：ES 是日常检索主路径，读别名指向版本化写索引。
+_DEFAULT_HISTORY_ES_INDEX_NAME = "agentos_history_chunks"
+_DEFAULT_HISTORY_ES_WRITE_INDEX_NAME = "agentos_history_chunks_v1"
+# 单次 history.search 返回正文的 Token 上限（超出截断，不一味堆满上下文）。
+_DEFAULT_HISTORY_SEARCH_MAX_TOKENS = 3000
 # 模型总窗口的进程级默认。Session 通过 runtime_policy.context_window_tokens
 # 显式声明时优先；这里只作为未声明时的起点，不再固定成 6000 这种小值。
 _DEFAULT_CONTEXT_WINDOW_TOKENS = 128_000
@@ -165,6 +170,10 @@ class AppConfig:
     chunk_size_tokens: int = _DEFAULT_CHUNK_SIZE_TOKENS
     chunk_overlap_tokens: int = _DEFAULT_CHUNK_OVERLAP_TOKENS
     chunk_max_tokens: int = _DEFAULT_CHUNK_MAX_TOKENS
+    # 历史 Chunk 检索索引（读别名 / 版本化写索引）。
+    history_es_index_name: str = _DEFAULT_HISTORY_ES_INDEX_NAME
+    history_es_write_index_name: str = _DEFAULT_HISTORY_ES_WRITE_INDEX_NAME
+    history_search_max_tokens: int = _DEFAULT_HISTORY_SEARCH_MAX_TOKENS
     compressor_model: str = _DEFAULT_COMPRESSOR_MODEL
     # 附件随任务消息内联传递：以下三项是可变设置（attachment.*）的「文件层默认值」，
     # 数据库中没有对应行时作为有效默认；Catalog 仍是不可越过的上界。
@@ -452,6 +461,19 @@ class AppConfig:
             ),
             skill_es_write_index_name=source.get(
                 "AGENTOS_SKILL_ES_WRITE_INDEX_NAME", _DEFAULT_SKILL_ES_WRITE_INDEX_NAME
+            ),
+            history_es_index_name=source.get(
+                "AGENTOS_HISTORY_ES_INDEX_NAME", _DEFAULT_HISTORY_ES_INDEX_NAME
+            ),
+            history_es_write_index_name=source.get(
+                "AGENTOS_HISTORY_ES_WRITE_INDEX_NAME", _DEFAULT_HISTORY_ES_WRITE_INDEX_NAME
+            ),
+            history_search_max_tokens=_read_int(
+                source,
+                "AGENTOS_HISTORY_SEARCH_MAX_TOKENS",
+                _DEFAULT_HISTORY_SEARCH_MAX_TOKENS,
+                minimum=1,
+                maximum=1_000_000,
             ),
             quota_token_limit_per_hour=_read_int(
                 source,

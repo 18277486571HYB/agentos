@@ -186,7 +186,13 @@ class HistoryChunkIndexer:
             vectors = await self._embed([chunk.content for chunk in chunks], event)
             documents: list[tuple[str, dict[str, Any]]] = []
             for chunk, vector in zip(chunks, vectors, strict=True):
-                document = self._chunk_doc(event, chunk, vector)
+                document = self._chunk_doc(
+                    event,
+                    chunk,
+                    vector,
+                    prev_event_id=prev_event_id,
+                    next_event_id=next_event_id,
+                )
                 documents.append((f"chunk:{chunk.chunk_id}", document))
             await self._write_many(documents)
             return
@@ -238,6 +244,9 @@ class HistoryChunkIndexer:
         event: AgentEvent,
         chunk: EventChunk,
         vector: list[float] | None,
+        *,
+        prev_event_id: uuid.UUID | None,
+        next_event_id: uuid.UUID | None,
     ) -> dict[str, Any]:
         document: dict[str, Any] = {
             "doc_type": "chunk",
@@ -251,6 +260,8 @@ class HistoryChunkIndexer:
             "chunk_index": chunk.chunk_index,
             "prev_chunk_id": str(chunk.prev_chunk_id) if chunk.prev_chunk_id else None,
             "next_chunk_id": str(chunk.next_chunk_id) if chunk.next_chunk_id else None,
+            "prev_event_id": str(prev_event_id) if prev_event_id else None,
+            "next_event_id": str(next_event_id) if next_event_id else None,
             "start_offset": chunk.start_offset,
             "end_offset": chunk.end_offset,
             "content": chunk.content,
