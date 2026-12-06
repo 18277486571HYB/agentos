@@ -158,8 +158,12 @@ class HistoryChunkIndexer:
         chunks: list[EventChunk] | None = None,
         prev_event_id: uuid.UUID | None = None,
         next_event_id: uuid.UUID | None = None,
+        delete_existing: bool = True,
     ) -> None:
-        """为单个事件写检索投影：长事件写 Chunk、短事件写 Event、摘要写 Summary。"""
+        """为单个事件写检索投影：长事件写 Chunk、短事件写 Event、摘要写 Summary。
+
+        全量重建写空索引时传 delete_existing=False，省掉逐事件的清理查询。
+        """
         if event.sequence is None:
             raise EventIndexerError(
                 f"事件 {event.id} 尚未写入 EventStore（sequence 为 None），拒绝索引"
@@ -168,7 +172,8 @@ class HistoryChunkIndexer:
         if not content:
             return
 
-        await self._delete_event_docs(event.id)
+        if delete_existing:
+            await self._delete_event_docs(event.id)
 
         event_type = event.event_type.value
         if event_type == "context_compacted":
