@@ -221,6 +221,7 @@ async def run_worker(config: AppConfig) -> None:
             config,
             pool=pool,
             ai_adapter=ai_adapter,
+            uow_factory=typed_uow_factory,
         )
 
         # 启动前校验真实 Embedding 维度与 ES mapping；不一致直接拒绝接收任务。
@@ -954,6 +955,7 @@ def _build_context_adapters(
     *,
     pool: asyncpg.Pool,
     ai_adapter: Any,
+    uow_factory: Callable[[], UnitOfWork],
 ) -> tuple[Callable[[Any], ContextEngine], Any, Any, Any]:
     """构建正式 Application ContextEngine、ES Indexer/Retriever 与历史 Chunk 索引器。"""
     if not config.es_url:
@@ -1021,6 +1023,38 @@ def _build_context_adapters(
             content_analyzer=config.es_content_analyzer,
             usage_recorder=usage_recorder,
             embedding_model=config.embedding_model,
+        )
+
+        # Chunk 级历史检索与链式读取：history.search / history.get_chain 的共享依赖。
+        from agentos.infrastructure.elasticsearch.history_chain_reader import (
+            HistoryChainReader,
+        )
+        from agentos.infrastructure.elasticsearch.history_chunk_searcher import (
+            ElasticsearchHistoryChunkSearcher,
+        )
+        from agentos.infrastructure.tools.history_tools import (
+            set_history_chain_reader,
+            set_history_searcher,
+        )
+
+        history_searcher = ElasticsearchHistoryChunkSearcher(
+            es_client=es_client,
+            embedding_port=embedding,
+            index_name=config.history_es_index_name,
+            reranker_port=reranker,
+            max_tokens=config.history_search_max_tokens,
+            usage_recorder=usage_recorder,
+            embedding_model=config.embedding_model,
+            reranker_model=config.reranker_model or None,
+        )
+        set_history_searcher(history_searcher)
+        set_history_chain_reader(
+            HistoryChainReader(
+                es_client=es_client,
+                index_name=config.history_es_index_name,
+                uow_factory=uow_factory,
+                max_tokens=config.history_search_max_tokens,
+            )
         )
 
     def context_engine_factory(event_store: Any) -> ContextEngine:
