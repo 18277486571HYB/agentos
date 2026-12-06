@@ -26,6 +26,9 @@ from agentos.infrastructure.postgres.artifact_repository import PostgresArtifact
 from agentos.infrastructure.postgres.authorization_snapshot_repository import (
     PostgresAuthorizationSnapshotRepository,
 )
+from agentos.infrastructure.postgres.event_chunk_repository import (
+    PostgresEventChunkRepository,
+)
 from agentos.infrastructure.postgres.event_navigation_repository import (
     PostgresEventNavigationRepository,
 )
@@ -74,6 +77,7 @@ class PostgresUnitOfWork:
         self.runs: PostgresRunRepository
         self.events: PostgresAgentEventStore
         self.event_navigation: PostgresEventNavigationRepository
+        self.event_chunks: PostgresEventChunkRepository
         self.approvals: PostgresApprovalRepository
         self.artifacts: PostgresArtifactRepository
         self.usage: PostgresUsageRepository
@@ -102,6 +106,7 @@ class PostgresUnitOfWork:
         self.tasks = PostgresTaskRepository(self._conn)
         self.runs = PostgresRunRepository(conn=self._conn)
         self.event_navigation = PostgresEventNavigationRepository(self._conn)
+        self.event_chunks = PostgresEventChunkRepository(self._conn)
         self.events = PostgresAgentEventStore(self._conn, navigation=self.event_navigation)
         self.approvals = PostgresApprovalRepository(self._conn)
         self.artifacts = PostgresArtifactRepository(self._conn)

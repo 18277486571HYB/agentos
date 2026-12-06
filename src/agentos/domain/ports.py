@@ -28,6 +28,7 @@ from agentos.domain.authorization_snapshot import (
 )
 from agentos.domain.event import AgentEvent
 from agentos.domain.event_chain import EventNavigationNode
+from agentos.domain.event_chunk import EventChunk
 from agentos.domain.execution import Execution, ExecutionLease, ExecutionStatus
 from agentos.domain.loop import DeltaCallback, LoopConfig, ModelResponse
 from agentos.domain.operation import Operation
@@ -349,6 +350,60 @@ class EventNavigationRepository(Protocol):
         """从锚点沿 direction 最多走 steps 步，返回按 sequence 升序的链上节点。
 
         结果不包含锚点本身；锚点不在链上或方向尽头时返回空列表。
+        """
+        ...
+
+
+@runtime_checkable
+class EventChunkRepository(Protocol):
+    """Event Chunk Chain 的持久化能力。
+
+    Chunk 由 domain.chunking 从事件正文确定性生成；本仓库只负责按事件
+    整体替换（先删后插）与链式读取，不跨来源事件。
+    """
+
+    async def replace_for_event(
+        self,
+        *,
+        tenant_id: str,
+        session_id: uuid.UUID,
+        source_event_id: uuid.UUID,
+        chunks: list[EventChunk],
+    ) -> None:
+        """按来源事件整体替换 Chunk；chunks 为空时只清理旧行。"""
+        ...
+
+    async def get_chunk(
+        self,
+        *,
+        tenant_id: str,
+        session_id: uuid.UUID,
+        chunk_id: uuid.UUID,
+    ) -> EventChunk | None:
+        """按 ID 读取 Chunk；租户或会话不匹配时返回 None。"""
+        ...
+
+    async def list_by_event(
+        self,
+        *,
+        tenant_id: str,
+        source_event_id: uuid.UUID,
+    ) -> list[EventChunk]:
+        """按 chunk_index 升序返回来源事件的全部 Chunk。"""
+        ...
+
+    async def walk(
+        self,
+        *,
+        tenant_id: str,
+        session_id: uuid.UUID,
+        anchor_chunk_id: uuid.UUID,
+        direction: NavigationWalkDirection,
+        steps: int,
+    ) -> list[EventChunk]:
+        """沿 prev/next 遍历同来源事件的 Chunk，按 chunk_index 升序返回。
+
+        结果不包含锚点本身；不跨来源事件。
         """
         ...
 
@@ -1024,6 +1079,7 @@ class UnitOfWork(Protocol):
     runs: RunRepository
     events: EventStore
     event_navigation: EventNavigationRepository
+    event_chunks: EventChunkRepository
     approvals: ApprovalRepository
     artifacts: ArtifactRepository
     usage: UsageRepository
