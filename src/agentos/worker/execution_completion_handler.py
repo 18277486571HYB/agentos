@@ -45,7 +45,18 @@ class ExecutionCompletionHandler:
         self._uow_factory = uow_factory
 
     async def handle(self, message: ExecutionMessage) -> None:
-        """处理一条完成通知；只处理 EXECUTE_EXECUTION 动作携带的完成语义。"""
+        """处理一条完成通知；只处理 EXECUTE_EXECUTION 动作携带的完成语义。
+
+        必须在消息租户的作用域内读取：executions 表有 RLS，且注入 app.tenant_id
+        是 fail-closed 的——不包作用域时查询恒为空，通知会被当成「Execution
+        不存在」ACK 掉，跨 Worker 的即时恢复链路静默失效（只能等 sweeper 兜底）。
+        """
+        from agentos.infrastructure.postgres.tenant_context import tenant_scope
+
+        with tenant_scope(message.tenant_id):
+            await self._handle_in_scope(message)
+
+    async def _handle_in_scope(self, message: ExecutionMessage) -> None:
         execution_id = message.execution_id
         tenant_id = message.tenant_id
         uow = self._uow_factory()
