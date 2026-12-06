@@ -251,6 +251,8 @@ async def history_search(args: dict[str, Any], ctx: ToolInvocationContext) -> st
                     "chunk_index": hit.chunk_index,
                     "prev_chunk_id": str(hit.prev_chunk_id) if hit.prev_chunk_id else None,
                     "next_chunk_id": str(hit.next_chunk_id) if hit.next_chunk_id else None,
+                    "prev_event_id": str(hit.prev_event_id) if hit.prev_event_id else None,
+                    "next_event_id": str(hit.next_event_id) if hit.next_event_id else None,
                     "content": hit.content,
                     "score": hit.score,
                 }
