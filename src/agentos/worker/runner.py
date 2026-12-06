@@ -121,6 +121,9 @@ async def run_worker(config: AppConfig) -> None:
     cost_reconciler: CostReconciler | None = None
     partition_maintenance: PartitionMaintenance | None = None
     mcp_pool: McpConnectionPool | None = None
+    completion_consumer: Any = None
+    execution_recovery_scanner: Any = None
+    waiting_execution_sweeper: Any = None
     background_tasks: list[asyncio.Task[Any]] = []
 
     try:
@@ -303,6 +306,12 @@ async def run_worker(config: AppConfig) -> None:
             except Exception:
                 LOGGER.exception("Skill 检索索引启动重建失败（检索回落内存匹配）")
 
+        from agentos.application.execution_service import ExecutionServiceClient
+
+        # durable 工具的执行客户端：Loop 提交 Execution 后挂起，完成通知再恢复。
+        # 始终装配——是否走该路径由 tool_registry.execution_policy 决定，
+        # 默认 inline 的工具行为不变。
+        execution_client = ExecutionServiceClient(typed_uow_factory)
         loop_runner = _build_persistent_agent_loop(
             uow_factory=typed_uow_factory,
             model_gateway=model_gateway,
@@ -316,6 +325,7 @@ async def run_worker(config: AppConfig) -> None:
             authorization_cache=authorization_cache,
             skill_content_store=DbSkillContentStore(uow_factory=typed_uow_factory),
             skill_searcher=skill_searcher,
+            execution_client=execution_client,
         )
 
         cost_reconciler = _build_cost_reconciler(
@@ -426,14 +436,15 @@ async def run_worker(config: AppConfig) -> None:
             execution_lease_repo = ExecutionLeaseRepository(tenant_pools.pool_for_current)
 
             def _tool_call_provider(execution: Any) -> Any:
-                # 第一阶段：Execution 不持久化调用参数，args 从提交方
-                # （阶段三 Loop）写入 executions.progress 前由 provider 兜底为空。
-                from agentos.domain.loop import ToolCall
-
-                return ToolCall(
-                    id=execution.tool_call_id,
-                    tool_name=execution.tool_name,
+                # 工具参数随 Execution 持久化在 progress.tool_args（提交方写入），
+                # Worker 侧必须原样重建——否则 durable 工具会以空参执行。
+                from agentos.application.execution_backends.inline import (
+                    tool_call_from_execution,
                 )
+
+                raw_args = execution.progress.get("tool_args")
+                args = dict(raw_args) if isinstance(raw_args, dict) else {}
+                return tool_call_from_execution(execution, args=args)
 
             inline_backend = InlineExecutionBackend(
                 endpoint_executor=tool_executor,
@@ -471,8 +482,6 @@ async def run_worker(config: AppConfig) -> None:
 
         # Execution 完成恢复（阶段四）：completion consumer 消费
         # agentos.execution.completed，把完成事实转成 Task 恢复重投。
-        completion_consumer: RabbitMQConsumer | None = None
-        execution_recovery_scanner: Any = None
         if config.worker_role in ("all", "execution"):
             from agentos.worker.execution_completion_handler import ExecutionCompletionHandler
 
@@ -497,6 +506,16 @@ async def run_worker(config: AppConfig) -> None:
                 control_uow_factory=typed_control_uow_factory,
                 scan_pools_provider=_scan_pools,
             )
+            # WAITING_EXECUTION 的 liveness 兜底：完成通知链路中断时恢复任务，
+            # 长期 QUEUED 的执行重发调度，UNKNOWN 明确失败。
+            from agentos.worker.waiting_execution_sweeper import WaitingExecutionSweeper
+
+            waiting_execution_sweeper = WaitingExecutionSweeper(
+                uow_factory=typed_control_uow_factory,
+                pool=control_pool,
+                scan_pools_provider=_scan_pools,
+                scan_interval_seconds=60.0,
+            )
 
         background_tasks.extend(
             [
@@ -520,6 +539,12 @@ async def run_worker(config: AppConfig) -> None:
             background_tasks.append(
                 asyncio.create_task(
                     execution_recovery_scanner.run_forever(), name="execution-recovery-scanner"
+                )
+            )
+        if waiting_execution_sweeper is not None:
+            background_tasks.append(
+                asyncio.create_task(
+                    waiting_execution_sweeper.run_forever(), name="waiting-execution-sweeper"
                 )
             )
         if cost_reconciler is not None:
@@ -623,6 +648,10 @@ async def run_worker(config: AppConfig) -> None:
             recovery_scanner.stop()
         if approval_sweeper is not None:
             approval_sweeper.stop()
+        if waiting_execution_sweeper is not None:
+            waiting_execution_sweeper.stop()
+        if execution_recovery_scanner is not None:
+            execution_recovery_scanner.stop()
         if task_consumer is not None:
             task_consumer.stop()
         if index_consumer is not None:
@@ -720,6 +749,7 @@ def _build_persistent_agent_loop(
     authorization_cache: Any = None,
     skill_content_store: Any = None,
     skill_searcher: Any = None,
+    execution_client: Any = None,
 ) -> Any:
     """组装 PersistentAgentLoop；publisher 为 None 时走非流式路径。"""
     from agentos.runtime.persistent_agent_loop import PersistentAgentLoop
@@ -736,6 +766,7 @@ def _build_persistent_agent_loop(
         authorization_cache=authorization_cache,
         skill_content_store=skill_content_store,
         skill_searcher=skill_searcher,
+        execution_client=execution_client,
         context_engine_factory=context_engine_factory,
     )
 

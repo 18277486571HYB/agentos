@@ -11,13 +11,20 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
+
+from agentos.domain.inline_attachment import InlineAttachment
 
 if TYPE_CHECKING:
     from uuid import UUID
 
     from agentos.domain.execution import Execution
+
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,3 +56,44 @@ class ExecutionBackend(Protocol):
         由调用方决定收敛语义（不伪造 CANCELLED）。
         """
         ...
+
+
+def decode_execution_attachments(execution: Execution) -> list[InlineAttachment]:
+    """从 Execution 持久化的 progress 解码内联附件。
+
+    提交方（Loop）把附件编码为 ``{"attachment_id", "display_name",
+    "extension", "content_b64"}`` 写入 progress；单条损坏只跳过该条，
+    不能让整个执行失败——与任务消息的附件解码口径一致。
+    """
+    raw_items = execution.progress.get("attachments")
+    if not isinstance(raw_items, list):
+        return []
+    decoded: list[InlineAttachment] = []
+    for index, item in enumerate(raw_items):
+        if not isinstance(item, dict):
+            continue
+        attachment_id = str(item.get("attachment_id", "")).strip()
+        content_b64 = item.get("content_b64")
+        if not attachment_id or not isinstance(content_b64, str):
+            LOGGER.warning(
+                "Execution 附件缺少 attachment_id 或 content_b64，已跳过",
+                extra={"execution_id": str(execution.id), "attachment_index": index},
+            )
+            continue
+        try:
+            content = base64.b64decode(content_b64, validate=True)
+        except (binascii.Error, ValueError):
+            LOGGER.warning(
+                "Execution 附件 base64 解码失败，已跳过",
+                extra={"execution_id": str(execution.id), "attachment_id": attachment_id},
+            )
+            continue
+        decoded.append(
+            InlineAttachment(
+                attachment_id=attachment_id,
+                display_name=str(item.get("display_name") or "attachment"),
+                extension=str(item.get("extension") or "").lstrip(".").lower(),
+                content=content,
+            )
+        )
+    return decoded

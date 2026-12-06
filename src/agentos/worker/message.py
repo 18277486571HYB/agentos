@@ -194,8 +194,13 @@ class ExecutionMessage:
         execution_id: str,
         task_id: str,
         attempt: int,
+        idempotency_key: str | None = None,
     ) -> ExecutionMessage:
-        """构造执行消息；幂等键带 attempt——恢复重排队不撞 Outbox 全局唯一键。"""
+        """构造执行消息；幂等键带 attempt——恢复重排队不撞 Outbox 全局唯一键。
+
+        ``idempotency_key`` 供兜底重发使用：原键已被占用时传时间桶键，
+        消费侧领取是原子 CAS，重复发送安全。
+        """
         return cls(
             message_id=str(uuid.uuid4()),
             tenant_id=tenant_id,
@@ -203,7 +208,7 @@ class ExecutionMessage:
             task_id=task_id,
             action=ExecutionAction.EXECUTE_EXECUTION,
             payload={"attempt": attempt},
-            idempotency_key=f"execution:execute:{execution_id}:{attempt}",
+            idempotency_key=idempotency_key or f"execution:execute:{execution_id}:{attempt}",
         )
 
     @classmethod

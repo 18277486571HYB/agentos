@@ -98,7 +98,6 @@ ALTER TABLE tool_registry ADD COLUMN IF NOT EXISTS timeout_seconds INTEGER NULL
 -- ── 4. RLS ─────────────────────────────────────────────────────────────────
 
 ALTER TABLE executions ENABLE ROW LEVEL SECURITY;
-ALTER TABLE execution_leases ENABLE ROW LEVEL SECURITY;
 
 DO $$
 DECLARE
@@ -117,5 +116,6 @@ BEGIN
 END
 $$;
 
--- execution_leases 撤销 RLS（租约控制面与 task_leases 同口径）。
+-- execution_leases 不加 RLS（租约控制面与 task_leases 同口径）。
 DROP POLICY IF EXISTS tenant_isolation ON execution_leases;
+ALTER TABLE execution_leases DISABLE ROW LEVEL SECURITY;

@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import uuid
 from collections.abc import Awaitable, Callable, Collection
@@ -1783,6 +1784,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                         tool=durable_tool,
                         user_id=user_id,
                         operation_id=operation_id,
+                        attachments=attachments,
                     )
                     if execution.status in {ExecutionStatus.QUEUED, ExecutionStatus.RUNNING}:
                         # 副作用尚未发出（Execution 刚提交）：Operation 保持
@@ -1970,6 +1972,12 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     "error_type": type(exc).__name__,
                 },
             )
+        except _ExecutionPending:
+            # durable 执行已提交、副作用尚未发出：Operation 保持 PENDING，
+            # 挂起信号原样上抛给批次汇总，由 _run_task 收敛为
+            # waiting_execution。若被下面的通用 except 吞掉，模型会收到
+            # "[error] _ExecutionPending" 继续推理，任务永远不会挂起等待。
+            raise
         except Exception as exc:
             # 未知异常同样不能假设副作用未发生。
             final_op = op.mark_unknown(result_summary=type(exc).__name__)
@@ -2118,11 +2126,14 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         tool: Any,
         user_id: str | None,
         operation_id: str,
+        attachments: list[InlineAttachment] | None = None,
     ) -> Any:
         """提交 durable 执行：幂等键 = execution:{task_id}:{tool_call_id}。
 
         恢复重提同一 ToolCall 时幂等命中原 Execution——不重复建单、不重复
         发副作用。step_id 用 step_index 字符串（与 AgentStep 标识一致）。
+        工具参数与内联附件随 Execution 持久化：Execution Worker 在不同进程
+        里重建 ToolCall，缺任何一项都会以空参/无附件执行。
         """
         assert self._execution_client is not None
         timeout = (
@@ -2145,6 +2156,16 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 intent=f"执行工具 {tool_call.tool_name}（step_index={step_index}）",
                 tool_args=dict(tool_call.args),
                 operation_id=operation_id,
+                attachments=[
+                    {
+                        "attachment_id": item.attachment_id,
+                        "display_name": item.display_name,
+                        "extension": item.extension,
+                        "content_b64": base64.b64encode(item.content).decode("ascii"),
+                    }
+                    for item in attachments or []
+                ]
+                or None,
             )
         )
 

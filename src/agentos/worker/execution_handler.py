@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import uuid
 from collections.abc import Callable
@@ -115,9 +116,11 @@ class ExecutionHandler:
             return
 
         cancel_event = asyncio.Event()
+        lease_lost_event = asyncio.Event()
         renew_task: asyncio.Task[None] | None = None
         result: ExecutionResult | None = None
         failure_reason: str | None = None
+        timed_out = False
         lease_lost = False
         try:
             renew_task = asyncio.create_task(
@@ -126,10 +129,16 @@ class ExecutionHandler:
                     tenant_id=execution.tenant_id,
                     fencing_token=execution.fencing_token,
                     cancel_event=cancel_event,
+                    lease_lost_event=lease_lost_event,
                 )
             )
             try:
-                result = await backend.execute(execution)
+                result = await self._run_backend(
+                    backend,
+                    execution,
+                    cancel_event=cancel_event,
+                    lease_lost_event=lease_lost_event,
+                )
             except ExecutionLeaseLostError:
                 lease_lost = True
                 raise
@@ -137,6 +146,7 @@ class ExecutionHandler:
                 raise
             except TimeoutError:
                 failure_reason = "执行超时"
+                timed_out = True
             except Exception as exc:
                 # backend 异常：副作用未确认发出 → FAILED（可重试语义）；
                 # 无法判断时由 backend 抛 UNKNOWN 类异常，此处按 FAILED 记录
@@ -165,7 +175,7 @@ class ExecutionHandler:
             return
 
         if failure_reason is not None:
-            await self._fail_with(execution, error=failure_reason)
+            await self._fail_with(execution, error=failure_reason, timed_out=timed_out)
             await self._release_quietly(execution)
             return
         if result is None:
@@ -229,6 +239,40 @@ class ExecutionHandler:
             await u.commit()
         return started
 
+    async def _run_backend(
+        self,
+        backend: ExecutionBackend,
+        execution: Execution,
+        *,
+        cancel_event: asyncio.Event,
+        lease_lost_event: asyncio.Event,
+    ) -> ExecutionResult:
+        """执行 backend 并与取消信号赛跑：租约丢失时立即停止等待。
+
+        只是不再等待执行协程（asyncio 取消会传播到 await 点），不是硬终止：
+        thread 模式下线程仍可能跑完，但结果不会再写入（fencing 已失权）。
+        没有这条竞争路径时，续租失败要等工具自然结束才发现执行权已丢。
+        """
+        execute_task = asyncio.create_task(backend.execute(execution))
+        cancel_task = asyncio.create_task(cancel_event.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {execute_task, cancel_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if execute_task in done:
+                return execute_task.result()
+            execute_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await execute_task
+            if lease_lost_event.is_set():
+                raise ExecutionLeaseLostError("Execution 租约已丢失，停止执行")
+            raise asyncio.CancelledError
+        finally:
+            cancel_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await cancel_task
+
     async def _renew_loop(
         self,
         *,
@@ -236,6 +280,7 @@ class ExecutionHandler:
         tenant_id: str,
         fencing_token: int,
         cancel_event: asyncio.Event,
+        lease_lost_event: asyncio.Event,
     ) -> None:
         """后台续租 + 心跳；失败（含过期）立即置位 cancel_event 并退出。
 
@@ -263,6 +308,8 @@ class ExecutionHandler:
                     "Execution 租约续租失败，通知主循环停止",
                     extra={"execution_id": str(execution_id)},
                 )
+                # 先置丢失标记再置取消事件：主协程据此区分「失权」与普通取消。
+                lease_lost_event.set()
                 cancel_event.set()
                 raise
             except Exception:
@@ -345,13 +392,21 @@ class ExecutionHandler:
             tenant_id=execution.tenant_id,
         )
 
-    async def _fail_with(self, execution: Execution, *, error: str) -> None:
-        """fenced 写 FAILED 终态 + Operation FAILED + 完成通知（同事务）。
+    async def _fail_with(
+        self, execution: Execution, *, error: str, timed_out: bool = False
+    ) -> None:
+        """fenced 写 FAILED/TIMED_OUT 终态 + Operation FAILED + 完成通知（同事务）。
 
         失败同样要通知：Agent 挂起等待的是「批次全部进入可处理终态」，
         失败的 Execution 不发通知会让 Task 永久卡在 WAITING_EXECUTION。
+        超时与失败分开落库：TIMED_OUT 是「执行超过上限」的事实，重试策略
+        与人工核查的口径不同，不能都压成 FAILED。
         """
-        failed = execution.mark_failed(error=error)
+        failed = (
+            execution.mark_timed_out(error=error)
+            if timed_out
+            else execution.mark_failed(error=error)
+        )
         uow = self._uow_factory()
         async with uow as u:
             written = False
@@ -414,7 +469,14 @@ class ExecutionHandler:
             if await u2.executions.save_status_cas(
                 cancelled, expected_status=ExecutionStatus.CANCEL_REQUESTED
             ):
-                # 取消同样是可处理终态：发完成通知驱动 Agent 恢复。
+                # 取消同样是可处理终态：账本同事务收敛 + 发完成通知驱动 Agent 恢复。
+                from agentos.application.execution_service import (
+                    resolve_operation_if_pending,
+                )
+
+                await resolve_operation_if_pending(
+                    u2, cancelled.operation_id, cancelled.tenant_id, "执行已取消"
+                )
                 await self._publish_completion(u2, cancelled, cancelled.attempt)
                 await u2.commit()
                 LOGGER.info(
