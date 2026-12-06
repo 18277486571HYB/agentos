@@ -11,7 +11,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import AsyncIterator, Collection
 from datetime import datetime
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 from agentos.domain.admin_view import (
     AdminEventSummary,
@@ -27,6 +27,7 @@ from agentos.domain.authorization_snapshot import (
     AuthorizationSnapshotSubject,
 )
 from agentos.domain.event import AgentEvent
+from agentos.domain.event_chain import EventNavigationNode
 from agentos.domain.execution import Execution, ExecutionLease, ExecutionStatus
 from agentos.domain.loop import DeltaCallback, LoopConfig, ModelResponse
 from agentos.domain.operation import Operation
@@ -309,6 +310,47 @@ class AgentEventStore(AgentEventStoreWriter, AgentEventStoreReader, Protocol):
 
 # 临时兼容仓库内旧类型注解；新代码统一使用 AgentEventStore。
 EventStore = AgentEventStore
+
+
+NavigationWalkDirection = Literal["prev", "next"]
+
+
+@runtime_checkable
+class EventNavigationRepository(Protocol):
+    """Event Chain 导航投影的持久化能力。
+
+    与 EventStore.append 同事务维护：追加节点时回填前一节点的 next 指针；
+    不修改 agent_events（append-only 事实源）。
+    """
+
+    async def append_node(self, node: EventNavigationNode) -> None:
+        """追加导航节点，并把前一节点的 next_event_id 指向它。"""
+        ...
+
+    async def get_node(
+        self,
+        *,
+        tenant_id: str,
+        session_id: uuid.UUID,
+        event_id: uuid.UUID,
+    ) -> EventNavigationNode | None:
+        """读取单个导航节点；事件未进链或不存在时返回 None。"""
+        ...
+
+    async def walk(
+        self,
+        *,
+        tenant_id: str,
+        session_id: uuid.UUID,
+        anchor_event_id: uuid.UUID,
+        direction: NavigationWalkDirection,
+        steps: int,
+    ) -> list[EventNavigationNode]:
+        """从锚点沿 direction 最多走 steps 步，返回按 sequence 升序的链上节点。
+
+        结果不包含锚点本身；锚点不在链上或方向尽头时返回空列表。
+        """
+        ...
 
 
 @runtime_checkable
@@ -981,6 +1023,7 @@ class UnitOfWork(Protocol):
     tasks: TaskRepository
     runs: RunRepository
     events: EventStore
+    event_navigation: EventNavigationRepository
     approvals: ApprovalRepository
     artifacts: ArtifactRepository
     usage: UsageRepository

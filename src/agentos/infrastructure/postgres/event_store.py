@@ -5,6 +5,7 @@
 - sequence 在同一事务内先锁定所属 Session 行，再计算并插入，保证同一 Session 的追加串行。
 - UNIQUE(session_id, sequence) 约束作为最后防线；约束冲突意味着并发写入未经过统一锁。
 - expected_sequence 校验在 Python 侧完成：先查最大序号，不匹配时抛出 OptimisticLockError。
+- 装配 navigation 时，同事务维护 Event Chain 导航投影（派生事件按策略不进链）。
 - 接受 Connection，由 UnitOfWork 统一管理事务。
 - 不引入任何 ORM。
 """
@@ -21,6 +22,8 @@ import asyncpg  # type: ignore[import-untyped]
 
 from agentos.domain.errors import OptimisticLockError
 from agentos.domain.event import AgentEvent, EventType
+from agentos.domain.event_chain import EventChainPolicy, EventNavigationNode
+from agentos.domain.ports import EventNavigationRepository
 
 _SQL_DIR = Path(__file__).parent / "sql"
 
@@ -72,8 +75,15 @@ class PostgresAgentEventStore:
     无法保证 sequence 单调性。
     """
 
-    def __init__(self, conn: asyncpg.Connection) -> None:
+    def __init__(
+        self,
+        conn: asyncpg.Connection,
+        *,
+        navigation: EventNavigationRepository | None = None,
+    ) -> None:
         self._conn = conn
+        # 导航投影与事件追加同事务；为 None 时只写事实源（兼容测试与只读装配）。
+        self._navigation = navigation
 
     async def append(
         self,
@@ -116,7 +126,19 @@ class PostgresAgentEventStore:
             event.correlation_id,
             event.occurred_at,
         )
-        return _row_to_event(row)
+        persisted = _row_to_event(row)
+        if self._navigation is not None and EventChainPolicy.in_chain(persisted.event_type):
+            await self._navigation.append_node(
+                EventNavigationNode(
+                    tenant_id=persisted.tenant_id,
+                    session_id=persisted.session_id,
+                    event_id=persisted.id,
+                    sequence=next_sequence,
+                    prev_event_id=None,
+                    next_event_id=None,
+                )
+            )
+        return persisted
 
     async def get_by_id(self, event_id: uuid.UUID, tenant_id: str) -> AgentEvent | None:
         """按事件 ID 和租户加载单条事件。"""
