@@ -282,7 +282,7 @@ class AuthorizedToolExecutor:
         async with uow as active:
             permissions = frozenset(
                 await active.authorization_snapshot.user_permissions(
-                    tenant_id, user_id, SYSTEM_CODE
+                    tenant_id, SYSTEM_CODE, user_id
                 )
             )
             subject = await active.authorization_snapshot.subject(tenant_id, SYSTEM_CODE, user_id)
