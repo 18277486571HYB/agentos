@@ -24,6 +24,7 @@ from agentos.application.ports.event_indexer import (
 )
 from agentos.application.ports.usage import UsageRecorder
 from agentos.domain.event import AgentEvent
+from agentos.domain.event_content import extract_event_content as _event_to_content
 from agentos.domain.loop import UsageMetrics
 
 LOGGER = logging.getLogger(__name__)
@@ -34,25 +35,6 @@ _INDEX_NAME = "agentos_events"
 # 建索引与查询用不同粒度：建索引取最大切分提高召回，查询取粗粒度减少噪声。
 # 这是 IK 的推荐组合；其它分析器只声明 analyzer，不猜查询侧策略。
 _SEARCH_ANALYZER_BY_INDEX_ANALYZER = {"ik_max_word": "ik_smart"}
-
-
-def _event_to_content(event: AgentEvent) -> str:
-    """从事件 payload 中提取可检索文本；无文本的生命周期事件保留结构化投影。"""
-    payload = event.payload
-    etype = event.event_type.value
-    if etype == "context_compacted":
-        return str(payload.get("summary", ""))
-    if etype in {"user_message", "model_response"}:
-        return str(payload.get("content", ""))
-    if etype == "tool_result":
-        tool_name = payload.get("tool_name", "")
-        output = payload.get("output", "")
-        return f"[tool:{tool_name}] {output}"
-    if etype == "tool_error":
-        tool_name = payload.get("tool_name", "")
-        error = payload.get("error", "")
-        return f"[tool_error:{tool_name}] {error}"
-    return ""
 
 
 def _event_role(event: AgentEvent) -> str:
