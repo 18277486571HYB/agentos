@@ -26,6 +26,7 @@ from agentos.application.ports.reranker import RerankerPort
 from agentos.application.ports.token_stream import TokenStreamPublisher
 from agentos.application.settings_registry import SettingsDefaults
 from agentos.bootstrap.config import AppConfig
+from agentos.domain.chunking import ChunkingConfig
 from agentos.domain.event import AgentEvent
 from agentos.domain.ports import UnitOfWork
 from agentos.infrastructure.mcp.pool import McpConnectionPool
@@ -380,6 +381,12 @@ async def run_worker(config: AppConfig) -> None:
         index_handler = EventIndexHandler(
             uow_factory=typed_uow_factory,
             indexer=event_indexer,
+            chunking=ChunkingConfig(
+                threshold_tokens=config.chunk_threshold_tokens,
+                size_tokens=config.chunk_size_tokens,
+                overlap_tokens=config.chunk_overlap_tokens,
+                max_tokens=config.chunk_max_tokens,
+            ),
         )
 
         from agentos.infrastructure.queue.rabbitmq_consumer import RabbitMQConsumer

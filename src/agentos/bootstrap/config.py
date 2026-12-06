@@ -26,6 +26,11 @@ _DEFAULT_EMBEDDING_MODEL = "text-embedding-v1"
 _DEFAULT_EMBEDDING_DIMS = 1536
 _DEFAULT_CONTEXT_RETRIEVAL_TOP_K = 10
 _DEFAULT_CONTEXT_RECENT_TURNS = 10
+# Chunk Chain：超过阈值的事件在内部按 Token 预算切分；参数进入 chunker_version。
+_DEFAULT_CHUNK_THRESHOLD_TOKENS = 800
+_DEFAULT_CHUNK_SIZE_TOKENS = 500
+_DEFAULT_CHUNK_OVERLAP_TOKENS = 60
+_DEFAULT_CHUNK_MAX_TOKENS = 700
 # 模型总窗口的进程级默认。Session 通过 runtime_policy.context_window_tokens
 # 显式声明时优先；这里只作为未声明时的起点，不再固定成 6000 这种小值。
 _DEFAULT_CONTEXT_WINDOW_TOKENS = 128_000
@@ -155,6 +160,11 @@ class AppConfig:
     context_retrieval_top_k: int = _DEFAULT_CONTEXT_RETRIEVAL_TOP_K
     context_recent_turns: int = _DEFAULT_CONTEXT_RECENT_TURNS
     context_window_tokens: int = _DEFAULT_CONTEXT_WINDOW_TOKENS
+    # Chunk Chain 切分参数（见 domain/chunking.py；跨字段校验在构造 ChunkingConfig 时完成）。
+    chunk_threshold_tokens: int = _DEFAULT_CHUNK_THRESHOLD_TOKENS
+    chunk_size_tokens: int = _DEFAULT_CHUNK_SIZE_TOKENS
+    chunk_overlap_tokens: int = _DEFAULT_CHUNK_OVERLAP_TOKENS
+    chunk_max_tokens: int = _DEFAULT_CHUNK_MAX_TOKENS
     compressor_model: str = _DEFAULT_COMPRESSOR_MODEL
     # 附件随任务消息内联传递：以下三项是可变设置（attachment.*）的「文件层默认值」，
     # 数据库中没有对应行时作为有效默认；Catalog 仍是不可越过的上界。
@@ -342,6 +352,34 @@ class AppConfig:
                 _DEFAULT_CONTEXT_WINDOW_TOKENS,
                 minimum=4096,
                 maximum=2_000_000,
+            ),
+            chunk_threshold_tokens=_read_int(
+                source,
+                "AGENTOS_CHUNK_THRESHOLD_TOKENS",
+                _DEFAULT_CHUNK_THRESHOLD_TOKENS,
+                minimum=1,
+                maximum=1_000_000,
+            ),
+            chunk_size_tokens=_read_int(
+                source,
+                "AGENTOS_CHUNK_SIZE_TOKENS",
+                _DEFAULT_CHUNK_SIZE_TOKENS,
+                minimum=1,
+                maximum=1_000_000,
+            ),
+            chunk_overlap_tokens=_read_int(
+                source,
+                "AGENTOS_CHUNK_OVERLAP_TOKENS",
+                _DEFAULT_CHUNK_OVERLAP_TOKENS,
+                minimum=0,
+                maximum=1_000_000,
+            ),
+            chunk_max_tokens=_read_int(
+                source,
+                "AGENTOS_CHUNK_MAX_TOKENS",
+                _DEFAULT_CHUNK_MAX_TOKENS,
+                minimum=1,
+                maximum=1_000_000,
             ),
             compressor_model=source.get("AGENTOS_COMPRESSOR_MODEL", _DEFAULT_COMPRESSOR_MODEL),
             attachment_max_bytes=_read_int(
