@@ -66,6 +66,7 @@ class EventIndexHandler:
                     message.event_id,
                     message.tenant_id,
                 )
+                need_commit = False
                 if (
                     event is not None
                     and self._chunking is not None
@@ -80,7 +81,9 @@ class EventIndexHandler:
                         source_event_id=event.id,
                         chunks=chunks,
                     )
-                    await active_uow.commit()
+                    need_commit = True
+                # 必须在 commit 之前读取导航节点：UoW 的 app.tenant_id 是事务级
+                # set_config(..., true)，commit 后失效，事务外读会被 RLS 吞掉。
                 if event is not None and self._history_indexer is not None:
                     node = await active_uow.event_navigation.get_node(
                         tenant_id=event.tenant_id,
@@ -90,6 +93,8 @@ class EventIndexHandler:
                     if node is not None:
                         prev_event_id = node.prev_event_id
                         next_event_id = node.next_event_id
+                if need_commit:
+                    await active_uow.commit()
 
         if event is None:
             raise EventIndexPermanentError(f"索引消息引用的事件不存在：{message.event_id}")

@@ -275,6 +275,7 @@ class HistoryChainReader:
         sides: dict[str, list[ChainNode]] = {"prev": [], "next": []}
         gaps: list[str] = []
 
+        needs_next_verify = False
         if anchor is not None:
             result.anchor = anchor
             for side in _sides(direction):
@@ -287,9 +288,14 @@ class HistoryChainReader:
                 )
                 sides[side] = nodes
                 gaps.extend(side_gaps)
+                # ES 文档在事件写入当时生成，后续新事件追加不会回写旧文档的
+                # next_event_id；因此向后未走满步数且未显式报 gap 时，必须以
+                # PG 权威导航表复核是否真的到达链尾，避免静默截断。
+                if side == "next" and len(nodes) < steps and not side_gaps:
+                    needs_next_verify = True
 
         # 长事件的 ES 文档是 chunk 而非 event，天然缺锚点：直接走 PG 兜底。
-        if anchor is None or gaps:
+        if anchor is None or gaps or needs_next_verify:
             result.fallback_used = True
             await self._fill_event_from_pg(
                 anchor_id=anchor_id,
