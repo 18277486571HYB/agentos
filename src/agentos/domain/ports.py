@@ -946,6 +946,18 @@ class ExecutionRepository(Protocol):
         """
         ...
 
+    async def save_status_if_lease_expired(
+        self,
+        execution: Execution,
+        *,
+        expected_status: ExecutionStatus,
+    ) -> bool:
+        """仅当 Execution Lease 已缺失或过期时按预期状态 CAS 更新（Recovery 收敛专用）。
+
+        避免 Recovery 误杀仍在续租的活 Worker；租约仍有效或状态不匹配时返回 False。
+        """
+        ...
+
     async def save_status_fenced(
         self,
         execution: Execution,

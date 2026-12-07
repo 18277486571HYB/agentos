@@ -322,7 +322,7 @@ class ExecutionHandler:
                 uow = self._uow_factory()
                 async with uow as u:
                     await u.executions.heartbeat(execution_id, tenant_id)
-                await u.commit()
+                    await u.commit()
             except Exception:
                 LOGGER.warning(
                     "Execution 心跳更新失败，下轮补上",

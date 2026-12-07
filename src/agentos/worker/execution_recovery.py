@@ -27,6 +27,7 @@ from typing import Any
 import asyncpg  # type: ignore[import-untyped]
 
 from agentos.domain.execution import ExecutionMode, ExecutionStatus
+from agentos.domain.operation import OperationStatus
 from agentos.domain.ports import UnitOfWork
 from agentos.worker.message import ExecutionMessage
 
@@ -135,11 +136,13 @@ class ExecutionRecoveryScanner:
             await self._converge_abandoned_cancel(execution)
             return
         if execution.attempt >= execution.max_attempts:
-            # 重试次数用尽：明确失败，等待 Agent 侧恢复时读到 FAILED 反馈模型。
+            # 重试次数用尽：先原子确认租约已过期再写 FAILED，防误杀活 Worker；
+            # 执行已进入过 RUNNING，副作用可能已发出，账本必须记 UNKNOWN 而非 FAILED。
             # 失败终态同样发完成通知，驱动挂起的 Task 恢复。
+            converged = False
             uow = self._uow_factory()
             async with uow as u:
-                if await u.executions.save_status_cas(
+                if await u.executions.save_status_if_lease_expired(
                     execution.mark_failed(error="执行重试次数已用尽"),
                     expected_status=ExecutionStatus.RUNNING,
                 ):
@@ -148,7 +151,11 @@ class ExecutionRecoveryScanner:
                     )
 
                     await resolve_operation_if_pending(
-                        u, execution.operation_id, execution.tenant_id, "执行重试次数已用尽"
+                        u,
+                        execution.operation_id,
+                        execution.tenant_id,
+                        "执行重试次数已用尽（租约过期，副作用不确定）",
+                        status=OperationStatus.UNKNOWN,
                     )
                     message = ExecutionMessage.for_completed(
                         tenant_id=execution.tenant_id,
@@ -163,10 +170,12 @@ class ExecutionRecoveryScanner:
                         tenant_id=execution.tenant_id,
                     )
                     await u.commit()
-            LOGGER.warning(
-                "Execution 重试次数已用尽，标记 FAILED",
-                extra={"execution_id": str(execution.id), "attempt": execution.attempt},
-            )
+                    converged = True
+            if converged:
+                LOGGER.warning(
+                    "Execution 重试次数已用尽，标记 FAILED（账本记 UNKNOWN）",
+                    extra={"execution_id": str(execution.id), "attempt": execution.attempt},
+                )
             return
 
         # 原子重排队 + 同事务发布执行消息（幂等键带新 attempt）。
@@ -208,14 +217,19 @@ class ExecutionRecoveryScanner:
         cancelled = execution.mark_cancelled()
         uow = self._uow_factory()
         async with uow as u:
-            if not await u.executions.save_status_cas(
+            if not await u.executions.save_status_if_lease_expired(
                 cancelled, expected_status=ExecutionStatus.CANCEL_REQUESTED
             ):
                 return
             from agentos.application.execution_service import resolve_operation_if_pending
 
+            # 进入过 RUNNING 后持有者失联：副作用可能已发出，账本记 UNKNOWN。
             await resolve_operation_if_pending(
-                u, execution.operation_id, execution.tenant_id, "执行已取消（持有者失联）"
+                u,
+                execution.operation_id,
+                execution.tenant_id,
+                "执行已取消（持有者失联，副作用不确定）",
+                status=OperationStatus.UNKNOWN,
             )
             message = ExecutionMessage.for_completed(
                 tenant_id=execution.tenant_id,

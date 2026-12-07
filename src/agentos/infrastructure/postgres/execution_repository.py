@@ -29,6 +29,7 @@ _SQL_INSERT = _load("execution_insert.sql")
 _SQL_GET = _load("execution_get.sql")
 _SQL_GET_BY_TOOL_CALL = _load("execution_get_by_tool_call.sql")
 _SQL_UPDATE_STATUS = _load("execution_update_status.sql")
+_SQL_UPDATE_STATUS_IF_LEASE_EXPIRED = _load("execution_update_status_if_lease_expired.sql")
 _SQL_UPDATE_STATUS_FENCED = _load("execution_update_status_fenced.sql")
 _SQL_CLAIM_QUEUED = _load("execution_claim_queued.sql")
 _SQL_REQUEUE_STALE = _load("execution_requeue_stale.sql")
@@ -195,6 +196,29 @@ class PostgresExecutionRepository:
             execution.finished_at,
             execution.attempt,
             expected_status.value,
+        )
+        return row is not None
+
+    async def save_status_if_lease_expired(
+        self, execution: Execution, *, expected_status: ExecutionStatus
+    ) -> bool:
+        """仅当 Execution Lease 已缺失或过期时按预期状态 CAS 更新（Recovery 收敛专用）。"""
+        row = await self._conn.fetchrow(
+            _SQL_UPDATE_STATUS_IF_LEASE_EXPIRED,
+            str(execution.id),
+            execution.tenant_id,
+            execution.status.value,
+            execution.worker_id,
+            execution.error,
+            _jsonb(execution.result),
+            execution.result_ref,
+            execution.external_ref,
+            execution.started_at,
+            execution.heartbeat_at,
+            execution.finished_at,
+            execution.attempt,
+            expected_status.value,
+            datetime.now(UTC),
         )
         return row is not None
 

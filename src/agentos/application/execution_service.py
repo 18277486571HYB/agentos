@@ -314,16 +314,18 @@ async def resolve_operation_if_pending(
     operation_id: str,
     tenant_id: str,
     summary: str,
+    *,
+    status: OperationStatus = OperationStatus.FAILED,
 ) -> None:
-    """把仍 PENDING 的 Operation 收敛为 FAILED（取消/用尽重试等非成功终态）。
+    """把仍 PENDING 的 Operation 收敛为指定终态（默认 FAILED；失联/重试耗尽传 UNKNOWN）。
 
     已进入终态的账本不再改写：同一 operation 可能已由执行路径写入 SUCCESS /
-    UNKNOWN，取消只是补上「确定没有成功」的结论。
+    UNKNOWN；调用方按副作用是否确定未发出选择 FAILED 或 UNKNOWN。
     """
     operation = await uow.operations.get(operation_id, tenant_id)
     if operation is None or operation.status != OperationStatus.PENDING:
         return
-    await uow.operations.save(operation.resolve(OperationStatus.FAILED, result_summary=summary))
+    await uow.operations.save(operation.resolve(status, result_summary=summary))
 
 
 class ExecutionServiceClient:
