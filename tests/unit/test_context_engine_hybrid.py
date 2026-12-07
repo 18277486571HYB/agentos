@@ -115,10 +115,10 @@ def _tight_window(**overrides: object) -> LoopConfig:
 
 
 @pytest.mark.asyncio
-async def test_build_context_merges_retrieval_and_recent_events_by_sequence() -> None:
+async def test_build_context_keeps_only_the_recent_window() -> None:
+    """自动检索已移除：较早历史不再被拼进上下文，历史由模型按需检索。"""
     task_one = uuid.uuid4()
     task_two = uuid.uuid4()
-    # 中段塞满长文本：只有装不下时才允许用检索挑选。
     filler = "冗长的背景资料" * 600
     events = [
         _event(1, EventType.USER_MESSAGE, task_id=task_one, payload={"content": "first"}),
@@ -140,31 +140,20 @@ async def test_build_context_merges_retrieval_and_recent_events_by_sequence() ->
         session_id=SESSION_ID,
         query="semantic rewrite",
         current_input="second",
+        events=events,
     )
 
     assert [message.role for message in context.messages] == [
         MessageRole.SYSTEM,
         MessageRole.USER,
         MessageRole.ASSISTANT,
-        MessageRole.USER,
-        MessageRole.ASSISTANT,
     ]
     assert [message.content for message in context.messages] == [
         "system instructions",
-        "first",
-        "answer",
         "second",
         "latest",
     ]
-    assert retriever.calls == [
-        {
-            "query": "semantic rewrite",
-            "session_id": SESSION_ID,
-            "tenant_id": "tenant-a",
-            "max_sequence": 6,
-            "top_k": 10,
-        }
-    ]
+    assert retriever.calls == []
 
 
 @pytest.mark.asyncio
@@ -223,6 +212,7 @@ async def test_build_context_replays_assistant_tool_calls_before_results() -> No
         tenant_id="tenant-a",
         query="find the city",
         loop_config=LoopConfig(context_recent_window=4),
+        events=events,
     )
 
     assert [message.role for message in messages] == [
@@ -263,6 +253,7 @@ async def test_legacy_task_created_event_is_replayed_as_user_message() -> None:
         query="legacy input",
         loop_config=LoopConfig(context_recent_window=2),
         current_input="legacy input",
+        events=events,
     )
 
     assert [(message.role, message.content) for message in messages] == [
@@ -272,8 +263,8 @@ async def test_legacy_task_created_event_is_replayed_as_user_message() -> None:
 
 
 @pytest.mark.asyncio
-async def test_retrieval_failure_keeps_the_whole_middle_window() -> None:
-    """检索失败退回完整较早历史：不丢历史，宁可更大也不静默截断。"""
+async def test_retrieval_is_never_triggered_by_context_assembly() -> None:
+    """检索失败不再回退成「完整较早历史」：ContextEngine 根本不调用检索器。"""
     events = [
         _event(i, EventType.USER_MESSAGE, payload={"content": f"message-{i}"}) for i in range(1, 4)
     ]
@@ -285,18 +276,16 @@ async def test_retrieval_failure_keeps_the_whole_middle_window() -> None:
         tenant_id="tenant-a",
         query="message",
         loop_config=LoopConfig(context_recent_window=1, context_retrieval_top_k=1),
+        events=events,
     )
 
-    assert [message.content for message in messages] == [
-        "message-1",
-        "message-2",
-        "message-3",
-    ]
+    assert [message.content for message in messages] == ["message-3"]
+    assert retriever.calls == []
 
 
 @pytest.mark.asyncio
-async def test_retrieved_events_before_last_compaction_are_filtered_out() -> None:
-    """摘要已覆盖的历史不能再以原文召回，否则同一段内容占两份窗口。"""
+async def test_compacted_history_is_not_injected_as_raw_text() -> None:
+    """摘要已覆盖的历史只以摘要形式出现；原文不会被自动塞回上下文。"""
     filler = "冗长的背景资料" * 600
     events = [
         _event(1, EventType.USER_MESSAGE, payload={"content": "很旧的提问"}),
@@ -310,7 +299,6 @@ async def test_retrieved_events_before_last_compaction_are_filtered_out() -> Non
         ),
         _event(6, EventType.USER_MESSAGE, payload={"content": "最新提问"}),
     ]
-    # 自定义检索器不遵守下界时，ContextEngine 也必须再过滤一次。
     retriever = _Retriever(events=[events[0], events[2]])
     engine = ContextEngine(_Store(events), retriever)
 
@@ -319,14 +307,15 @@ async def test_retrieved_events_before_last_compaction_are_filtered_out() -> Non
         tenant_id="tenant-a",
         query="提问",
         loop_config=_tight_window(context_recent_window=1),
+        events=events,
     )
 
-    # 检索覆盖完整历史，不再使用摘要序号作为召回下界。
-    assert retriever.calls[0]["max_sequence"] == 6
-    assert "min_sequence" not in retriever.calls[0]
+    assert retriever.calls == []
     contents = [message.content for message in messages]
     assert contents[0] == VALID_SUMMARY.strip()
-    assert contents[-1] == "最新提问"
+    assert "最新提问" in contents
+    assert "很旧的提问" not in contents
+    assert "中间提问" not in contents
 
 
 @pytest.mark.asyncio
@@ -379,6 +368,7 @@ async def test_failed_task_tool_output_is_dropped_so_user_question_survives() ->
         query="继续",
         loop_config=LoopConfig(context_recent_window=20),
         current_input="继续",
+        events=events,
     )
 
     contents = [message.content for message in messages]
@@ -429,6 +419,7 @@ async def test_long_tool_result_is_sent_verbatim_below_the_trigger() -> None:
         tenant_id="tenant-a",
         query="读取",
         loop_config=LoopConfig(context_recent_window=20),
+        events=events,
     )
 
     assert messages[2].content == output
@@ -459,6 +450,7 @@ async def test_over_budget_context_raises_instead_of_trimming() -> None:
             tenant_id="tenant-a",
             query="很长的问题",
             loop_config=loop_config,
+            events=events,
         )
 
     assert excinfo.value.stage == "budget"
@@ -478,6 +470,7 @@ async def test_invalid_tool_pairing_raises_instead_of_dropping() -> None:
             tenant_id="tenant-a",
             query="",
             loop_config=LoopConfig(),
+            events=events,
         )
 
 
@@ -718,11 +711,10 @@ async def test_summary_that_does_not_fit_the_budget_raises() -> None:
 
 
 @pytest.mark.asyncio
-async def test_events_after_compacted_prefix_survive_next_turn() -> None:
-    """摘要只覆盖 compressed_to 之前；压缩时保留的最近窗口必须继续进上下文。
+async def test_events_outside_recent_window_are_left_to_history_tools() -> None:
+    """摘要只覆盖 compressed_to 之前；窗口之外的事件不再自动注入。
 
-    回归：此前把「压缩事件之前的全部事件」都当成已覆盖，这些既没进摘要、
-    又不在最终上下文里的历史被静默丢掉，模型只能回答「未知」。
+    它们是检索工具的候选来源，而不是每轮固定开销。
     """
     events = [
         _event(1, EventType.USER_MESSAGE, payload={"content": "很旧的提问"}),
@@ -752,14 +744,16 @@ async def test_events_after_compacted_prefix_survive_next_turn() -> None:
         tenant_id="tenant-a",
         query="合同编号",
         loop_config=LoopConfig(context_recent_window=1),
+        events=events,
     )
 
-    # 预算装得下就整段发送：不需要靠检索，也就不会因为漏召回而丢事实。
+    # 上下文只保留摘要与最近窗口；窗口之外的精确事实由模型调用历史工具取回。
     assert retriever.calls == []
     contents = [message.content for message in messages]
     assert contents[0] == VALID_SUMMARY.strip()
+    assert contents[-1] == "合同编号是多少"
     assert "很旧的提问" not in contents
-    assert any("HT-2026-0917" in content for content in contents)
+    assert not any("HT-2026-0917" in content for content in contents)
 
 
 @pytest.mark.asyncio
@@ -776,6 +770,7 @@ async def test_build_context_after_compaction_starts_with_summary() -> None:
         tenant_id="tenant-a",
         query="继续",
         loop_config=LoopConfig(context_recent_window=5),
+        events=events,
     )
 
     assert messages[0].role == MessageRole.SYSTEM
@@ -800,6 +795,7 @@ async def test_instructions_are_sent_as_first_system_message() -> None:
         tenant_id="tenant-a",
         session_id=SESSION_ID,
         query="你好",
+        events=events,
     )
 
     assert context.messages[0].role == MessageRole.SYSTEM
@@ -822,6 +818,7 @@ async def test_platform_instructions_precede_session_instructions() -> None:
         tenant_id="tenant-a",
         session_id=SESSION_ID,
         query="你好",
+        events=events,
     )
 
     assert [(message.role, message.content) for message in context.messages[:2]] == [
@@ -844,6 +841,7 @@ async def test_blank_platform_and_session_instructions_are_omitted() -> None:
         tenant_id="tenant-a",
         session_id=SESSION_ID,
         query="你好",
+        events=events,
     )
 
     assert all(message.role != MessageRole.SYSTEM for message in context.messages)
@@ -863,6 +861,7 @@ async def test_empty_instructions_add_no_system_message() -> None:
         tenant_id="tenant-a",
         session_id=SESSION_ID,
         query="你好",
+        events=events,
     )
 
     assert all(message.role != MessageRole.SYSTEM for message in context.messages)

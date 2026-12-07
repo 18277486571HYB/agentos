@@ -606,6 +606,12 @@ CREATE POLICY tenant_isolation ON agent_settings
 -- execution_leases 的 tenant_id 列仅用于审计与多库路由定位。
 
 
+-- ── agent_event_navigation（Event Chain 导航投影，含 RLS）────────────────────
+\i src/agentos/infrastructure/postgres/sql/event_navigation_schema.sql
+
+-- ── agent_event_chunks（Event Chunk Chain，含 RLS）──────────────────────────
+\i src/agentos/infrastructure/postgres/sql/event_chunks_schema.sql
+
 -- ── usage_idempotency_keys（计费幂等锁，不分区）──────────────────────────────
 \i src/agentos/infrastructure/postgres/sql/usage_idempotency_keys.sql
 

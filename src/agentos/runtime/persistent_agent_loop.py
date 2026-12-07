@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import logging
 import uuid
 from collections.abc import Awaitable, Callable, Collection
@@ -113,6 +114,25 @@ def _metadata_request_id(metadata: dict[str, Any]) -> str | None:
     """从模型响应 metadata 中取出 New API 请求 ID；缺失或非字符串时返回 None。"""
     value = metadata.get("request_id")
     return value if isinstance(value, str) and value else None
+
+
+def _context_policy_from_output(output: str) -> str | None:
+    """从工具输出 JSON 顶层读取上下文策略（normal / ephemeral）。
+
+    策略由工具自己的结果声明，而不是按工具名硬编码：新增临时工具时无需
+    修改 AgentLoop 或 ContextEngine。
+    """
+    text = output.strip()
+    if not text.startswith("{"):
+        return None
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    policy = parsed.get("context_policy")
+    return policy if policy in {"normal", "ephemeral"} else None
 
 
 def _with_attachment_note(
@@ -1868,6 +1888,10 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     # Skill 版本锚点写进事件：恢复时优先用已持久化的加载结果，
                     # Skill 后续更新不会覆盖本次 Task 已经加载的内容。
                     event_payload["skill"] = skill_anchor
+                context_policy = _context_policy_from_output(result.output)
+                if context_policy is not None:
+                    # 临时检索类结果当轮可见，但压缩摘要与后续任务的基础上下文排除。
+                    event_payload["context_policy"] = context_policy
         except _LoopCancelled:
             # 取消底层调用后，副作用结果仍可能未知，先写 UNKNOWN 再停止 Loop。
             cancellation_requested = True

@@ -26,6 +26,7 @@ from agentos.application.ports.reranker import RerankerPort
 from agentos.application.ports.token_stream import TokenStreamPublisher
 from agentos.application.settings_registry import SettingsDefaults
 from agentos.bootstrap.config import AppConfig
+from agentos.domain.chunking import ChunkingConfig
 from agentos.domain.event import AgentEvent
 from agentos.domain.ports import UnitOfWork
 from agentos.infrastructure.mcp.pool import McpConnectionPool
@@ -216,10 +217,11 @@ async def run_worker(config: AppConfig) -> None:
 
             stream_bus = RabbitMQTokenStreamBus(config.rabbitmq_url)
             await stream_bus.start()
-        context_engine_factory, event_indexer, es_client = _build_context_adapters(
+        context_engine_factory, event_indexer, es_client, history_indexer = _build_context_adapters(
             config,
             pool=pool,
             ai_adapter=ai_adapter,
+            uow_factory=typed_uow_factory,
         )
 
         # 启动前校验真实 Embedding 维度与 ES mapping；不一致直接拒绝接收任务。
@@ -227,6 +229,11 @@ async def run_worker(config: AppConfig) -> None:
             read_alias=config.es_index_name,
             write_index=config.es_write_index_name,
         )
+        if history_indexer is not None:
+            await history_indexer.ensure_index(
+                read_alias=config.history_es_index_name,
+                write_index=config.history_es_write_index_name,
+            )
         # Embedding 探测仅用于记录能力状态；事件索引器可在不可用时写入 content-only 文档。
         await _validate_embedding_for_worker(event_indexer)
 
@@ -380,6 +387,13 @@ async def run_worker(config: AppConfig) -> None:
         index_handler = EventIndexHandler(
             uow_factory=typed_uow_factory,
             indexer=event_indexer,
+            chunking=ChunkingConfig(
+                threshold_tokens=config.chunk_threshold_tokens,
+                size_tokens=config.chunk_size_tokens,
+                overlap_tokens=config.chunk_overlap_tokens,
+                max_tokens=config.chunk_max_tokens,
+            ),
+            history_indexer=history_indexer,
         )
 
         from agentos.infrastructure.queue.rabbitmq_consumer import RabbitMQConsumer
@@ -941,8 +955,9 @@ def _build_context_adapters(
     *,
     pool: asyncpg.Pool,
     ai_adapter: Any,
-) -> tuple[Callable[[Any], ContextEngine], Any, Any]:
-    """构建正式 Application ContextEngine、ES Indexer 和 Retriever。"""
+    uow_factory: Callable[[], UnitOfWork],
+) -> tuple[Callable[[Any], ContextEngine], Any, Any, Any]:
+    """构建正式 Application ContextEngine、ES Indexer/Retriever 与历史 Chunk 索引器。"""
     if not config.es_url:
         raise RuntimeError("Worker 需要配置 AGENTOS_ES_URL")
 
@@ -993,6 +1008,54 @@ def _build_context_adapters(
         embedding_model=config.embedding_model,
         content_analyzer=config.es_content_analyzer,
     )
+    # 历史 Chunk 索引（ES 主检索路径）；索引名为空时整体不装配。
+    history_indexer: Any = None
+    if config.history_es_index_name and config.history_es_write_index_name:
+        from agentos.infrastructure.elasticsearch.history_chunk_index import (
+            HistoryChunkIndexer,
+        )
+
+        history_indexer = HistoryChunkIndexer(
+            es_client=es_client,
+            embedding_port=embedding,
+            write_index=config.history_es_write_index_name,
+            embedding_dims=config.embedding_dims,
+            content_analyzer=config.es_content_analyzer,
+            usage_recorder=usage_recorder,
+            embedding_model=config.embedding_model,
+        )
+
+        # Chunk 级历史检索与链式读取：history.search / history.get_chain 的共享依赖。
+        from agentos.infrastructure.elasticsearch.history_chain_reader import (
+            HistoryChainReader,
+        )
+        from agentos.infrastructure.elasticsearch.history_chunk_searcher import (
+            ElasticsearchHistoryChunkSearcher,
+        )
+        from agentos.infrastructure.tools.history_tools import (
+            set_history_chain_reader,
+            set_history_searcher,
+        )
+
+        history_searcher = ElasticsearchHistoryChunkSearcher(
+            es_client=es_client,
+            embedding_port=embedding,
+            index_name=config.history_es_index_name,
+            reranker_port=reranker,
+            max_tokens=config.history_search_max_tokens,
+            usage_recorder=usage_recorder,
+            embedding_model=config.embedding_model,
+            reranker_model=config.reranker_model or None,
+        )
+        set_history_searcher(history_searcher)
+        set_history_chain_reader(
+            HistoryChainReader(
+                es_client=es_client,
+                index_name=config.history_es_index_name,
+                uow_factory=uow_factory,
+                max_tokens=config.history_search_max_tokens,
+            )
+        )
 
     def context_engine_factory(event_store: Any) -> ContextEngine:
         return ContextEngine(
@@ -1012,9 +1075,10 @@ def _build_context_adapters(
             "embedding_model": config.embedding_model,
             "embedding_dims": config.embedding_dims,
             "reranker_enabled": bool(config.reranker_model),
+            "history_index": config.history_es_index_name,
         },
     )
-    return context_engine_factory, indexer, es_client
+    return context_engine_factory, indexer, es_client, history_indexer
 
 
 def _build_model_gateway(ai_adapter: Any) -> object:

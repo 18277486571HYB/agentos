@@ -23,13 +23,18 @@ _CJK_RANGES: tuple[tuple[str, str], ...] = (
 )
 
 
+def is_cjk_char(char: str) -> bool:
+    """判断单个字符是否属于 CJK 区间（按 1 字符 1 token 估算的依据）。"""
+    return any(low <= char <= high for low, high in _CJK_RANGES)
+
+
 def estimate_tokens(text: str) -> int:
     """保守估算文本的 token 数；中文按字符计，其余按 3 字符/token。"""
     if not text:
         return 0
     cjk = 0
     for char in text:
-        if any(low <= char <= high for low, high in _CJK_RANGES):
+        if is_cjk_char(char):
             cjk += 1
     other = len(text) - cjk
     return cjk + (other + _ASCII_CHARS_PER_TOKEN - 1) // _ASCII_CHARS_PER_TOKEN

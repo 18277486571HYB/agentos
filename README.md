@@ -90,7 +90,12 @@ uv run mypy src
 
 ### 上下文组装与压缩
 
-每一轮推理发给模型的上下文都从 PostgreSQL `agent_events` 事实流派生重建，**事实源永不被裁剪或改写**：接近窗口时，被覆盖的历史以一条 `CONTEXT_COMPACTED` 摘要事件承载，原始事件仍完整保留，模型需要原文时随时可以调用 `ops.get_event`、`ops.list_events` 或重新执行工具取回。
+每一轮推理发给模型的上下文都从 PostgreSQL `agent_events` 事实流派生重建，**事实源永不被裁剪或改写**：接近窗口时，被覆盖的历史以一条 `CONTEXT_COMPACTED` 摘要事件承载，原始事件仍完整保留。上下文只包含「摘要 → 最近窗口 → 当前输入」，**不再自动检索历史**；缺失的历史由模型按需调用内置工具取回：
+
+- `history.search`：按语义检索当前会话历史，ES 侧 BM25 + kNN 混合召回、RRF 融合、重排后按 Chunk 返回；ES 故障时显式报错，不伪装成「没有历史」。
+- `history.get_chain`：沿 `event` / `chunk` 链展开命中节点的前后内容；ES 缺节点时由 PostgreSQL 兜底一次。
+
+检索结果标记为临时上下文（`context_policy=ephemeral`）：产生它的当前任务内可见，后续任务的基础上下文与压缩摘要不再重复携带。ES 是检索主路径，PostgreSQL 保存原始事件、Chunk 正文与链关系。
 
 **三层内容会显式拼进上下文**——上下文从事件流派生，但它们不都在事件流里：
 
