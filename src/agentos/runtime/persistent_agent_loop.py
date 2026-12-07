@@ -56,7 +56,7 @@ from agentos.domain.loop import (
     ToolResult,
 )
 from agentos.domain.model_history import ToolLoopDiagnostics, estimate_tokens
-from agentos.domain.operation import Operation
+from agentos.domain.operation import Operation, OperationStatus
 from agentos.domain.ports_settings import SettingsSnapshot
 from agentos.domain.run import AgentRun, AgentStep, RunStatus
 from agentos.domain.runtime_policy import parse_runtime_policy
@@ -1708,19 +1708,24 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 durable_tool = None
 
         if durable_tool is None:
-            operation_id = str(uuid.uuid4())
+            # 稳定派生：与 durable 路径同口径，确保恢复重入时能查到同一条账本，
+            # 避免崩溃后新建随机 operation_id 盲重跑外部副作用。
+            operation_id = f"op-{task_id}-{tool_call.id}"
         else:
             # 稳定派生：与 ExecutionService 建单的 operation_id 同源，
             # 预检执行与提交共用同一条账本记录。
             operation_id = f"exec-{task_id}-{tool_call.id}"
 
-        # 写 Operation PENDING（外部副作用意图记录）
+        # 写 Operation PENDING（外部副作用意图记录）；先查已有账本防盲重跑。
         op = Operation.create(
             operation_id=operation_id,
             tenant_id=tenant_id,
             category=f"tool_call.{tool_call.tool_name}",
             intent=f"执行工具 {tool_call.tool_name}（step_index={step_index}）",
             metadata={"tool_call_id": tool_call.id, "tool_name": tool_call.tool_name},
+        )
+        is_readonly_meta = (
+            tool_call.tool_name == TOOL_SEARCH_NAME or tool_call.tool_name in _SKILL_TOOL_NAMES
         )
         uow = self._uow_factory()
         async with uow as u:
@@ -1735,7 +1740,48 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 lease_worker_id=lease_worker_id,
                 fencing_token=fencing_token,
             )
-            await u.operations.save(op)
+            existing_op = await u.operations.get(operation_id, tenant_id)
+            if (
+                durable_tool is None
+                and not is_readonly_meta
+                and existing_op is not None
+                and existing_op.status in {OperationStatus.UNKNOWN, OperationStatus.SUCCESS}
+            ):
+                # 崩溃恢复重入且账本已进入 UNKNOWN / SUCCESS：禁止盲重跑外部副作用，
+                # 明确写 TOOL_ERROR 告知模型或转人工核查。
+                guard_msg = (
+                    f"工具 {tool_call.tool_name!r} 已有账本状态 {existing_op.status.value}，"
+                    "为避免重复外部副作用已阻止重跑，请人工核查"
+                )
+                guard_event = AgentEvent.create(
+                    tenant_id=tenant_id,
+                    session_id=session_id,
+                    event_type=EventType.TOOL_ERROR,
+                    task_id=task_id,
+                    step_index=step_index,
+                    correlation_id=tool_call.id,
+                    payload={
+                        "tool_call_id": tool_call.id,
+                        "tool_call_index": tool_call_index,
+                        "tool_name": tool_call.tool_name,
+                        "error": guard_msg,
+                        "operation_id": operation_id,
+                    },
+                )
+                persisted_guard = await u.events.append(guard_event)
+                await self._publish_index_message(u, persisted_guard)
+                await u.commit()
+                LOGGER.warning(
+                    "Operation 账本已处终态，阻止 inline 工具盲重跑",
+                    extra={
+                        "tool_name": tool_call.tool_name,
+                        "operation_id": operation_id,
+                        "operation_status": existing_op.status.value,
+                    },
+                )
+                return []
+            if existing_op is None:
+                await u.operations.save(op)
             await u.commit()
 
         # 执行工具（副作用已发出后更新 Operation）
