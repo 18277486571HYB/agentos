@@ -34,6 +34,7 @@ from agentos.interface.dto import (
     UpdateSessionConfigRequest,
 )
 from agentos.interface.permission_guard import require_permission
+from agentos.interface.platform_auth import is_platform_admin
 
 LOGGER = logging.getLogger(__name__)
 
@@ -240,6 +241,8 @@ async def create_session(
     request: Request,
 ) -> SessionResponse:
     svc = _get_session_svc(request)
+    # 平台管理员机器令牌（Console 调试通道）不归属人类用户授权快照，跳过部门/角色范围校验。
+    bypass_tool_scope = principal.is_machine and is_platform_admin(principal)
     try:
         session = await svc.create_session(
             tenant_id=principal.tenant_id,
@@ -252,6 +255,7 @@ async def create_session(
             },
             user_id=principal.user_id,
             title=body.title,
+            bypass_tool_scope=bypass_tool_scope,
         )
     except NotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -301,6 +305,7 @@ async def update_session_config(
     request: Request,
 ) -> SessionResponse:
     svc = _get_session_svc(request)
+    bypass_tool_scope = principal.is_machine and is_platform_admin(principal)
     try:
         session = await svc.update_session_config(
             tenant_id=principal.tenant_id,
@@ -313,6 +318,7 @@ async def update_session_config(
                 "runtime_policy": body.runtime_policy,
             },
             user_id=principal.user_id,
+            bypass_tool_scope=bypass_tool_scope,
         )
     except NotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

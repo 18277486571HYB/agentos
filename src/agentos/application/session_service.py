@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 from agentos.application.session_access_policy import resolve_viewer_scope
 from agentos.application.skill_availability import resolve_session_skills
 from agentos.application.tool_authorization_service import assert_tools_allowed
-from agentos.domain.errors import ConflictError, NotFoundError
+from agentos.domain.errors import ConflictError, ForbiddenError, NotFoundError
 from agentos.domain.runtime_policy import RuntimePolicyError, parse_runtime_policy
 from agentos.domain.session import Session, SessionConfigLockedError, SessionStatus
 from agentos.domain.tool_authorization import SYSTEM_CODE
@@ -35,16 +35,18 @@ class SessionApplicationService:
         config: dict[str, Any],
         user_id: str,
         title: str = "",
+        bypass_tool_scope: bool = False,
     ) -> Session:
         """创建 IDLE 状态的新通用 Agent Session。"""
         self._validate_config(config)
         async with self._uow as uow:
             # 与写入同事务：判定与落库之间不会出现授权被撤销的竞态。
-            await assert_tools_allowed(
+            await self._validate_tools_for_session(
                 uow,
                 tenant_id=tenant_id,
                 user_id=user_id,
                 tool_names=list(config.get("tool_names") or []),
+                bypass_tool_scope=bypass_tool_scope,
             )
             # skill_names 在同一事务内解析成版本锚定（name/version/
             # content_hash）：此后该会话按版本加载，管理员上传新版本不影响
@@ -67,6 +69,42 @@ class SessionApplicationService:
             await uow.sessions.save(session)
             await uow.commit()
         return session
+
+    @staticmethod
+    async def _validate_tools_for_session(
+        uow: UnitOfWork,
+        *,
+        tenant_id: str,
+        user_id: str,
+        tool_names: list[str],
+        bypass_tool_scope: bool,
+    ) -> None:
+        """校验会话配置的工具列表。
+
+        - 普通用户与租户令牌：严格按部门/角色范围执行 ``assert_tools_allowed``；
+        - 平台管理员机器令牌（Console 调试通道）：不归属人类用户授权快照，跳过
+          部门/角色范围限制，但仍校验工具在注册表中存在且处于可调用状态。
+        """
+        if not bypass_tool_scope:
+            await assert_tools_allowed(
+                uow,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                tool_names=tool_names,
+            )
+            return
+        wanted = list(dict.fromkeys(tool_names))
+        if not wanted:
+            return
+        found = await uow.tools.list_by_names(wanted, tenant_id)
+        callable_names = {tool.name for tool in found if tool.is_callable}
+        missing = tuple(name for name in wanted if name not in callable_names)
+        if missing:
+            raise ForbiddenError(
+                "以下工具不存在或已停用：「" + "、".join(missing) + "」",
+                denials=missing,
+                source="tool_authorization",
+            )
 
     @staticmethod
     def _validate_config(config: dict[str, Any]) -> None:
@@ -108,6 +146,7 @@ class SessionApplicationService:
         session_id: uuid.UUID,
         config: dict[str, Any],
         user_id: str,
+        bypass_tool_scope: bool = False,
     ) -> Session:
         """更新 Session 的运行配置（指令/模型/工具/运行策略）。
 
@@ -117,11 +156,12 @@ class SessionApplicationService:
         self._validate_config(config)
         async with self._uow as uow:
             # 授权以操作者为准而不是会话创建者：变更配置的人必须自己有权使用这些工具。
-            await assert_tools_allowed(
+            await self._validate_tools_for_session(
                 uow,
                 tenant_id=tenant_id,
                 user_id=user_id,
                 tool_names=list(config.get("tool_names") or []),
+                bypass_tool_scope=bypass_tool_scope,
             )
             config = {
                 **config,
