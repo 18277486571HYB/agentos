@@ -17,6 +17,7 @@ from typing import Any
 import asyncpg  # type: ignore[import-untyped]
 import pytest
 import pytest_asyncio
+from tests.integration.conftest import _REPO_ROOT, _expand_psql_includes
 
 _RLS_ROLE = "agentos_app"
 
@@ -56,6 +57,7 @@ async def rls_pool() -> Any:
             dsn, min_size=1, max_size=2, init=set_search_path, setup=set_search_path
         )
         schema_sql = await asyncio.to_thread(_SCHEMA_PATH.read_text, encoding="utf-8")
+        schema_sql = _expand_psql_includes(schema_sql, base=_REPO_ROOT)
         async with pool.acquire() as connection:
             await connection.execute(schema_sql)
         # 无超级用户权限（如托管 PG 的普通用户）时跳过：无法创建角色。
