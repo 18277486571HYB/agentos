@@ -324,11 +324,27 @@ async def run_worker(config: AppConfig) -> None:
                 LOGGER.exception("Skill 检索索引启动重建失败（检索回落内存匹配）")
 
         from agentos.application.execution_service import ExecutionServiceClient
+        from agentos.infrastructure.storage.local_artifact_store import (
+            LocalExecutionArtifactStore,
+        )
+
+        # durable 附件与大结果走受管 Artifact 目录，避免大块 base64 / 输出塞进 JSONB。
+        execution_artifact_store = (
+            LocalExecutionArtifactStore(
+                root=config.artifact_storage_dir,
+                uow_factory=typed_uow_factory,
+            )
+            if config.artifact_storage_dir.strip()
+            else None
+        )
 
         # durable 工具的执行客户端：Loop 提交 Execution 后挂起，完成通知再恢复。
         # 始终装配——是否走该路径由 tool_registry.execution_policy 决定，
         # 默认 inline 的工具行为不变。
-        execution_client = ExecutionServiceClient(typed_uow_factory)
+        execution_client = ExecutionServiceClient(
+            typed_uow_factory,
+            artifact_store=execution_artifact_store,
+        )
         loop_runner = _build_persistent_agent_loop(
             uow_factory=typed_uow_factory,
             model_gateway=model_gateway,
@@ -478,6 +494,7 @@ async def run_worker(config: AppConfig) -> None:
                 endpoint_executor=tool_executor,
                 tool_call_provider=_tool_call_provider,
                 timeout_seconds=30.0,
+                artifact_store=execution_artifact_store,
             )
 
             def _blocking_fn_provider(execution: Any) -> Any:
@@ -497,6 +514,7 @@ async def run_worker(config: AppConfig) -> None:
                 lease_repo=execution_lease_repo,
                 inline_backend=inline_backend,
                 thread_backend=thread_backend,
+                artifact_store=execution_artifact_store,
             )
             execution_consumer = RabbitMQConsumer(
                 url=config.rabbitmq_url,

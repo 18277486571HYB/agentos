@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from agentos.application.execution_backends.base import (
     ExecutionResult,
-    decode_execution_attachments,
+    load_execution_attachments,
 )
 from agentos.domain.inline_attachment import InlineAttachment
 from agentos.domain.loop import ToolCall
@@ -23,6 +23,7 @@ from agentos.domain.loop import ToolCall
 if TYPE_CHECKING:
     from uuid import UUID
 
+    from agentos.application.ports.execution import ExecutionArtifactStore
     from agentos.domain.execution import Execution
 
 LOGGER = logging.getLogger(__name__)
@@ -77,14 +78,20 @@ class InlineExecutionBackend:
         endpoint_executor: EndpointToolExecutorLike,
         tool_call_provider: Callable[[Execution], ToolCall],
         timeout_seconds: float = 30.0,
+        artifact_store: ExecutionArtifactStore | None = None,
     ) -> None:
         self._executor = endpoint_executor
         self._tool_call_provider = tool_call_provider
         self._timeout_seconds = timeout_seconds
+        self._artifact_store = artifact_store
 
     async def execute(self, execution: Execution) -> ExecutionResult:
         """执行一次：从 Execution 记录重建 ToolCall，经 ToolExecutor 分派。"""
         call = self._tool_call_provider(execution)
+        attachments = await load_execution_attachments(
+            execution,
+            artifact_store=self._artifact_store,
+        )
         result = await asyncio.wait_for(
             self._executor.execute(
                 call,
@@ -94,7 +101,7 @@ class InlineExecutionBackend:
                 timeout_seconds=execution.timeout_seconds or self._timeout_seconds,
                 session_id=None,
                 task_id=str(execution.task_id),
-                attachments=decode_execution_attachments(execution),
+                attachments=attachments,
                 user_id=execution.user_id,
                 session_tool_names=None,
                 authorization_context=None,

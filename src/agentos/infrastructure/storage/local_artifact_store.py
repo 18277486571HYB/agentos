@@ -18,6 +18,8 @@ import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import unquote, urlparse
+from urllib.request import url2pathname
 
 from agentos.domain.artifact import Artifact, ArtifactType
 from agentos.domain.ports import UnitOfWork
@@ -238,6 +240,111 @@ class LocalArtifactSinkFactory(ArtifactSinkFactory):
             run_id=run_id,
             step_id=step_id,
         )
+
+
+class LocalExecutionArtifactStore:
+    """Durable Execution 附件与大结果的本地产物存储实现。
+
+    与 LocalArtifactSink 共用受管根目录与原子落盘语义，并按租户校验
+    artifacts 记录及物理路径边界，防止越界读取。
+    """
+
+    def __init__(
+        self,
+        *,
+        root: str | os.PathLike[str],
+        uow_factory: Callable[[], UnitOfWork],
+    ) -> None:
+        self._root = Path(root).expanduser()
+        self._uow_factory = uow_factory
+
+    @property
+    def root(self) -> Path:
+        return self._root
+
+    async def write_bytes(
+        self,
+        *,
+        tenant_id: str,
+        task_id: uuid.UUID,
+        run_id: uuid.UUID | None,
+        display_name: str,
+        content: bytes,
+        mime_type: str,
+        artifact_type: ArtifactType,
+        metadata: dict[str, object] | None = None,
+    ) -> Artifact:
+        if len(content) > _MAX_FILE_BYTES:
+            raise ArtifactStorageError(
+                f"执行产物超过 {_MAX_FILE_BYTES // (1024 * 1024)} MiB 上限，拒绝写入"
+            )
+        if not content:
+            raise ArtifactStorageError("执行产物内容为空，未写入")
+
+        safe_name = sanitize_display_name(display_name)
+        extension = safe_name.rpartition(".")[2].lower() if "." in safe_name else ""
+        artifact = Artifact.create(
+            tenant_id=tenant_id,
+            task_id=task_id,
+            run_id=run_id or uuid.uuid4(),
+            step_id=None,
+            artifact_type=artifact_type,
+            display_name=safe_name,
+            storage_uri="",
+            mime_type=mime_type,
+            metadata=dict(metadata or {}),
+        )
+        target_dir = self._root / tenant_id / str(task_id)
+        file_name = f"{artifact.id}.{extension}" if extension else str(artifact.id)
+        target_path = target_dir / file_name
+
+        await asyncio.to_thread(LocalArtifactSink._write_atomic, target_dir, target_path, content)
+        ready_artifact = _with_storage_uri(
+            artifact.mark_ready(size_bytes=len(content)),
+            storage_uri=target_path.resolve().as_uri(),
+        )
+        try:
+            uow = self._uow_factory()
+            async with uow as u:
+                await u.artifacts.save(ready_artifact)
+                await u.commit()
+        except Exception as exc:
+            await asyncio.to_thread(_unlink_quietly, target_path)
+            raise ArtifactStorageError(f"执行产物登记失败：{exc}") from exc
+        return ready_artifact
+
+    async def read_bytes(
+        self,
+        *,
+        tenant_id: str,
+        artifact_id: uuid.UUID,
+    ) -> tuple[Artifact, bytes] | None:
+        uow = self._uow_factory()
+        async with uow as u:
+            artifact = await u.artifacts.get(artifact_id, tenant_id)
+        if artifact is None:
+            return None
+        path = self._resolve_path(artifact)
+        if path is None:
+            return None
+        try:
+            content = await asyncio.to_thread(path.read_bytes)
+        except OSError:
+            return None
+        return artifact, content
+
+    def _resolve_path(self, artifact: Artifact) -> Path | None:
+        parsed = urlparse(artifact.storage_uri)
+        if parsed.scheme != "file":
+            return None
+        root = self._root.resolve()
+        try:
+            path = Path(url2pathname(unquote(parsed.path))).resolve()
+        except (OSError, ValueError):
+            return None
+        if root != path and root not in path.parents:
+            return None
+        return path
 
 
 def utc_now() -> datetime:

@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import binascii
 import logging
+import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
@@ -22,6 +23,7 @@ from agentos.domain.inline_attachment import InlineAttachment
 if TYPE_CHECKING:
     from uuid import UUID
 
+    from agentos.application.ports.execution import ExecutionArtifactStore
     from agentos.domain.execution import Execution
 
 LOGGER = logging.getLogger(__name__)
@@ -93,6 +95,109 @@ def decode_execution_attachments(execution: Execution) -> list[InlineAttachment]
                 attachment_id=attachment_id,
                 display_name=str(item.get("display_name") or "attachment"),
                 extension=str(item.get("extension") or "").lstrip(".").lower(),
+                content=content,
+            )
+        )
+    return decoded
+
+
+async def load_execution_attachments(
+    execution: Execution,
+    *,
+    artifact_store: ExecutionArtifactStore | None = None,
+) -> list[InlineAttachment]:
+    """加载 Execution 关联的附件：优先按 artifact_id 读取，兼容历史内联 base64。
+
+    新提交在配置产物存储后仅把轻量 ``artifact_id`` 写入 ``executions.progress``；
+    升级过渡期或未配置产物存储时仍可回落解码 ``content_b64``，保证无感切换。
+    单条缺失或损坏只记录警告并跳过，不中断整个工具执行。
+    """
+    raw_items = execution.progress.get("attachments")
+    if not isinstance(raw_items, list):
+        return []
+    decoded: list[InlineAttachment] = []
+    for index, item in enumerate(raw_items):
+        if not isinstance(item, dict):
+            continue
+        attachment_id = str(item.get("attachment_id", "")).strip()
+        if not attachment_id:
+            LOGGER.warning(
+                "Execution 附件缺少 attachment_id，已跳过",
+                extra={"execution_id": str(execution.id), "attachment_index": index},
+            )
+            continue
+
+        display_name = str(item.get("display_name") or "attachment")
+        extension = str(item.get("extension") or "").lstrip(".").lower()
+        artifact_ref = item.get("artifact_id")
+        if isinstance(artifact_ref, str) and artifact_ref.strip():
+            if artifact_store is None:
+                LOGGER.warning(
+                    "Execution 附件引用了 Artifact，但未配置产物读取器，已跳过",
+                    extra={
+                        "execution_id": str(execution.id),
+                        "attachment_id": attachment_id,
+                        "artifact_id": artifact_ref,
+                    },
+                )
+                continue
+            try:
+                parsed_id = uuid.UUID(artifact_ref.strip())
+            except ValueError:
+                LOGGER.warning(
+                    "Execution 附件的 artifact_id 格式非法，已跳过",
+                    extra={
+                        "execution_id": str(execution.id),
+                        "attachment_id": attachment_id,
+                        "artifact_id": artifact_ref,
+                    },
+                )
+                continue
+            loaded = await artifact_store.read_bytes(
+                tenant_id=execution.tenant_id,
+                artifact_id=parsed_id,
+            )
+            if loaded is None:
+                LOGGER.warning(
+                    "Execution 附件引用的 Artifact 不存在或无法读取，已跳过",
+                    extra={
+                        "execution_id": str(execution.id),
+                        "attachment_id": attachment_id,
+                        "artifact_id": artifact_ref,
+                    },
+                )
+                continue
+            _, content = loaded
+            decoded.append(
+                InlineAttachment(
+                    attachment_id=attachment_id,
+                    display_name=display_name,
+                    extension=extension,
+                    content=content,
+                )
+            )
+            continue
+
+        content_b64 = item.get("content_b64")
+        if not isinstance(content_b64, str):
+            LOGGER.warning(
+                "Execution 附件既无 artifact_id 也无 content_b64，已跳过",
+                extra={"execution_id": str(execution.id), "attachment_id": attachment_id},
+            )
+            continue
+        try:
+            content = base64.b64decode(content_b64, validate=True)
+        except (binascii.Error, ValueError):
+            LOGGER.warning(
+                "Execution 附件 base64 解码失败，已跳过",
+                extra={"execution_id": str(execution.id), "attachment_id": attachment_id},
+            )
+            continue
+        decoded.append(
+            InlineAttachment(
+                attachment_id=attachment_id,
+                display_name=display_name,
+                extension=extension,
                 content=content,
             )
         )

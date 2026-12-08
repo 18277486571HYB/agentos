@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 if TYPE_CHECKING:
     import uuid
 
+    from agentos.domain.artifact import Artifact, ArtifactType
     from agentos.domain.execution import Execution
     from agentos.domain.loop import ToolCall
 
@@ -54,4 +55,37 @@ class ExecutionClient(Protocol):
 
     async def load_result(self, execution: Execution) -> str | None:
         """读取 SUCCEEDED 执行的结果文本。"""
+        ...
+
+
+@runtime_checkable
+class ExecutionArtifactStore(Protocol):
+    """Durable Execution 附件与大结果的产物读写端口。
+
+    把原本塞进 PostgreSQL JSONB 的大体积 base64 附件与超长工具输出
+    转移到受管 Artifact 存储，避免数据库膨胀与大行写放大。
+    """
+
+    async def write_bytes(
+        self,
+        *,
+        tenant_id: str,
+        task_id: uuid.UUID,
+        run_id: uuid.UUID | None,
+        display_name: str,
+        content: bytes,
+        mime_type: str,
+        artifact_type: ArtifactType,
+        metadata: dict[str, object] | None = None,
+    ) -> Artifact:
+        """把二进制内容持久化为 READY 状态的产物并返回元数据。"""
+        ...
+
+    async def read_bytes(
+        self,
+        *,
+        tenant_id: str,
+        artifact_id: uuid.UUID,
+    ) -> tuple[Artifact, bytes] | None:
+        """按租户与产物 ID 读取产物元数据与字节内容；不存在时返回 None。"""
         ...

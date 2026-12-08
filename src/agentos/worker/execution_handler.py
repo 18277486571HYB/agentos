@@ -24,6 +24,8 @@ import uuid
 from collections.abc import Callable
 
 from agentos.application.execution_backends.base import ExecutionBackend, ExecutionResult
+from agentos.application.ports.execution import ExecutionArtifactStore
+from agentos.domain.artifact import ArtifactType
 from agentos.domain.errors import ExecutionLeaseLostError
 from agentos.domain.execution import Execution, ExecutionMode, ExecutionStatus
 from agentos.domain.operation import OperationStatus
@@ -43,6 +45,10 @@ _LEASE_TTL_SECONDS = 60
 # 完成通知 topic：与消费端（agentos.execution.completed）一致。
 EXECUTION_COMPLETED_TOPIC = "agentos.execution.completed"
 
+# 内联结果字符上限：超出时落盘 Artifact，仅把 result_ref 写入 executions 表，
+# 避免单条大结果膨胀 PostgreSQL JSONB 与 TOAST。
+_MAX_INLINE_RESULT_CHARS = 32_000
+
 
 class ExecutionHandler:
     """Execution 消息处理器。"""
@@ -55,6 +61,8 @@ class ExecutionHandler:
         lease_repo: ExecutionLeaseRepository,
         inline_backend: ExecutionBackend,
         thread_backend: ExecutionBackend,
+        artifact_store: ExecutionArtifactStore | None = None,
+        max_inline_result_chars: int = _MAX_INLINE_RESULT_CHARS,
     ) -> None:
         self._worker_id = worker_id
         self._uow_factory = uow_factory
@@ -64,6 +72,8 @@ class ExecutionHandler:
             ExecutionMode.INLINE: inline_backend,
             ExecutionMode.THREAD: thread_backend,
         }
+        self._artifact_store = artifact_store
+        self._max_inline_result_chars = max_inline_result_chars
 
     async def handle(self, message: ExecutionMessage) -> None:
         """处理一条 Execution 消息；未知动作 skip。
@@ -335,10 +345,56 @@ class ExecutionHandler:
 
         expected_status 接受 RUNNING 与 CANCEL_REQUESTED：取消请求已发出但
         工具先行完成时结果仍有效（领域状态机允许 cancel_requested→succeeded）。
+        超长结果在开启终态写事务之前写入 Artifact，避免大体积 JSONB 写放大。
         """
+        result_payload: dict[str, object] | None = (
+            {"output": result.output} if result.output else None
+        )
+        result_ref = result.result_ref
+        if (
+            result_ref is None
+            and self._artifact_store is not None
+            and len(result.output) > self._max_inline_result_chars
+        ):
+            try:
+                artifact = await self._artifact_store.write_bytes(
+                    tenant_id=execution.tenant_id,
+                    task_id=execution.task_id,
+                    run_id=execution.run_id,
+                    display_name=f"execution-{execution.id}.txt",
+                    content=result.output.encode("utf-8"),
+                    mime_type="text/plain; charset=utf-8",
+                    artifact_type=ArtifactType.TOOL_OUTPUT,
+                    metadata={
+                        "source": "durable_execution_result",
+                        "execution_id": str(execution.id),
+                        "tool_name": execution.tool_name,
+                        "tool_call_id": execution.tool_call_id,
+                    },
+                )
+                result_payload = None
+                result_ref = str(artifact.id)
+                LOGGER.info(
+                    "Execution 大结果已转存 Artifact",
+                    extra={
+                        "execution_id": str(execution.id),
+                        "artifact_id": result_ref,
+                        "output_chars": len(result.output),
+                    },
+                )
+            except Exception:
+                LOGGER.warning(
+                    "Execution 大结果写入 Artifact 失败，回落内联 JSONB 保存",
+                    extra={
+                        "execution_id": str(execution.id),
+                        "output_chars": len(result.output),
+                    },
+                    exc_info=True,
+                )
+
         succeeded = execution.mark_succeeded(
-            result={"output": result.output} if result.output else None,
-            result_ref=result.result_ref,
+            result=result_payload,
+            result_ref=result_ref,
         )
         uow = self._uow_factory()
         async with uow as u:

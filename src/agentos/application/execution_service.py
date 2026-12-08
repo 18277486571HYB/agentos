@@ -15,12 +15,15 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import logging
 import uuid
 from collections.abc import Callable
 from dataclasses import replace
 
-from agentos.application.ports.execution import ExecutionSubmitRequest
+from agentos.application.ports.execution import ExecutionArtifactStore, ExecutionSubmitRequest
+from agentos.domain.artifact import ArtifactType
 from agentos.domain.errors import NotFoundError, PolicyViolationError
 from agentos.domain.execution import (
     Execution,
@@ -100,8 +103,93 @@ class SubmitExecutionRequest:
 class ExecutionService:
     """Execution 生命周期的应用服务入口。"""
 
-    def __init__(self, uow: UnitOfWork) -> None:
+    def __init__(
+        self,
+        uow: UnitOfWork,
+        *,
+        artifact_store: ExecutionArtifactStore | None = None,
+    ) -> None:
         self._uow = uow
+        self._artifact_store = artifact_store
+
+    async def _externalize_attachments(
+        self,
+        request: SubmitExecutionRequest,
+    ) -> list[dict[str, str]]:
+        """把内联 base64 附件落盘为 Artifact，并在 progress 中只保留轻量引用。
+
+        未配置 artifact_store 时保留原有内联结构，确保兼容旧部署与单元测试；
+        单条落盘失败时保留原条目并记录警告，避免阻塞工具提交。
+        """
+        raw_items = request.attachments or []
+        if not raw_items or self._artifact_store is None:
+            return list(raw_items)
+
+        externalized: list[dict[str, str]] = []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            if item.get("artifact_id"):
+                externalized.append(dict(item))
+                continue
+            content_b64 = item.get("content_b64")
+            if not isinstance(content_b64, str) or not content_b64:
+                externalized.append(dict(item))
+                continue
+            try:
+                raw_bytes = base64.b64decode(content_b64, validate=True)
+            except (binascii.Error, ValueError):
+                LOGGER.warning(
+                    "提交 Execution 附件 base64 解码失败，保留原始条目交由执行端处理",
+                    extra={
+                        "task_id": str(request.task_id),
+                        "attachment_id": str(item.get("attachment_id", "")),
+                    },
+                )
+                externalized.append(dict(item))
+                continue
+            if not raw_bytes:
+                externalized.append(dict(item))
+                continue
+            display_name = str(item.get("display_name") or "attachment")
+            extension = str(item.get("extension") or "").lstrip(".").lower()
+            attachment_id = str(item.get("attachment_id") or "")
+            try:
+                artifact = await self._artifact_store.write_bytes(
+                    tenant_id=request.tenant_id,
+                    task_id=request.task_id,
+                    run_id=request.run_id,
+                    display_name=display_name,
+                    content=raw_bytes,
+                    mime_type="application/octet-stream",
+                    artifact_type=ArtifactType.OTHER,
+                    metadata={
+                        "source": "durable_execution_attachment",
+                        "attachment_id": attachment_id,
+                        "tool_call_id": request.tool_call_id,
+                        "tool_name": request.tool_name,
+                    },
+                )
+            except Exception:
+                LOGGER.warning(
+                    "提交 Execution 附件写入 Artifact 失败，回落内联保存",
+                    extra={
+                        "task_id": str(request.task_id),
+                        "attachment_id": attachment_id,
+                    },
+                    exc_info=True,
+                )
+                externalized.append(dict(item))
+                continue
+            externalized.append(
+                {
+                    "attachment_id": attachment_id,
+                    "display_name": display_name,
+                    "extension": extension,
+                    "artifact_id": str(artifact.id),
+                }
+            )
+        return externalized
 
     async def submit(self, request: SubmitExecutionRequest) -> Execution:
         """提交执行：幂等创建 QUEUED 执行 + PENDING Operation + 调度消息。
@@ -109,6 +197,8 @@ class ExecutionService:
         同一幂等键重复提交返回原 Execution（不重复建单、不重复发消息）；
         并发提交由 UNIQUE(tenant_id, idempotency_key) 兜底，冲突方回落查询。
         """
+        # 在进入主数据库事务之前把大体积附件写入 Artifact，避免文件 I/O 占用事务锁。
+        stored_attachments = await self._externalize_attachments(request)
         async with self._uow as uow:
             # 1. 幂等键查重：已有记录直接返回（恢复重提 / 消息重投场景）。
             existing = await uow.executions.get_by_tool_call(
@@ -159,7 +249,7 @@ class ExecutionService:
             #    重建 ToolCall 必需。调用方传入 operation_id 时覆写（单条账本）。
             insert_progress: dict[str, object] = {
                 "tool_args": request.tool_args,
-                "attachments": request.attachments or [],
+                "attachments": stored_attachments,
             }
             execution_with_args = replace(execution, progress=insert_progress)
             if request.operation_id is not None:
@@ -292,10 +382,35 @@ class ExecutionService:
         if execution.result is not None:
             return str(execution.result.get("output", ""))
         if execution.result_ref:
-            async with self._uow as uow:
-                artifact = await uow.artifacts.get(
-                    uuid.UUID(execution.result_ref), execution.tenant_id
+            try:
+                artifact_id = uuid.UUID(execution.result_ref)
+            except ValueError:
+                LOGGER.error(
+                    "Execution 结果引用的 result_ref 不是合法 UUID",
+                    extra={
+                        "execution_id": str(execution.id),
+                        "result_ref": execution.result_ref,
+                    },
                 )
+                return None
+            if self._artifact_store is not None:
+                loaded = await self._artifact_store.read_bytes(
+                    tenant_id=execution.tenant_id,
+                    artifact_id=artifact_id,
+                )
+                if loaded is None:
+                    LOGGER.error(
+                        "Execution 结果引用的产物不存在或无法读取",
+                        extra={
+                            "execution_id": str(execution.id),
+                            "result_ref": execution.result_ref,
+                        },
+                    )
+                    return None
+                _, content = loaded
+                return content.decode("utf-8", errors="replace")
+            async with self._uow as uow:
+                artifact = await uow.artifacts.get(artifact_id, execution.tenant_id)
             if artifact is None:
                 LOGGER.error(
                     "Execution 结果引用的产物不存在",
@@ -305,6 +420,13 @@ class ExecutionService:
                     },
                 )
                 return None
+            LOGGER.warning(
+                "未配置 Artifact 内容读取器，result_ref 回落返回产物展示名",
+                extra={
+                    "execution_id": str(execution.id),
+                    "result_ref": execution.result_ref,
+                },
+            )
             return artifact.display_name
         return None
 
@@ -337,8 +459,14 @@ class ExecutionServiceClient:
     Execution Worker 侧据此重建 ToolCall（少一样都会空参执行）。
     """
 
-    def __init__(self, uow_factory: Callable[[], UnitOfWork]) -> None:
+    def __init__(
+        self,
+        uow_factory: Callable[[], UnitOfWork],
+        *,
+        artifact_store: ExecutionArtifactStore | None = None,
+    ) -> None:
         self._uow_factory = uow_factory
+        self._artifact_store = artifact_store
 
     async def submit(self, request: ExecutionSubmitRequest) -> Execution:
         try:
@@ -347,7 +475,7 @@ class ExecutionServiceClient:
             raise PolicyViolationError(
                 f"工具 {request.tool_name!r} 的执行模式 {request.execution_mode!r} 无效"
             ) from exc
-        service = ExecutionService(self._uow_factory())
+        service = ExecutionService(self._uow_factory(), artifact_store=self._artifact_store)
         return await service.submit(
             SubmitExecutionRequest(
                 tenant_id=request.tenant_id,
@@ -369,5 +497,5 @@ class ExecutionServiceClient:
         )
 
     async def load_result(self, execution: Execution) -> str | None:
-        service = ExecutionService(self._uow_factory())
+        service = ExecutionService(self._uow_factory(), artifact_store=self._artifact_store)
         return await service.load_result(execution)
