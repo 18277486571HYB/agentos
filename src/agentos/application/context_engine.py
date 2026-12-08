@@ -47,6 +47,21 @@ class ContextCompressionResult:
     compressed_to_sequence: int
 
 
+@dataclass(frozen=True, slots=True)
+class ContextCompressionDraft:
+    """尚未落库的上下文压缩草稿。
+
+    用于把耗时的远端摘要 LLM 调用与数据库写事务拆开：先在事务外生成草稿，
+    再开启短事务校验并发覆盖并持久化，避免长事务占用连接池。
+    """
+
+    event: AgentEvent
+    compressed_to_sequence: int
+    original_tokens: int
+    projected_tokens: int
+    summary_attempts: int
+
+
 def _event_to_message(event: AgentEvent, *, legacy_user: bool = False) -> ModelMessage | None:
     """把一条持久化事件转换成模型能理解的一条消息。
 
@@ -296,35 +311,24 @@ class ContextEngine:
         self._enforce_budget(messages, loop_config)
         return messages
 
-    async def compress_context(
+    async def prepare_compression(
         self,
         *,
         session_id: uuid.UUID,
         tenant_id: str,
         query: str,
         loop_config: LoopConfig,
+        events: list[AgentEvent],
         current_input: str | None = None,
-        events: list[AgentEvent] | None = None,
         extra_tokens: int = 0,
-    ) -> ContextCompressionResult | None:
-        """按完整历史体积判断并追加历史摘要。
+    ) -> ContextCompressionDraft | None:
+        """在事务外评估历史体积并调用摘要模型生成待落库草稿。
 
-        事件快照由调用方传入时，压缩会返回刚持久化的摘要事件；调用方提交
-        当前事务后可直接在内存中更新快照，避免再次完整读取 Session。
-
-        参数说明：
-        - ``session_id`` / ``tenant_id``：摘要事件所属的会话和租户；
-        - ``query``：当前问题，供本轮历史体积和后续检索语义使用；
-        - ``loop_config``：摘要触发阈值、最近窗口和摘要模型预算；
-        - ``current_input``：本轮用户输入，计入压缩前后的输入预算；
-        - ``events``：可选的事件快照，不传时从事件读取端口加载；
-        - ``extra_tokens``：instructions、附件说明等本轮额外挂载文本的 token 数。
+        本方法不执行任何数据库读写，适合在关闭读事务之后执行远端 LLM 调用，
+        随后再由调用方开启短写事务通过 ``commit_compression_draft`` 落库。
         """
-        all_events = (
-            list(events)
-            if events is not None
-            else await self._event_reader.load_session_events(session_id, tenant_id)
-        )
+        _ = query
+        all_events = list(events)
         all_events.sort(key=lambda event: event.sequence or 0)
         if not all_events:
             return None
@@ -403,7 +407,7 @@ class ContextEngine:
                 attempts=attempts,
             )
 
-        compaction_event = AgentEvent.create(
+        draft_event = AgentEvent.create(
             tenant_id=tenant_id,
             session_id=session_id,
             event_type=EventType.CONTEXT_COMPACTED,
@@ -419,20 +423,110 @@ class ContextEngine:
                 "summary_attempts": attempts,
             },
         )
-        persisted_event = await self._event_writer.append(compaction_event)
+        return ContextCompressionDraft(
+            event=draft_event,
+            compressed_to_sequence=older_history_events[-1].sequence or 0,
+            original_tokens=original_tokens,
+            projected_tokens=projected_tokens,
+            summary_attempts=attempts,
+        )
+
+    async def commit_compression_draft(
+        self,
+        draft: ContextCompressionDraft,
+        *,
+        latest_events: list[AgentEvent] | None = None,
+    ) -> ContextCompressionResult:
+        """在短写事务中持久化压缩草稿，并防并发重复压缩。
+
+        当提供 ``latest_events`` 时，先检查在摘要 LLM 调用期间是否已有其他并发任务
+        追加了覆盖范围不小于本次草稿的 ``CONTEXT_COMPACTED`` 事件；若有则直接复用
+        已有摘要，避免同一段历史被重复落库。
+        """
+        if latest_events is not None:
+            sorted_latest = sorted(latest_events, key=lambda event: event.sequence or 0)
+            existing_compaction, _ = self._split_at_last_compaction(sorted_latest)
+            existing_covered = _compaction_covered_sequence(existing_compaction)
+            if (
+                existing_compaction is not None
+                and existing_covered is not None
+                and existing_covered >= draft.compressed_to_sequence
+            ):
+                LOGGER.info(
+                    "检测到并发任务已完成更晚或同等范围的上下文压缩，跳过重复写入",
+                    extra={
+                        "session_id": str(draft.event.session_id),
+                        "draft_compressed_to": draft.compressed_to_sequence,
+                        "existing_compressed_to": existing_covered,
+                    },
+                )
+                return ContextCompressionResult(
+                    event=existing_compaction,
+                    compressed_to_sequence=existing_covered,
+                )
+
+        append_fn = getattr(self._event_writer, "append", None)
+        if not callable(append_fn):
+            raise ContextCompressionError(
+                "未配置可用的事件写入器，无法持久化上下文摘要事件",
+                stage="persist",
+            )
+        persisted_event: AgentEvent = await append_fn(draft.event)
         LOGGER.info(
             "上下文历史已压缩",
             extra={
-                "session_id": str(session_id),
-                "original_tokens": original_tokens,
-                "projected_tokens": projected_tokens,
-                "summary_attempts": attempts,
+                "session_id": str(draft.event.session_id),
+                "original_tokens": draft.original_tokens,
+                "projected_tokens": draft.projected_tokens,
+                "summary_attempts": draft.summary_attempts,
             },
         )
         return ContextCompressionResult(
             event=persisted_event,
-            compressed_to_sequence=older_history_events[-1].sequence or 0,
+            compressed_to_sequence=draft.compressed_to_sequence,
         )
+
+    async def compress_context(
+        self,
+        *,
+        session_id: uuid.UUID,
+        tenant_id: str,
+        query: str,
+        loop_config: LoopConfig,
+        current_input: str | None = None,
+        events: list[AgentEvent] | None = None,
+        extra_tokens: int = 0,
+    ) -> ContextCompressionResult | None:
+        """按完整历史体积判断并追加历史摘要。
+
+        事件快照由调用方传入时，压缩会返回刚持久化的摘要事件；调用方提交
+        当前事务后可直接在内存中更新快照，避免再次完整读取 Session。
+
+        参数说明：
+        - ``session_id`` / ``tenant_id``：摘要事件所属的会话和租户；
+        - ``query``：当前问题，供本轮历史体积和后续检索语义使用；
+        - ``loop_config``：摘要触发阈值、最近窗口和摘要模型预算；
+        - ``current_input``：本轮用户输入，计入压缩前后的输入预算；
+        - ``events``：可选的事件快照，不传时从事件读取端口加载；
+        - ``extra_tokens``：instructions、附件说明等本轮额外挂载文本的 token 数。
+        """
+        all_events = (
+            list(events)
+            if events is not None
+            else await self._event_reader.load_session_events(session_id, tenant_id)
+        )
+        draft = await self.prepare_compression(
+            session_id=session_id,
+            tenant_id=tenant_id,
+            query=query,
+            loop_config=loop_config,
+            events=all_events,
+            current_input=current_input,
+            extra_tokens=extra_tokens,
+        )
+        if draft is None:
+            return None
+        return await self.commit_compression_draft(draft)
 
     async def _summarize(
         self,

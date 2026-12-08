@@ -17,7 +17,7 @@ import logging
 import uuid
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from agentos.application.authorization_context_judge import subject_allows_tool
 from agentos.application.ports.event_index_message import EventIndexMessage
@@ -166,6 +166,22 @@ class _EmptyContextRetriever:
         top_k: int,
     ) -> list[AgentEvent]:
         return []
+
+
+class _DetachedEventStore:
+    """脱离数据库事务的占位事件存储。
+
+    用于构造仅执行事务外摘要 LLM 调用与内存上下文组装的 ContextEngine，
+    确保摘要阶段不持有任何 PostgreSQL 连接；若被误用于读写数据库则立刻显式报错。
+    """
+
+    async def load_session_events(self, session_id: uuid.UUID, tenant_id: str) -> list[AgentEvent]:
+        _ = session_id, tenant_id
+        raise RuntimeError("事务外上下文引擎不允许读取数据库事件，请先在短事务中加载事件快照")
+
+    async def append(self, event: AgentEvent) -> AgentEvent:
+        _ = event
+        raise RuntimeError("事务外上下文引擎不允许写入数据库事件，请通过短写事务持久化草稿")
 
 
 class PersistentLoopResult:
@@ -1207,34 +1223,48 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         """
         context: AgentContext
         if self._context_engine_factory is not None:
-            uow = self._uow_factory()
-            async with uow as u:
-                engine = self._context_engine_factory(u.events)
+            reserved_tokens = (
+                estimate_tokens(instructions)
+                + estimate_tokens(self._platform_instructions)
+                + estimate_tokens(attachment_note or "")
+            )
+            # 事务 1（短只读）：仅加载当前会话事件快照，随后立即关闭事务并归还连接，
+            # 避免后续远端摘要 LLM 调用长时间占用 PostgreSQL 连接池。
+            read_uow = self._uow_factory()
+            async with read_uow as u:
                 events = await u.events.load_session_events(session_id, tenant_id)
-                reserved_tokens = (
-                    estimate_tokens(instructions)
-                    + estimate_tokens(self._platform_instructions)
-                    + estimate_tokens(attachment_note or "")
-                )
-                compression = await engine.compress_context(
+
+            detached_engine = self._context_engine_factory(cast(EventStore, _DetachedEventStore()))
+            if callable(getattr(detached_engine, "prepare_compression", None)) and callable(
+                getattr(detached_engine, "commit_compression_draft", None)
+            ):
+                # 事务外：判断是否需要压缩并执行远端摘要 LLM 调用。
+                draft = await detached_engine.prepare_compression(
                     session_id=session_id,
                     tenant_id=tenant_id,
                     query=input_message or "",
                     loop_config=loop_config,
-                    current_input=input_message,
                     events=events,
+                    current_input=input_message,
                     extra_tokens=reserved_tokens,
                 )
-                if compression is not None:
-                    # 假设 1 2 3 4 5 6 六个事件 这里前四个被摘要后 只取 5和6 的事件 和摘要事件7
-                    # 提交后直接用内存快照更新，避免再次完整读取整个 Session。
-                    await u.commit()
+                if draft is not None:
+                    # 事务 2（短写事务）：重新读取最新事件做并发防重校验并落库。
+                    write_uow = self._uow_factory()
+                    async with write_uow as u:
+                        latest_events = await u.events.load_session_events(session_id, tenant_id)
+                        write_engine = self._context_engine_factory(u.events)
+                        compression = await write_engine.commit_compression_draft(
+                            draft,
+                            latest_events=latest_events,
+                        )
+                        await u.commit()
                     cutoff = compression.compressed_to_sequence
                     events = [
                         compression.event,
-                        *(event for event in events if (event.sequence or 0) > cutoff),
+                        *(event for event in latest_events if (event.sequence or 0) > cutoff),
                     ]
-                context = await engine.build(
+                context = await detached_engine.build(
                     instructions=instructions,
                     platform_instructions=self._platform_instructions,
                     model_config={},
@@ -1248,6 +1278,41 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     task_id=task_id,
                     reserved_tokens=reserved_tokens,
                 )
+            else:
+                # 兼容仅实现 compress_context 的测试替身。
+                uow = self._uow_factory()
+                async with uow as u:
+                    engine = self._context_engine_factory(u.events)
+                    fallback_compression = await engine.compress_context(
+                        session_id=session_id,
+                        tenant_id=tenant_id,
+                        query=input_message or "",
+                        loop_config=loop_config,
+                        current_input=input_message,
+                        events=events,
+                        extra_tokens=reserved_tokens,
+                    )
+                    if fallback_compression is not None:
+                        await u.commit()
+                        cutoff = fallback_compression.compressed_to_sequence
+                        events = [
+                            fallback_compression.event,
+                            *(event for event in events if (event.sequence or 0) > cutoff),
+                        ]
+                    context = await engine.build(
+                        instructions=instructions,
+                        platform_instructions=self._platform_instructions,
+                        model_config={},
+                        loop_config=loop_config,
+                        run_id=run_id,
+                        tenant_id=tenant_id,
+                        session_id=session_id,
+                        query=input_message or "",
+                        current_input=input_message,
+                        events=events,
+                        task_id=task_id,
+                        reserved_tokens=reserved_tokens,
+                    )
         else:
             # 没有正式适配器时，仍使用 Application ContextEngine 从 PostgreSQL
             # 重建上下文，但显式关闭历史检索，避免重新依赖旧 Runtime 实现。
