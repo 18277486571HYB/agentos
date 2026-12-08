@@ -50,6 +50,13 @@ async def _authorize(request: Request, principal: Principal, code: str) -> None:
             detail=f"令牌签发给应用 {principal.app_id}，不能访问 {SYSTEM_CODE}",
         )
 
+    from agentos.interface.platform_auth import is_platform_admin
+
+    # 平台管理员机器令牌（如 Console BFF 持有 agentos.platform.manage scope）
+    # 属于平台管理通道，不受单租户人类用户授权快照表的限制。
+    if principal.is_machine and is_platform_admin(principal):
+        return
+
     container = request.app.state.container
     tenant_id = bound_tenant_id(principal)
 
