@@ -245,6 +245,7 @@ class PostgresExecutionRepository:
             execution.finished_at,
             fencing_token,
             expected_status.value if expected_status else None,
+            execution.attempt,
         )
         return row is not None
 

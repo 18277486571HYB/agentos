@@ -5,7 +5,7 @@
 -- 参数：$1=id, $2=tenant_id, $3=status, $4=worker_id, $5=error,
 --       $6=result, $7=result_ref, $8=external_ref,
 --       $9=started_at, $10=heartbeat_at, $11=finished_at,
---       $12=fencing_token, $13=expected_status
+--       $12=fencing_token, $13=expected_status, $14=attempt
 WITH valid_lease AS (
     SELECT execution_id
     FROM execution_leases
@@ -18,6 +18,8 @@ WITH valid_lease AS (
 UPDATE executions AS e
 SET status         = $3,
     worker_id      = $4,
+    fencing_token  = $12::bigint,
+    attempt        = $14::integer,
     error          = $5,
     result         = $6::jsonb,
     result_ref     = $7,
