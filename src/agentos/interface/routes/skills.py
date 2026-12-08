@@ -117,6 +117,13 @@ class SkillResponse(BaseModel):
     updated_at: str
 
 
+class SkillDetailResponse(SkillResponse):
+    """单个 Skill 详情：在摘要基础上补充完整的 SKILL.md 正文与元数据。"""
+
+    instructions: str
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
 class SkillPackagePreview(BaseModel):
     """zip 解析结果：前端据此让用户确认，再决定是否入库。"""
 
@@ -148,6 +155,26 @@ def _to_response(skill: Any) -> SkillResponse:
         created_by=skill.created_by,
         created_at=skill.created_at.isoformat(),
         updated_at=skill.updated_at.isoformat(),
+    )
+
+
+def _to_detail_response(skill: Any) -> SkillDetailResponse:
+    return SkillDetailResponse(
+        id=str(skill.id),
+        tenant_id=skill.tenant_id,
+        name=skill.name,
+        display_name=skill.display_name,
+        description=skill.description,
+        version=skill.version,
+        status=skill.status.value,
+        tool_names=list(skill.tool_names),
+        content_hash=skill.content_hash,
+        source=skill.source,
+        created_by=skill.created_by,
+        created_at=skill.created_at.isoformat(),
+        updated_at=skill.updated_at.isoformat(),
+        instructions=skill.instructions,
+        metadata=dict(skill.metadata or {}),
     )
 
 
@@ -300,16 +327,18 @@ async def list_skills(
 @router.get(
     "/{skill_id}",
     dependencies=[require_permission("agentos:api:skill:read")],
-    response_model=SkillResponse,
+    response_model=SkillDetailResponse,
 )
-async def get_skill(skill_id: str, request: Request, principal: PlatformPrincipal) -> SkillResponse:
+async def get_skill(
+    skill_id: str, request: Request, principal: PlatformPrincipal
+) -> SkillDetailResponse:
     service = _get_service(request)
     tenant_id = _tenant_id(request)
     try:
         skill = await service.get_skill(skill_id=uuid.UUID(skill_id), tenant_id=tenant_id)
     except (NotFoundError, ValueError) as exc:
         raise HTTPException(status_code=404, detail="Skill 不存在") from exc
-    return _to_response(skill)
+    return _to_detail_response(skill)
 
 
 @router.get(
