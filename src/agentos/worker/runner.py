@@ -404,6 +404,7 @@ async def run_worker(config: AppConfig) -> None:
                 max_tokens=config.chunk_max_tokens,
             ),
             history_indexer=history_indexer,
+            legacy_index_enabled=config.legacy_event_index_enabled,
         )
 
         from agentos.infrastructure.queue.rabbitmq_consumer import RabbitMQConsumer
@@ -422,6 +423,9 @@ async def run_worker(config: AppConfig) -> None:
             exchange_name=config.rabbitmq_exchange,
             queue_name=INDEX_QUEUE_NAME,
             routing_key=INDEX_ROUTING_KEY,
+            concurrency=config.event_index_concurrency,
+            batch_size=config.event_index_batch_size,
+            batch_flush_ms=config.event_index_batch_flush_ms,
         )
 
         # 平台 Skill 同步消费者：API 把平台作用域写操作写进 Outbox（topic
@@ -1056,6 +1060,7 @@ def _build_context_adapters(
             usage_recorder=usage_recorder,
             embedding_model=config.embedding_model,
             reranker_model=config.reranker_model or None,
+            uow_factory=uow_factory,
         )
         set_history_searcher(history_searcher)
         set_history_chain_reader(

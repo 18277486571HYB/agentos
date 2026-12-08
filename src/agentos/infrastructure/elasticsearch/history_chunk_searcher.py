@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from agentos.application.ports.embedding import (
     EmbeddingError,
@@ -31,12 +33,19 @@ from agentos.application.ports.reranker import (
     UsageAwareRerankerPort,
 )
 from agentos.application.ports.usage import UsageRecorder
+from agentos.domain.event_content import CHUNKABLE_EVENT_TYPES, extract_event_content
 from agentos.domain.model_history import estimate_tokens
+
+if TYPE_CHECKING:
+    from agentos.domain.ports import UnitOfWork
 
 LOGGER = logging.getLogger(__name__)
 
 _RECALL_SIZE = 50
 _RANK_CONSTANT = 60
+_DEFAULT_TAIL_FALLBACK_LIMIT = 40
+_TAIL_SNIPPET_MAX_CHARS = 1800
+_QUERY_TOKEN_RE = re.compile(r"[a-zA-Z0-9_\-:.]{2,}|[\u4e00-\u9fff]{2,}")
 
 _SOURCE_FIELDS = [
     "doc_type",
@@ -129,6 +138,8 @@ class ElasticsearchHistoryChunkSearcher:
         usage_recorder: UsageRecorder | None = None,
         embedding_model: str | None = None,
         reranker_model: str | None = None,
+        uow_factory: Callable[[], UnitOfWork] | None = None,
+        tail_fallback_limit: int = _DEFAULT_TAIL_FALLBACK_LIMIT,
     ) -> None:
         self._es = es_client
         self._embedding = embedding_port
@@ -139,6 +150,9 @@ class ElasticsearchHistoryChunkSearcher:
         self._usage_recorder = usage_recorder
         self._embedding_model = embedding_model
         self._reranker_model = reranker_model
+        # 可选 PG 尾部兜底：用于覆盖「刚写入 PG、异步索引尚在排队」的新鲜度窗口。
+        self._uow_factory = uow_factory
+        self._tail_fallback_limit = max(0, tail_fallback_limit)
 
     async def search(
         self,
@@ -160,11 +174,100 @@ class ElasticsearchHistoryChunkSearcher:
         )
         hits = await self._recall(query, query_vector, session_id, tenant_id, max_sequence)
         candidates = [c for hit in hits if (c := _hit_to_candidate(hit, hit.get("_score", 0.0)))]
+
+        if self._uow_factory is not None and self._tail_fallback_limit > 0:
+            seen_event_ids = {candidate.hit.event_id for candidate in candidates}
+            tail_candidates = await self._recall_tail_from_pg(
+                query=query,
+                session_id=session_id,
+                tenant_id=tenant_id,
+                max_sequence=max_sequence,
+                seen_event_ids=seen_event_ids,
+                limit=min(top_k, 10),
+            )
+            if tail_candidates:
+                candidates.extend(tail_candidates)
+
         if not candidates:
             return []
 
         ordered = await self._rerank(query, candidates, top_k, session_id, tenant_id, max_sequence)
         return self._select(ordered, top_k)
+
+    async def _recall_tail_from_pg(
+        self,
+        *,
+        query: str,
+        session_id: uuid.UUID,
+        tenant_id: str,
+        max_sequence: int,
+        seen_event_ids: set[uuid.UUID],
+        limit: int,
+    ) -> list[_Candidate]:
+        """对当前 Session 最近未追平 ES 的 PG 事件做轻量关键词补召回。
+
+        只读最近 tail_fallback_limit 条事件（走索引区间查询，毫秒级），
+        专门消除「刚写入 PG、异步索引尚在队列排队」导致的查不到窗口。
+        """
+        assert self._uow_factory is not None
+        from agentos.infrastructure.postgres.tenant_context import tenant_scope
+
+        try:
+            with tenant_scope(tenant_id):
+                async with self._uow_factory() as uow:
+                    latest = await uow.events.latest_sequence(session_id, tenant_id)
+                    if latest is None:
+                        return []
+                    upper = min(latest, max_sequence)
+                    after_seq = max(0, upper - self._tail_fallback_limit)
+                    tail_events = await uow.events.load_session_events(
+                        session_id,
+                        tenant_id,
+                        after_sequence=after_seq,
+                    )
+        except Exception as exc:
+            LOGGER.warning("历史检索 PG 尾部兜底读取失败，忽略兜底结果：%s", exc)
+            return []
+
+        terms = _extract_query_terms(query)
+        if not terms:
+            return []
+
+        scored: list[_Candidate] = []
+        query_lower = query.strip().lower()
+        for event in tail_events:
+            if (
+                event.id in seen_event_ids
+                or event.sequence is None
+                or event.sequence > max_sequence
+                or event.event_type.value not in CHUNKABLE_EVENT_TYPES
+            ):
+                continue
+            content = extract_event_content(event)
+            if not content:
+                continue
+            score, match_pos = _score_tail_content(content, query_lower, terms)
+            if score <= 0.0:
+                continue
+            snippet, start_offset, end_offset = _slice_around_match(content, match_pos)
+            scored.append(
+                _Candidate(
+                    hit=HistorySearchHit(
+                        doc_type="event",
+                        event_id=event.id,
+                        source_sequence=event.sequence,
+                        event_type=event.event_type.value,
+                        content=snippet,
+                        score=score,
+                        session_id=session_id,
+                        start_offset=start_offset,
+                        end_offset=end_offset,
+                    ),
+                    score=score,
+                )
+            )
+        scored.sort(key=lambda item: (item.score, item.hit.source_sequence), reverse=True)
+        return scored[:limit]
 
     async def _recall(
         self,
@@ -385,3 +488,58 @@ class ElasticsearchHistoryChunkSearcher:
             )
         except Exception:
             LOGGER.warning("历史检索重排用量落账失败", exc_info=True)
+
+
+def _extract_query_terms(query: str) -> list[str]:
+    """从查询中提取用于 PG 尾部匹配的词项（英文/编号/中文片段）。"""
+    lowered = query.strip().lower()
+    if not lowered:
+        return []
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for match in _QUERY_TOKEN_RE.findall(lowered):
+        if match not in seen:
+            seen.add(match)
+            tokens.append(match)
+        # 中文长短语补 2-gram，避免整句未完全连续时漏召回。
+        if len(match) > 2 and all("\u4e00" <= ch <= "\u9fff" for ch in match):
+            for idx in range(len(match) - 1):
+                gram = match[idx : idx + 2]
+                if gram not in seen:
+                    seen.add(gram)
+                    tokens.append(gram)
+    if not tokens:
+        tokens.append(lowered)
+    return tokens
+
+
+def _score_tail_content(content: str, query_lower: str, terms: list[str]) -> tuple[float, int]:
+    """对单条 PG 尾部事件计算轻量匹配分与首个命中字符偏移。"""
+    lowered = content.lower()
+    first_pos = lowered.find(query_lower) if len(query_lower) >= 2 else -1
+    score = 0.0
+    if first_pos != -1:
+        score += 2.0
+    matched_terms = 0
+    for term in terms:
+        pos = lowered.find(term)
+        if pos != -1:
+            matched_terms += 1
+            if first_pos == -1 or pos < first_pos:
+                first_pos = pos
+    if matched_terms == 0 and score == 0.0:
+        return 0.0, -1
+    score += matched_terms / max(len(terms), 1)
+    return score, max(0, first_pos)
+
+
+def _slice_around_match(content: str, match_pos: int) -> tuple[str, int, int]:
+    """长正文以命中位置为中心截取窗口片段，防止尾部兜底撑爆预算。"""
+    total = len(content)
+    if total <= _TAIL_SNIPPET_MAX_CHARS:
+        return content, 0, total
+    half = _TAIL_SNIPPET_MAX_CHARS // 2
+    start = max(0, match_pos - half)
+    end = min(total, start + _TAIL_SNIPPET_MAX_CHARS)
+    start = max(0, end - _TAIL_SNIPPET_MAX_CHARS)
+    return content[start:end], start, end

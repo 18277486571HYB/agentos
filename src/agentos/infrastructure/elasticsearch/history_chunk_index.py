@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from dataclasses import dataclass
 from typing import Any
 
 from agentos.application.ports.embedding import (
@@ -36,6 +37,16 @@ from agentos.domain.loop import UsageMetrics
 LOGGER = logging.getLogger(__name__)
 
 _SEARCH_ANALYZER_BY_INDEX_ANALYZER = {"ik_max_word": "ik_smart"}
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryIndexItem:
+    """批量历史索引的单条输入（事件 + 切分后的 Chunk 链 + 导航指针）。"""
+
+    event: AgentEvent
+    chunks: list[EventChunk] | None = None
+    prev_event_id: uuid.UUID | None = None
+    next_event_id: uuid.UUID | None = None
 
 
 def _role_for_event(event_type: str) -> str:
@@ -207,6 +218,86 @@ class HistoryChunkIndexer:
         document["prev_event_id"] = str(prev_event_id) if prev_event_id else None
         document["next_event_id"] = str(next_event_id) if next_event_id else None
         await self._write_one(f"event:{event.id}", document)
+
+    async def index_events_batch(
+        self,
+        items: list[HistoryIndexItem],
+        *,
+        delete_existing: bool = False,
+    ) -> None:
+        """微批写入多条事件的检索投影：合并为单次 embed_batch + 单次 ES bulk。
+
+        正常首次消费传 ``delete_existing=False``，省掉逐事件 delete_by_query；
+        仅在重试或重切分时开启清理，避免陈旧 Chunk 残留。
+        """
+        if not items:
+            return
+        pending_specs: list[tuple[str, HistoryIndexItem, EventChunk | None, str, str]] = []
+        event_ids_to_delete: list[str] = []
+        for item in items:
+            event = item.event
+            if event.sequence is None:
+                raise EventIndexerError(
+                    f"事件 {event.id} 尚未写入 EventStore（sequence 为 None），拒绝索引"
+                )
+            content = extract_event_content(event)
+            if not content:
+                continue
+            event_type = event.event_type.value
+            if event_type == "context_compacted":
+                if delete_existing:
+                    event_ids_to_delete.append(str(event.id))
+                pending_specs.append((f"summary:{event.id}", item, None, "summary", content))
+                continue
+            if event_type not in {"user_message", "model_response", "tool_result", "tool_error"}:
+                continue
+            if delete_existing:
+                event_ids_to_delete.append(str(event.id))
+            if item.chunks:
+                for chunk in item.chunks:
+                    pending_specs.append(
+                        (f"chunk:{chunk.chunk_id}", item, chunk, "chunk", chunk.content)
+                    )
+            else:
+                pending_specs.append((f"event:{event.id}", item, None, "event", content))
+
+        if not pending_specs:
+            return
+
+        if event_ids_to_delete:
+            try:
+                await self._es.delete_by_query(
+                    index=self._index,
+                    body={"query": {"terms": {"event_id": event_ids_to_delete}}},
+                    conflicts="proceed",
+                    refresh=False,
+                )
+            except Exception as exc:
+                raise EventIndexerError(f"历史检索批量旧文档清理失败：{exc}") from exc
+
+        texts = [spec[4] for spec in pending_specs]
+        vectors = await self._embed(texts, pending_specs[0][1].event)
+        documents: list[tuple[str, dict[str, Any]]] = []
+        for (doc_id, item, spec_chunk, doc_type, content), vector in zip(
+            pending_specs, vectors, strict=True
+        ):
+            if doc_type == "chunk" and spec_chunk is not None:
+                doc = self._chunk_doc(
+                    item.event,
+                    spec_chunk,
+                    vector,
+                    prev_event_id=item.prev_event_id,
+                    next_event_id=item.next_event_id,
+                )
+            elif doc_type == "event":
+                doc = self._base_doc(item.event, "event", content, vector)
+                doc["prev_event_id"] = str(item.prev_event_id) if item.prev_event_id else None
+                doc["next_event_id"] = str(item.next_event_id) if item.next_event_id else None
+            else:
+                doc = self._base_doc(item.event, "summary", content, vector)
+            documents.append((doc_id, doc))
+
+        await self._write_many(documents)
 
     async def _delete_event_docs(self, event_id: uuid.UUID) -> None:
         """清理该事件的既有投影（event / chunk / summary 三类共用 event_id 字段）。"""

@@ -174,6 +174,12 @@ class AppConfig:
     history_es_index_name: str = _DEFAULT_HISTORY_ES_INDEX_NAME
     history_es_write_index_name: str = _DEFAULT_HISTORY_ES_WRITE_INDEX_NAME
     history_search_max_tokens: int = _DEFAULT_HISTORY_SEARCH_MAX_TOKENS
+    # 事件索引管线吞吐控制：并发消费 + 微批聚合 Embedding / ES Bulk；
+    # legacy_event_index_enabled 默认关闭，避免与历史 Chunk 索引重复调 Embedding。
+    event_index_concurrency: int = 16
+    event_index_batch_size: int = 16
+    event_index_batch_flush_ms: int = 100
+    legacy_event_index_enabled: bool = False
     compressor_model: str = _DEFAULT_COMPRESSOR_MODEL
     # 附件随任务消息内联传递：以下三项是可变设置（attachment.*）的「文件层默认值」，
     # 数据库中没有对应行时作为有效默认；Catalog 仍是不可越过的上界。
@@ -389,6 +395,30 @@ class AppConfig:
                 _DEFAULT_CHUNK_MAX_TOKENS,
                 minimum=1,
                 maximum=1_000_000,
+            ),
+            event_index_concurrency=_read_int(
+                source,
+                "AGENTOS_EVENT_INDEX_CONCURRENCY",
+                16,
+                minimum=1,
+                maximum=256,
+            ),
+            event_index_batch_size=_read_int(
+                source,
+                "AGENTOS_EVENT_INDEX_BATCH_SIZE",
+                16,
+                minimum=1,
+                maximum=128,
+            ),
+            event_index_batch_flush_ms=_read_int(
+                source,
+                "AGENTOS_EVENT_INDEX_BATCH_FLUSH_MS",
+                100,
+                minimum=10,
+                maximum=5000,
+            ),
+            legacy_event_index_enabled=_read_bool(
+                source, "AGENTOS_LEGACY_EVENT_INDEX_ENABLED", False
             ),
             compressor_model=source.get("AGENTOS_COMPRESSOR_MODEL", _DEFAULT_COMPRESSOR_MODEL),
             attachment_max_bytes=_read_int(
