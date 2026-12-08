@@ -220,6 +220,7 @@ class PostgresAdminQueryRepository:
         *,
         tenant_id: str,
         session_id: uuid.UUID | None = None,
+        task_id: uuid.UUID | None = None,
         event_type: str | None = None,
         since: datetime | None = None,
         until: datetime | None = None,
@@ -237,6 +238,7 @@ class PostgresAdminQueryRepository:
             q,
             limit,
             offset,
+            task_id,
         )
         items = [
             AdminEventSummary(

@@ -35,7 +35,7 @@ from agentos.domain.admin_view import (
     EventUsageFacts,
 )
 from agentos.interface.platform_auth import require_platform_principal, require_platform_tenant
-from agentos.interface.routes.usage import UsageSummaryResponse
+from agentos.interface.routes.usage import QuotaResponse, UsageSummaryResponse
 from agentos.security.ports import Principal
 
 router = APIRouter(prefix="/v1/admin", tags=["平台管理"])
@@ -584,6 +584,7 @@ async def list_events(
     tenant: PlatformTenantDep,
     request: Request,
     session_id: Annotated[uuid.UUID | None, Query(description="按 Session 过滤")] = None,
+    task_id: Annotated[uuid.UUID | None, Query(description="按 Task 精确追踪调用链路")] = None,
     type: Annotated[str | None, Query(description="按事件类型过滤")] = None,
     since: Annotated[datetime | None, Query(description="起始时间（ISO 8601，含边界）")] = None,
     until: Annotated[datetime | None, Query(description="结束时间（ISO 8601，含边界）")] = None,
@@ -596,6 +597,7 @@ async def list_events(
         page: AdminPageView[AdminEventSummary] = await uow.admin_queries.list_events(
             tenant_id=tenant,
             session_id=session_id,
+            task_id=task_id,
             event_type=type,
             since=since,
             until=until,
@@ -768,3 +770,396 @@ async def admin_usage_summary(
         model_limit=model_limit,
     )
     return UsageSummaryResponse.from_domain(summary)
+
+
+# ---------------------------------------------------------------------------
+# 商业监控增强：执行健康 / 计费排行 / 趋势序列 / 租户配额 / 告警评估
+# ---------------------------------------------------------------------------
+
+
+class _ExecutionToolStatItem(BaseModel):
+    tool_name: str
+    total_calls: int
+    succeeded_calls: int
+    failed_calls: int
+    timed_out_calls: int
+    unknown_calls: int
+    retry_count: int
+    failure_rate: float
+    avg_duration_ms: float
+
+
+class _OutboxFailureItem(BaseModel):
+    topic: str
+    failure_reason: str
+    failed_count: int
+    last_failed_at: str | None = None
+
+
+class _WorkerHealthItem(BaseModel):
+    worker_id: str
+    active_tasks: int
+    active_executions: int
+    last_seen_at: str | None = None
+
+
+class _ExecutionHealthResponse(BaseModel):
+    window_hours: int
+    total_executions: int
+    total_retries: int
+    avg_duration_ms: float
+    p95_duration_ms: float
+    by_status: dict[str, int]
+    tools: list[_ExecutionToolStatItem]
+    outbox_failures: list[_OutboxFailureItem]
+    active_workers: list[_WorkerHealthItem]
+
+
+class _TenantBillingItem(BaseModel):
+    tenant_id: str
+    input_tokens: int
+    output_tokens: int
+    total_tokens: int
+    tool_calls: int
+    cost_micro_usd: int
+    cost_usd: float
+    unresolved_cost_records: int
+    task_total: int
+    task_completed: int
+    task_failed: int
+    task_success_rate: float
+
+
+class _TenantBillingResponse(BaseModel):
+    window_days: int
+    items: list[_TenantBillingItem]
+
+
+class _TimeseriesBucket(BaseModel):
+    bucket: str
+    total_tokens: int
+    cost_micro_usd: int
+    cost_usd: float
+    tool_calls: int
+    task_total: int
+    task_failed: int
+
+
+class _TimeseriesResponse(BaseModel):
+    granularity: str
+    window_hours: int
+    buckets: list[_TimeseriesBucket]
+
+
+class _AlertItem(BaseModel):
+    severity: str = Field(..., description="告警级别：critical / warning / info")
+    code: str = Field(..., description="告警规则编码")
+    title: str = Field(..., description="告警标题")
+    detail: str = Field(..., description="告警说明")
+    metric_value: float = Field(..., description="当前观测值")
+    threshold: float = Field(..., description="触发阈值")
+
+
+class _AlertsResponse(BaseModel):
+    status: str = Field(..., description="总体状态：healthy / warning / critical")
+    checked_at: str
+    alerts: list[_AlertItem]
+
+
+class _WebhookTestRequest(BaseModel):
+    webhook_url: str = Field(
+        ..., min_length=8, max_length=1024, description="钉钉/飞书/企微 Webhook URL"
+    )
+    channel_name: str = Field("AgentOS 告警通道", max_length=80, description="通道备注名")
+
+
+class _WebhookTestResponse(BaseModel):
+    ok: bool
+    status_code: int
+    message: str
+
+
+@router.get(
+    "/execution-health",
+    summary="执行健康与重试细分指标",
+    description=(
+        "平台管理员专用（纯只读）。返回窗口内 Durable Execution 状态分布、总重试次数、"
+        "平均/P95 耗时、工具失败率排行、Outbox 失败终态原因聚合及当前活跃 Worker 负载。"
+    ),
+    response_model=_ExecutionHealthResponse,
+)
+async def execution_health(
+    principal: PlatformPrincipalDep,
+    hours: Annotated[int, Query(ge=1, le=720, description="统计窗口（小时）")] = 24,
+) -> _ExecutionHealthResponse:
+    from agentos.infrastructure.postgres.admin_analytics_repository import (
+        PostgresAdminAnalyticsRepository,
+    )
+
+    data = await PostgresAdminAnalyticsRepository().get_execution_health(hours=hours)
+    return _ExecutionHealthResponse(**data)
+
+
+@router.get(
+    "/billing/tenants",
+    summary="跨租户商业用量与费用排行",
+    description=(
+        "平台管理员专用（纯只读）。跨租户汇总窗口内 Token、权威费用、工具调用与任务成功率。"
+    ),
+    response_model=_TenantBillingResponse,
+)
+async def billing_tenants(
+    principal: PlatformPrincipalDep,
+    days: Annotated[int, Query(ge=1, le=365, description="统计窗口（天）")] = 7,
+    limit: Annotated[int, Query(ge=1, le=_LIMIT_MAX, description="返回最大租户数")] = 50,
+) -> _TenantBillingResponse:
+    from agentos.infrastructure.postgres.admin_analytics_repository import (
+        PostgresAdminAnalyticsRepository,
+    )
+
+    items = await PostgresAdminAnalyticsRepository().get_tenant_billing_ranking(
+        days=days, limit=limit
+    )
+    return _TenantBillingResponse(
+        window_days=days,
+        items=[_TenantBillingItem(**item) for item in items],
+    )
+
+
+@router.get(
+    "/metrics-timeseries",
+    summary="监控趋势时间序列",
+    description="平台管理员专用（纯只读）。按小时或天分桶返回 Token、费用、任务量与失败趋势。",
+    response_model=_TimeseriesResponse,
+)
+async def metrics_timeseries(
+    principal: PlatformPrincipalDep,
+    granularity: Annotated[str, Query(description="时间粒度：hour 或 day")] = "hour",
+    hours: Annotated[int, Query(ge=1, le=2160, description="统计窗口（小时）")] = 24,
+) -> _TimeseriesResponse:
+    from agentos.infrastructure.postgres.admin_analytics_repository import (
+        PostgresAdminAnalyticsRepository,
+    )
+
+    if granularity not in ("hour", "day"):
+        raise HTTPException(status_code=400, detail="granularity 仅支持 hour 或 day")
+    buckets = await PostgresAdminAnalyticsRepository().get_metrics_timeseries(
+        granularity=granularity, hours=hours
+    )
+    return _TimeseriesResponse(
+        granularity=granularity,
+        window_hours=hours,
+        buckets=[_TimeseriesBucket(**item) for item in buckets],
+    )
+
+
+@router.get(
+    "/quota",
+    summary="租户配额水位（管理面）",
+    description="平台管理员专用，需 X-AgentOS-Tenant 指定目标租户。返回配额上限、已用与剩余。",
+    response_model=QuotaResponse,
+)
+async def admin_tenant_quota(
+    principal: PlatformPrincipalDep,
+    tenant: PlatformTenantDep,
+    request: Request,
+    window_hours: Annotated[int, Query(ge=1, le=24, description="用量统计窗口（小时）")] = 1,
+) -> QuotaResponse:
+    quota_service = getattr(request.app.state.container, "quota_service", None)
+    if quota_service is None:
+        raise HTTPException(status_code=503, detail="配额服务尚未就绪，请稍后重试")
+    overview = await quota_service.get_quota_overview(tenant_id=tenant, window_hours=window_hours)
+    return QuotaResponse(
+        tenant_id=overview.tenant_id,
+        window_hours=overview.window_hours,
+        token_used=overview.token_used,
+        token_limit=overview.token_limit,
+        token_remaining=overview.token_remaining,
+        tool_calls_used=overview.tool_calls_used,
+        tool_calls_limit=overview.tool_calls_limit,
+        tool_calls_remaining=overview.tool_calls_remaining,
+        inflight_tasks=overview.inflight_tasks,
+        inflight_tasks_limit=overview.inflight_tasks_limit,
+        inflight_tasks_remaining=overview.inflight_tasks_remaining,
+        exceeded=overview.exceeded,
+        exceeded_reason=overview.exceeded_reason,
+        checked_at=overview.checked_at,
+    )
+
+
+@router.get(
+    "/alerts",
+    summary="平台实时健康告警评估",
+    description=(
+        "平台管理员专用（纯只读）。基于 Outbox 失败、费用未对账、执行超时/UNKNOWN 与任务失败率"
+        "评估当前告警。"
+    ),
+    response_model=_AlertsResponse,
+)
+async def evaluate_alerts(
+    principal: PlatformPrincipalDep,
+) -> _AlertsResponse:
+    from datetime import UTC
+
+    from agentos.infrastructure.postgres.admin_analytics_repository import (
+        PostgresAdminAnalyticsRepository,
+    )
+    from agentos.interface.routes.metrics import _collect_business_rows
+
+    rows = await _collect_business_rows()
+    summary = _empty_summary()
+    if rows is not None:
+        for row in rows:
+            _accumulate(summary, str(row["metric"]), row.get("label") or "", int(row["value"]))
+
+    health = await PostgresAdminAnalyticsRepository().get_execution_health(hours=24)
+    alerts: list[_AlertItem] = []
+
+    if summary.outbox_failed > 0:
+        alerts.append(
+            _AlertItem(
+                severity="critical",
+                code="OUTBOX_DLQ_NON_EMPTY",
+                title="Outbox 存在失败终态消息",
+                detail=(
+                    f"当前有 {summary.outbox_failed} 条消息进入数据库 DLQ，"
+                    "请排查下游队列或消费端异常。"
+                ),
+                metric_value=float(summary.outbox_failed),
+                threshold=0.0,
+            )
+        )
+    if summary.outbox_pending > 100:
+        alerts.append(
+            _AlertItem(
+                severity="warning",
+                code="OUTBOX_BACKLOG_HIGH",
+                title="Outbox 待投递消息积压偏高",
+                detail=(
+                    f"当前待投递 {summary.outbox_pending} 条，"
+                    "建议检查 Outbox 中继进程与 RabbitMQ 连接。"
+                ),
+                metric_value=float(summary.outbox_pending),
+                threshold=100.0,
+            )
+        )
+    if summary.cost_unresolved_total > 0:
+        alerts.append(
+            _AlertItem(
+                severity="warning",
+                code="COST_UNRESOLVED_PRESENT",
+                title="存在未确认权威费用的模型调用",
+                detail=(
+                    f"累计 {summary.cost_unresolved_total} 笔调用未能从 New API 对账取回权威费用，"
+                    "请检查计费对账任务。"
+                ),
+                metric_value=float(summary.cost_unresolved_total),
+                threshold=0.0,
+            )
+        )
+
+    exec_by_status: dict[str, int] = health.get("by_status", {})
+    unknown_execs = int(exec_by_status.get("unknown", 0))
+    timed_out_execs = int(exec_by_status.get("timed_out", 0))
+    if unknown_execs > 0:
+        alerts.append(
+            _AlertItem(
+                severity="critical",
+                code="EXECUTION_UNKNOWN_STATUS",
+                title="近 24h 出现结果未知（UNKNOWN）长任务",
+                detail=(
+                    f"共 {unknown_execs} 次工具执行副作用不确定，"
+                    "请关注对应工具健康状态与租约续租情况。"
+                ),
+                metric_value=float(unknown_execs),
+                threshold=0.0,
+            )
+        )
+    if timed_out_execs > 0:
+        alerts.append(
+            _AlertItem(
+                severity="warning",
+                code="EXECUTION_TIMEOUT_DETECTED",
+                title="近 24h 存在工具执行超时",
+                detail=(
+                    f"共 {timed_out_execs} 次工具执行触发超时保护，"
+                    "可在下方工具失败率排行中定位慢工具。"
+                ),
+                metric_value=float(timed_out_execs),
+                threshold=0.0,
+            )
+        )
+
+    total_tasks = sum(summary.tasks_by_status.values())
+    failed_tasks = int(summary.tasks_by_status.get("failed", 0))
+    if total_tasks >= 10:
+        fail_rate = round((failed_tasks / total_tasks) * 100.0, 2)
+        if fail_rate >= 10.0:
+            alerts.append(
+                _AlertItem(
+                    severity="warning",
+                    code="TASK_FAILURE_RATE_HIGH",
+                    title="全局任务失败率偏高",
+                    detail=(
+                        f"当前任务失败率为 {fail_rate}%"
+                        f"（失败 {failed_tasks} / 总计 {total_tasks}）。"
+                    ),
+                    metric_value=fail_rate,
+                    threshold=10.0,
+                )
+            )
+
+    overall = "healthy"
+    if any(a.severity == "critical" for a in alerts):
+        overall = "critical"
+    elif any(a.severity == "warning" for a in alerts):
+        overall = "warning"
+
+    return _AlertsResponse(
+        status=overall,
+        checked_at=datetime.now(UTC).isoformat(),
+        alerts=alerts,
+    )
+
+
+@router.post(
+    "/alerts/test-webhook",
+    summary="测试告警 Webhook 连通性",
+    description="平台管理员专用。向配置的钉钉/飞书/企微 Webhook 发送一条连通性测试消息。",
+    response_model=_WebhookTestResponse,
+)
+async def test_alert_webhook(
+    principal: PlatformPrincipalDep,
+    body: _WebhookTestRequest,
+) -> _WebhookTestResponse:
+    import httpx
+
+    url = body.webhook_url.strip()
+    if not url.startswith(("http://", "https://")):
+        raise HTTPException(status_code=400, detail="Webhook URL 必须以 http:// 或 https:// 开头")
+
+    content_text = (
+        f"[AgentOS 告警测试] 通道「{body.channel_name}」连通性校验成功，"
+        f"操作人：{principal.user_id}。"
+    )
+    payload = {
+        "msg_type": "text",
+        "msgtype": "text",
+        "content": {"text": content_text},
+        "text": {"content": content_text},
+    }
+    try:
+        async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
+            resp = await client.post(url, json=payload)
+        ok = 200 <= resp.status_code < 300
+        return _WebhookTestResponse(
+            ok=ok,
+            status_code=resp.status_code,
+            message="Webhook 测试消息已送达" if ok else f"远端返回 HTTP {resp.status_code}",
+        )
+    except httpx.HTTPError as exc:
+        return _WebhookTestResponse(
+            ok=False,
+            status_code=0,
+            message=f"Webhook 发送失败：{exc}",
+        )

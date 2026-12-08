@@ -1,7 +1,8 @@
 -- 平台管理：分页查询指定租户的事件（agent_events 按月分区表），按 occurred_at 降序
 -- 参数：$1=tenant_id, $2=session_id（NULL=不过滤）, $3=event_type（NULL=不过滤）,
 --       $4=since（NULL=不过滤，含边界）, $5=until（NULL=不过滤，含边界）,
---       $6=q（NULL=不过滤；对 payload 文本做 ILIKE 模糊匹配）, $7=limit, $8=offset
+--       $6=q（NULL=不过滤；对 payload 文本做 ILIKE 模糊匹配）, $7=limit, $8=offset,
+--       $9=task_id（NULL=不过滤；按任务精确追踪整条调用链路）
 --
 -- 列表需要回答三件事，因此除了 payload 预览还提取三类结构化信息：
 --   1. 这条事件属于哪个请求、该请求最终成功还是失败 → LEFT JOIN tasks 取状态；
@@ -85,5 +86,6 @@ WHERE e.tenant_id = $1
   AND ($4::timestamptz IS NULL OR e.occurred_at >= $4)
   AND ($5::timestamptz IS NULL OR e.occurred_at <= $5)
   AND ($6::text IS NULL OR e.payload::text ILIKE '%' || $6 || '%')
+  AND ($9::uuid IS NULL OR e.task_id = $9)
 ORDER BY e.occurred_at DESC, e.sequence DESC
 LIMIT $7 OFFSET $8;
