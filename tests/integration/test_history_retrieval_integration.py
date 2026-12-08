@@ -32,6 +32,8 @@ from agentos.infrastructure.elasticsearch.history_chunk_searcher import (
 )
 from agentos.infrastructure.postgres.tenant_context import tenant_scope
 from agentos.infrastructure.postgres.unit_of_work import PostgresUnitOfWork
+from agentos.worker.event_index_handler import EventIndexHandler
+from agentos.worker.event_index_message import EventIndexMessage
 
 _EMBEDDING_DIMS = 8
 _TENANT = "tenant-hist"
@@ -581,3 +583,84 @@ async def test_chunker_version_change_replaces_old_chunks(postgres_pool: asyncpg
 
     assert {row.chunker_version for row in rows} == {second[0].chunker_version}
     assert [row.chunk_id for row in rows] == [chunk.chunk_id for chunk in second]
+
+
+@pytest.mark.asyncio
+async def test_batch_indexing_skips_legacy_and_pg_tail_fallback_eliminates_lag(
+    postgres_pool: asyncpg.Pool,
+    es_env: tuple[Any, str, str],
+) -> None:
+    """验证微批索引跳过旧双写，且 ES 未追平时 history.search 靠 PG 尾部兜底立即可查。"""
+    client, write_index, alias = es_env
+    session = await _seed_session(postgres_pool, _TENANT)
+    uow = PostgresUnitOfWork(postgres_pool)
+
+    # 1. 先写两条事件，通过 handle_batch（legacy_index_enabled=False）批量索引到 ES。
+    e1 = _event(session, 1, EventType.USER_MESSAGE, {"content": "第一轮讨论端口配置"})
+    e2 = _event(
+        session,
+        2,
+        EventType.TOOL_RESULT,
+        {"tool_name": "ops.read", "output": "历史端口 7001 已确认"},
+    )
+    with tenant_scope(_TENANT):
+        async with uow as active:
+            p1 = await active.events.append(e1)
+            p2 = await active.events.append(e2)
+            await active.commit()
+
+    chunk_indexer = HistoryChunkIndexer(
+        es_client=client,
+        embedding_port=_FixedEmbedding(),  # type: ignore[arg-type]
+        write_index=write_index,
+        embedding_dims=_EMBEDDING_DIMS,
+        content_analyzer="ik_max_word",
+    )
+    await chunk_indexer.ensure_index(read_alias=alias, write_index=write_index)
+
+    legacy = _RecordingEventIndexer()
+    handler = EventIndexHandler(
+        uow_factory=lambda: PostgresUnitOfWork(postgres_pool),
+        indexer=legacy,  # type: ignore[arg-type]
+        chunking=ChunkingConfig(),
+        history_indexer=chunk_indexer,
+        legacy_index_enabled=False,
+    )
+    succeeded, failed = await handler.handle_batch(
+        [
+            EventIndexMessage(event_id=p1.id, tenant_id=_TENANT, created_at=None),
+            EventIndexMessage(event_id=p2.id, tenant_id=_TENANT, created_at=None),
+        ]
+    )
+    assert succeeded == [0, 1]
+    assert failed == {}
+    assert legacy.events == []
+    await client.indices.refresh(index=write_index)
+
+    # 2. 新写第 3 条事件到 PG，但刻意不推给 ES（模拟 60 路高并发下索引队列排队中）。
+    e3 = _event(
+        session,
+        3,
+        EventType.TOOL_RESULT,
+        {"tool_name": "document.read_text", "output": "新附件编号 DOC-88421 金额 9980 元"},
+    )
+    with tenant_scope(_TENANT):
+        async with uow as active:
+            p3 = await active.events.append(e3)
+            await active.commit()
+
+    searcher = ElasticsearchHistoryChunkSearcher(
+        es_client=client,
+        embedding_port=_FixedEmbedding(),  # type: ignore[arg-type]
+        index_name=alias,
+        uow_factory=lambda: PostgresUnitOfWork(postgres_pool),
+        tail_fallback_limit=40,
+    )
+    hits = await searcher.search(
+        query="DOC-88421",
+        session_id=session.id,
+        tenant_id=_TENANT,
+        max_sequence=100,
+        top_k=5,
+    )
+    assert any(h.event_id == p3.id and "DOC-88421" in h.content for h in hits)

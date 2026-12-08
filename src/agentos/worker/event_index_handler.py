@@ -44,7 +44,7 @@ class EventIndexHandler:
         *,
         chunking: ChunkingConfig | None = None,
         history_indexer: HistoryChunkIndexer | None = None,
-        legacy_index_enabled: bool = False,
+        legacy_index_enabled: bool = True,
     ) -> None:
         self._uow_factory = uow_factory
         self._indexer = indexer

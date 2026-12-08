@@ -309,3 +309,48 @@ async def test_event_indexer_batch_writes_content_only_when_embedding_is_unavail
 
     with pytest.raises(EventIndexerError, match="维度不匹配"):
         await indexer.index(_event())
+
+
+@pytest.mark.asyncio
+async def test_event_index_consumer_dispatch_batch_isolates_failures() -> None:
+    """微批派发：单条永久错误进 DLQ，同批其余消息照常合并处理并 ACK。"""
+
+    class _BatchHandler:
+        def __init__(self) -> None:
+            self.batches: list[list[EventIndexMessage]] = []
+
+        async def handle(self, message: EventIndexMessage) -> None:
+            self.batches.append([message])
+
+        async def handle_batch(
+            self,
+            messages: list[EventIndexMessage],
+            *,
+            delete_existing: bool = False,
+        ) -> tuple[list[int], dict[int, Exception]]:
+            del delete_existing
+            self.batches.append(messages)
+            # 模拟第 0 条永久失败，第 1 条成功。
+            return [1], {0: EventIndexPermanentError("missing")}
+
+    e1 = _event(sequence=1)
+    e2 = _event(sequence=2)
+    m1 = _Message(EventIndexMessage.from_event(e1).to_bytes())
+    m2 = _Message(EventIndexMessage.from_event(e2).to_bytes())
+    handler = _BatchHandler()
+    consumer = EventIndexConsumer(
+        url="amqp://test",
+        handler=handler,  # type: ignore[arg-type]
+        concurrency=4,
+        batch_size=8,
+        batch_flush_ms=50,
+    )
+
+    await consumer._dispatch_batch([m1, m2], _Exchange(), _AioPika)
+
+    assert len(handler.batches) == 1
+    assert len(handler.batches[0]) == 2
+    assert m1.acked is False
+    assert m1.nacked == [False]
+    assert m2.acked is True
+    assert m2.nacked == []

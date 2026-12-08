@@ -271,7 +271,10 @@ class EventIndexConsumer:
 
         try:
             delete_existing = self._retry_count(message) > 0
-            await self._handler.handle(index_message, delete_existing=delete_existing)
+            if delete_existing and isinstance(self._handler, EventIndexHandler):
+                await self._handler.handle(index_message, delete_existing=True)
+            else:
+                await self._handler.handle(index_message)
         except asyncio.CancelledError:
             await message.nack(requeue=True)
             raise
