@@ -30,6 +30,7 @@ from typing import Any
 import httpx
 
 from agentos.application.ports.tool_executor import ToolExecutorError
+from agentos.domain.trace_context import TRACE_ID_HEADER, current_trace_id
 
 LOGGER = logging.getLogger(__name__)
 
@@ -51,6 +52,13 @@ def endpoint_url(endpoint: str) -> str:
     return value
 
 
+async def _attach_trace_id_hook(request: httpx.Request) -> None:
+    """按次动态附加当前协程的 X-Trace-Id，不污染连接池复用键。"""
+    trace_id = current_trace_id()
+    if trace_id and TRACE_ID_HEADER not in request.headers:
+        request.headers[TRACE_ID_HEADER] = trace_id
+
+
 @asynccontextmanager
 async def open_http_client(
     headers: dict[str, str] | None,
@@ -67,11 +75,15 @@ async def open_http_client(
         client = factory()
         if headers:
             client.headers.update(headers)
+        existing_hooks = list(client.event_hooks.get("request", []))
+        if _attach_trace_id_hook not in existing_hooks:
+            client.event_hooks["request"] = [*existing_hooks, _attach_trace_id_hook]
     elif headers:
         client = httpx.AsyncClient(
             headers=headers,
             timeout=httpx.Timeout(_DEFAULT_HTTP_TIMEOUT, read=_DEFAULT_READ_TIMEOUT),
             follow_redirects=False,
+            event_hooks={"request": [_attach_trace_id_hook]},
         )
     else:
         yield None
@@ -115,9 +127,7 @@ class _PooledSession:
         return not self._dead and self._session is not None
 
     def start(self) -> None:
-        self._owner = asyncio.create_task(
-            self._serve(), name=f"mcp-session:{self._url}"
-        )
+        self._owner = asyncio.create_task(self._serve(), name=f"mcp-session:{self._url}")
 
     @asynccontextmanager
     async def _open_session(self) -> AsyncIterator[Any]:
@@ -136,9 +146,7 @@ class _PooledSession:
                 _,
             ):
                 async with ClientSession(read_stream, write_stream) as session:
-                    await asyncio.wait_for(
-                        session.initialize(), timeout=self._startup_timeout
-                    )
+                    await asyncio.wait_for(session.initialize(), timeout=self._startup_timeout)
                     yield session
 
     async def _serve(self) -> None:
@@ -243,9 +251,7 @@ class McpConnectionPool:
         finally:
             pooled.end_use()
 
-    async def _get_or_create(
-        self, url: str, headers: dict[str, str] | None
-    ) -> _PooledSession:
+    async def _get_or_create(self, url: str, headers: dict[str, str] | None) -> _PooledSession:
         if self._closed:
             raise ToolExecutorError("MCP 连接池已关闭")
         await self._evict_idle()
@@ -293,6 +299,4 @@ class McpConnectionPool:
             sessions = list(self._sessions.values())
             self._sessions.clear()
         if sessions:
-            await asyncio.gather(
-                *(session.close() for session in sessions), return_exceptions=True
-            )
+            await asyncio.gather(*(session.close() for session in sessions), return_exceptions=True)

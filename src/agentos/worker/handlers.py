@@ -114,19 +114,19 @@ class TaskHandler:
         整个处理过程包裹在消息租户的数据库作用域内：后续所有 UoW 事务
         自动注入 app.tenant_id（RLS 行级安全），续租等子任务继承该上下文。
         """
+        from agentos.domain.trace_context import trace_scope
         from agentos.infrastructure.postgres.tenant_context import tenant_scope
 
         action = message.action
-        LOGGER.info(
-            "TaskHandler 收到消息",
-            extra={
-                "action": action,
-                "task_id": message.task_id,
-                "tenant_id": message.tenant_id,
-            },
-        )
-
-        with tenant_scope(message.tenant_id):
+        with trace_scope(message.trace_id or message.message_id), tenant_scope(message.tenant_id):
+            LOGGER.info(
+                "TaskHandler 收到消息",
+                extra={
+                    "action": action,
+                    "task_id": message.task_id,
+                    "tenant_id": message.tenant_id,
+                },
+            )
             if action == TaskAction.EXECUTE_TASK:
                 await self._handle_execute(message)
             elif action == TaskAction.CANCEL_TASK:

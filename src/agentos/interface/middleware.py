@@ -19,6 +19,11 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
 
+from agentos.domain.trace_context import (
+    TRACE_ID_HEADER,
+    extract_trace_id,
+    trace_scope,
+)
 from agentos.security.auth_context import AuthContext, build_auth_context, extract_bearer_token
 from agentos.security.ports import AuthenticationError, AuthorizationError, TokenVerifier
 
@@ -26,18 +31,22 @@ LOGGER = logging.getLogger(__name__)
 
 
 class RequestIdMiddleware(BaseHTTPMiddleware):
-    """为每个请求注入唯一 request_id，并将其写入响应头。
+    """为每个请求注入唯一 request_id 与 trace_id，并将其写入响应头。
 
-    request_id 写入 request.state，供错误处理器和日志使用；
-    同时通过 X-Request-Id 响应头返回给调用方，便于问题追踪。
+    request_id / trace_id 写入 request.state，同时把 trace_id 绑定到当前协程的
+    contextvars 作用域，供日志、Outbox 消息和下游请求自动透传。
     """
 
     async def dispatch(self, request: Request, call_next: object) -> Response:
         # 优先使用调用方传入的 X-Request-Id，不存在时自动生成
         request_id = request.headers.get("X-Request-Id") or str(uuid.uuid4())
+        trace_id = extract_trace_id(request.headers) or request_id
         request.state.request_id = request_id
-        response: Response = await call_next(request)  # type: ignore[operator]
+        request.state.trace_id = trace_id
+        with trace_scope(trace_id):
+            response: Response = await call_next(request)  # type: ignore[operator]
         response.headers["X-Request-Id"] = request_id
+        response.headers[TRACE_ID_HEADER] = trace_id
         return response
 
 
@@ -76,7 +85,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
         # 公开路径直接放行，不写入 auth 上下文
         path = request.url.path
         if any(path.startswith(prefix) for prefix in self._skip_prefixes):
-            return await call_next(request)  # type: ignore[operator,return-value]
+            return await call_next(request)  # type: ignore[operator,no-any-return]
 
         # 提取并验证 Bearer Token
         try:
@@ -102,4 +111,4 @@ class AuthMiddleware(BaseHTTPMiddleware):
             )
 
         request.state.auth = auth_ctx
-        return await call_next(request)  # type: ignore[operator,return-value]
+        return await call_next(request)  # type: ignore[operator,no-any-return]

@@ -59,13 +59,14 @@ class EventIndexHandler:
         self, message: EventIndexMessage
     ) -> tuple[AgentEvent, list[EventChunk], uuid.UUID | None, uuid.UUID | None]:
         """在租户 RLS 作用域内重载事件、持久化 Chunk 并读取导航指针。"""
+        from agentos.domain.trace_context import trace_scope
         from agentos.infrastructure.postgres.tenant_context import tenant_scope
 
         uow = self._uow_factory()
         chunks: list[EventChunk] = []
         prev_event_id: uuid.UUID | None = None
         next_event_id: uuid.UUID | None = None
-        with tenant_scope(message.tenant_id):
+        with trace_scope(message.trace_id), tenant_scope(message.tenant_id):
             async with uow as active_uow:
                 event = await active_uow.events.get_by_id(
                     message.event_id,
@@ -114,27 +115,30 @@ class EventIndexHandler:
         delete_existing: bool = False,
     ) -> None:
         """处理单条消息；返回成功后消费者才允许 ACK。"""
-        event, chunks, prev_event_id, next_event_id = await self._prepare_one(message)
+        from agentos.domain.trace_context import trace_scope
 
-        if self._history_indexer is None or self._legacy_index_enabled:
-            await self._indexer.index(event)
-        if self._history_indexer is not None:
-            await self._history_indexer.index_event(
-                event,
-                chunks=chunks or None,
-                prev_event_id=prev_event_id,
-                next_event_id=next_event_id,
-                delete_existing=delete_existing,
+        with trace_scope(message.trace_id):
+            event, chunks, prev_event_id, next_event_id = await self._prepare_one(message)
+
+            if self._history_indexer is None or self._legacy_index_enabled:
+                await self._indexer.index(event)
+            if self._history_indexer is not None:
+                await self._history_indexer.index_event(
+                    event,
+                    chunks=chunks or None,
+                    prev_event_id=prev_event_id,
+                    next_event_id=next_event_id,
+                    delete_existing=delete_existing,
+                )
+            LOGGER.debug(
+                "事件索引完成",
+                extra={
+                    "event_id": str(event.id),
+                    "session_id": str(event.session_id),
+                    "sequence": event.sequence,
+                    "chunk_count": len(chunks),
+                },
             )
-        LOGGER.debug(
-            "事件索引完成",
-            extra={
-                "event_id": str(event.id),
-                "session_id": str(event.session_id),
-                "sequence": event.sequence,
-                "chunk_count": len(chunks),
-            },
-        )
 
     async def handle_batch(
         self,

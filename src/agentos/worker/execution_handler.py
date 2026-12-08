@@ -82,9 +82,10 @@ class ExecutionHandler:
         路由（多库部署），RLS 注入 app.tenant_id。与 TaskHandler.handle
         同款包裹。
         """
+        from agentos.domain.trace_context import trace_scope
         from agentos.infrastructure.postgres.tenant_context import tenant_scope
 
-        with tenant_scope(message.tenant_id):
+        with trace_scope(message.trace_id or message.message_id), tenant_scope(message.tenant_id):
             if message.action == ExecutionAction.EXECUTE_EXECUTION:
                 await self._handle_execute(message)
             elif message.action == ExecutionAction.CANCEL_EXECUTION:

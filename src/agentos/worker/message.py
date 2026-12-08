@@ -15,6 +15,8 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
+from agentos.domain.trace_context import current_trace_id
+
 
 class TaskAction(StrEnum):
     """Task 消息动作类型。消费方对未知类型应采用 skip 策略，不得抛硬错误。"""
@@ -50,6 +52,7 @@ class TaskMessage:
     schema_version: int = 1  # 信封格式版本
     retry_policy: RetryPolicy = RetryPolicy.RETRYABLE
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    trace_id: str | None = None  # 端到端链路追踪 ID
 
     @classmethod
     def for_execute(
@@ -60,6 +63,7 @@ class TaskMessage:
         session_id: str,
         generation: int | None = None,
         attachments: list[dict[str, Any]] | None = None,
+        trace_id: str | None = None,
     ) -> TaskMessage:
         """构造执行 Task 的消息；恢复代次使用新的幂等键。
 
@@ -81,10 +85,17 @@ class TaskMessage:
             action=TaskAction.EXECUTE_TASK,
             payload=payload,
             idempotency_key=idempotency_key,
+            trace_id=trace_id if trace_id is not None else current_trace_id(),
         )
 
     @classmethod
-    def for_cancel(cls, *, tenant_id: str, task_id: str) -> TaskMessage:
+    def for_cancel(
+        cls,
+        *,
+        tenant_id: str,
+        task_id: str,
+        trace_id: str | None = None,
+    ) -> TaskMessage:
         """构造取消 Task 的消息。"""
         return cls(
             message_id=str(uuid.uuid4()),
@@ -94,6 +105,7 @@ class TaskMessage:
             payload={},
             idempotency_key=f"cancel:{task_id}",
             retry_policy=RetryPolicy.RETRYABLE,
+            trace_id=trace_id if trace_id is not None else current_trace_id(),
         )
 
     @classmethod
@@ -104,6 +116,7 @@ class TaskMessage:
         task_id: str,
         reason: str,
         generation: int | None = None,
+        trace_id: str | None = None,
     ) -> TaskMessage:
         """构造带恢复代次的恢复消息，防止旧消息重置新执行。"""
         payload: dict[str, Any] = {"reason": reason}
@@ -118,24 +131,25 @@ class TaskMessage:
             action=TaskAction.RECOVER_TASK,
             payload=payload,
             idempotency_key=idempotency_key,
+            trace_id=trace_id if trace_id is not None else current_trace_id(),
         )
 
     def to_bytes(self) -> bytes:
         """序列化为 JSON bytes，用于写入 Queue 或 Outbox。"""
-        return json.dumps(
-            {
-                "message_id": self.message_id,
-                "tenant_id": self.tenant_id,
-                "task_id": self.task_id,
-                "action": self.action,
-                "payload": self.payload,
-                "idempotency_key": self.idempotency_key,
-                "schema_version": self.schema_version,
-                "retry_policy": self.retry_policy,
-                "created_at": self.created_at.isoformat(),
-            },
-            ensure_ascii=False,
-        ).encode("utf-8")
+        body: dict[str, Any] = {
+            "message_id": self.message_id,
+            "tenant_id": self.tenant_id,
+            "task_id": self.task_id,
+            "action": self.action,
+            "payload": self.payload,
+            "idempotency_key": self.idempotency_key,
+            "schema_version": self.schema_version,
+            "retry_policy": self.retry_policy,
+            "created_at": self.created_at.isoformat(),
+        }
+        if self.trace_id:
+            body["trace_id"] = self.trace_id
+        return json.dumps(body, ensure_ascii=False).encode("utf-8")
 
     @classmethod
     def from_bytes(cls, data: bytes) -> TaskMessage:
@@ -146,6 +160,7 @@ class TaskMessage:
             raise ValueError(
                 f"TaskMessage schema_version={version} 超出当前支持的最高版本 1，请升级消费方版本"
             )
+        raw_trace_id = obj.get("trace_id")
         return cls(
             message_id=obj["message_id"],
             tenant_id=obj["tenant_id"],
@@ -156,6 +171,7 @@ class TaskMessage:
             schema_version=version,
             retry_policy=RetryPolicy(obj.get("retry_policy", RetryPolicy.RETRYABLE)),
             created_at=datetime.fromisoformat(obj["created_at"]),
+            trace_id=str(raw_trace_id) if isinstance(raw_trace_id, str) and raw_trace_id else None,
         )
 
 
@@ -185,6 +201,7 @@ class ExecutionMessage:
     schema_version: int = 1  # 信封格式版本
     retry_policy: RetryPolicy = RetryPolicy.RETRYABLE
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    trace_id: str | None = None  # 端到端链路追踪 ID
 
     @classmethod
     def for_execute(
@@ -195,6 +212,7 @@ class ExecutionMessage:
         task_id: str,
         attempt: int,
         idempotency_key: str | None = None,
+        trace_id: str | None = None,
     ) -> ExecutionMessage:
         """构造执行消息；幂等键带 attempt——恢复重排队不撞 Outbox 全局唯一键。
 
@@ -209,10 +227,18 @@ class ExecutionMessage:
             action=ExecutionAction.EXECUTE_EXECUTION,
             payload={"attempt": attempt},
             idempotency_key=idempotency_key or f"execution:execute:{execution_id}:{attempt}",
+            trace_id=trace_id if trace_id is not None else current_trace_id(),
         )
 
     @classmethod
-    def for_cancel(cls, *, tenant_id: str, execution_id: str, task_id: str) -> ExecutionMessage:
+    def for_cancel(
+        cls,
+        *,
+        tenant_id: str,
+        execution_id: str,
+        task_id: str,
+        trace_id: str | None = None,
+    ) -> ExecutionMessage:
         """构造取消消息；幂等键按执行 ID，重复投递天然收敛。"""
         return cls(
             message_id=str(uuid.uuid4()),
@@ -222,6 +248,7 @@ class ExecutionMessage:
             action=ExecutionAction.CANCEL_EXECUTION,
             payload={},
             idempotency_key=f"execution:cancel:{execution_id}",
+            trace_id=trace_id if trace_id is not None else current_trace_id(),
         )
 
     @classmethod
@@ -232,6 +259,7 @@ class ExecutionMessage:
         execution_id: str,
         task_id: str,
         attempt: int,
+        trace_id: str | None = None,
     ) -> ExecutionMessage:
         """构造完成通知消息；幂等键带 attempt——重试重投不撞 Outbox 唯一键。"""
         return cls(
@@ -242,25 +270,26 @@ class ExecutionMessage:
             action=ExecutionAction.COMPLETED,
             payload={"attempt": attempt},
             idempotency_key=f"execution:completed:{execution_id}:{attempt}",
+            trace_id=trace_id if trace_id is not None else current_trace_id(),
         )
 
     def to_bytes(self) -> bytes:
         """序列化为 JSON bytes，用于写入 Queue 或 Outbox。"""
-        return json.dumps(
-            {
-                "message_id": self.message_id,
-                "tenant_id": self.tenant_id,
-                "execution_id": self.execution_id,
-                "task_id": self.task_id,
-                "action": self.action,
-                "payload": self.payload,
-                "idempotency_key": self.idempotency_key,
-                "schema_version": self.schema_version,
-                "retry_policy": self.retry_policy,
-                "created_at": self.created_at.isoformat(),
-            },
-            ensure_ascii=False,
-        ).encode("utf-8")
+        body: dict[str, Any] = {
+            "message_id": self.message_id,
+            "tenant_id": self.tenant_id,
+            "execution_id": self.execution_id,
+            "task_id": self.task_id,
+            "action": self.action,
+            "payload": self.payload,
+            "idempotency_key": self.idempotency_key,
+            "schema_version": self.schema_version,
+            "retry_policy": self.retry_policy,
+            "created_at": self.created_at.isoformat(),
+        }
+        if self.trace_id:
+            body["trace_id"] = self.trace_id
+        return json.dumps(body, ensure_ascii=False).encode("utf-8")
 
     @classmethod
     def from_bytes(cls, data: bytes) -> ExecutionMessage:
@@ -271,6 +300,7 @@ class ExecutionMessage:
             raise ValueError(
                 f"ExecutionMessage schema_version={version} 超出支持的最高版本 1，请升级消费方版本"
             )
+        raw_trace_id = obj.get("trace_id")
         return cls(
             message_id=obj["message_id"],
             tenant_id=obj["tenant_id"],
@@ -282,4 +312,5 @@ class ExecutionMessage:
             schema_version=version,
             retry_policy=RetryPolicy(obj.get("retry_policy", RetryPolicy.RETRYABLE)),
             created_at=datetime.fromisoformat(obj["created_at"]),
+            trace_id=str(raw_trace_id) if isinstance(raw_trace_id, str) and raw_trace_id else None,
         )

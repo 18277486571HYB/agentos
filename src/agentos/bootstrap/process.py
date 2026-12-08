@@ -6,8 +6,29 @@ import asyncio
 import logging
 import signal
 from collections.abc import Callable
+from typing import Any
+
+from agentos.domain.trace_context import current_trace_id
 
 LOGGER = logging.getLogger(__name__)
+_LOG_RECORD_FACTORY_INSTALLED = False
+
+
+def _install_trace_log_record_factory() -> None:
+    """为所有新创建的日志记录默认注入 trace_id 字段，避免格式化缺键报错。"""
+    global _LOG_RECORD_FACTORY_INSTALLED
+    if _LOG_RECORD_FACTORY_INSTALLED:
+        return
+    previous_factory = logging.getLogRecordFactory()
+
+    def _record_factory(*args: Any, **kwargs: Any) -> logging.LogRecord:
+        record = previous_factory(*args, **kwargs)
+        if not hasattr(record, "trace_id"):
+            record.trace_id = current_trace_id() or "-"
+        return record
+
+    logging.setLogRecordFactory(_record_factory)
+    _LOG_RECORD_FACTORY_INSTALLED = True
 
 
 async def wait_for_shutdown(
@@ -42,10 +63,10 @@ async def wait_for_shutdown(
 
 def configure_logging(level: str) -> None:
     """在启动阶段统一配置进程日志。"""
-
+    _install_trace_log_record_factory()
     logging.basicConfig(
         level=getattr(logging, level),
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+        format="%(asctime)s %(levelname)s [trace=%(trace_id)s] %(name)s %(message)s",
     )
 
 

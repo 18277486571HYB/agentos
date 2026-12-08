@@ -51,9 +51,10 @@ class ExecutionCompletionHandler:
         是 fail-closed 的——不包作用域时查询恒为空，通知会被当成「Execution
         不存在」ACK 掉，跨 Worker 的即时恢复链路静默失效（只能等 sweeper 兜底）。
         """
+        from agentos.domain.trace_context import trace_scope
         from agentos.infrastructure.postgres.tenant_context import tenant_scope
 
-        with tenant_scope(message.tenant_id):
+        with trace_scope(message.trace_id or message.message_id), tenant_scope(message.tenant_id):
             await self._handle_in_scope(message)
 
     async def _handle_in_scope(self, message: ExecutionMessage) -> None:

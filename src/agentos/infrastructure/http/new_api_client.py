@@ -9,6 +9,8 @@ from typing import Any
 
 import httpx
 
+from agentos.domain.trace_context import TRACE_ID_HEADER, current_trace_id
+
 # New API 在每个响应上回显本次请求 ID；它同时是日志行的 request_id，
 # 供事后按请求回查权威费用（quota）。
 _REQUEST_ID_HEADER = "X-Oneapi-Request-Id"
@@ -160,11 +162,15 @@ class NewApiClient:
         return f"{self._base_url}/{path.lstrip('/')}"
 
     def _headers(self) -> dict[str, str]:
-        return {
+        headers = {
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
+        trace_id = current_trace_id()
+        if trace_id:
+            headers[TRACE_ID_HEADER] = trace_id
+        return headers
 
     @staticmethod
     def _response_error(response: httpx.Response) -> NewApiError:
