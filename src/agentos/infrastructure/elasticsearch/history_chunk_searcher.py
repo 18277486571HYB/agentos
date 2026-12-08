@@ -172,7 +172,9 @@ class ElasticsearchHistoryChunkSearcher:
             tenant_id=tenant_id,
             max_sequence=max_sequence,
         )
-        hits = await self._recall(query, query_vector, session_id, tenant_id, max_sequence)
+        hits, es_max_seq = await self._recall(
+            query, query_vector, session_id, tenant_id, max_sequence
+        )
         candidates = [c for hit in hits if (c := _hit_to_candidate(hit, hit.get("_score", 0.0)))]
 
         if self._uow_factory is not None and self._tail_fallback_limit > 0:
@@ -182,6 +184,7 @@ class ElasticsearchHistoryChunkSearcher:
                 session_id=session_id,
                 tenant_id=tenant_id,
                 max_sequence=max_sequence,
+                es_max_seq=es_max_seq,
                 seen_event_ids=seen_event_ids,
                 limit=min(top_k, 10),
             )
@@ -201,13 +204,15 @@ class ElasticsearchHistoryChunkSearcher:
         session_id: uuid.UUID,
         tenant_id: str,
         max_sequence: int,
+        es_max_seq: int | None,
         seen_event_ids: set[uuid.UUID],
         limit: int,
     ) -> list[_Candidate]:
-        """对当前 Session 最近未追平 ES 的 PG 事件做轻量关键词补召回。
+        """仅当 ES 尚未追平 PG 最新序号时，对未追平尾部事件做轻量关键词补召回。
 
-        只读最近 tail_fallback_limit 条事件（走索引区间查询，毫秒级），
-        专门消除「刚写入 PG、异步索引尚在队列排队」导致的查不到窗口。
+        已追平（PG.latest_sequence <= es_max_seq）时直接跳过 load_session_events，
+        把高并发下正常会话的 PG 正文读取开销降为 0；未追平时只拉 (es_max_seq, upper]
+        区间（受 tail_fallback_limit 兜底上限约束）。
         """
         assert self._uow_factory is not None
         from agentos.infrastructure.postgres.tenant_context import tenant_scope
@@ -219,7 +224,10 @@ class ElasticsearchHistoryChunkSearcher:
                     if latest is None:
                         return []
                     upper = min(latest, max_sequence)
-                    after_seq = max(0, upper - self._tail_fallback_limit)
+                    if es_max_seq is not None and upper <= es_max_seq:
+                        return []
+                    floor_seq = max(0, upper - self._tail_fallback_limit)
+                    after_seq = max(es_max_seq, floor_seq) if es_max_seq is not None else floor_seq
                     tail_events = await uow.events.load_session_events(
                         session_id,
                         tenant_id,
@@ -276,24 +284,38 @@ class ElasticsearchHistoryChunkSearcher:
         session_id: uuid.UUID,
         tenant_id: str,
         max_sequence: int,
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[list[dict[str, Any]], int | None]:
         filters = [
             {"term": {"session_id": str(session_id)}},
             {"term": {"tenant_id": tenant_id}},
             {"range": {"source_sequence": {"lte": max_sequence}}},
             {"terms": {"doc_type": ["chunk", "event", "summary"]}},
         ]
-        bm25_body = {
+        bm25_body: dict[str, Any] = {
             "query": {"bool": {"must": {"match": {"content": query}}, "filter": filters}},
             "size": self._recall_size,
             "_source": _SOURCE_FIELDS,
         }
+        if self._uow_factory is not None and self._tail_fallback_limit > 0:
+            # 在同一次 BM25 请求内顺带统计该 Session 在 ES 中已索引的最大 source_sequence
+            # （global+filter 不受 match 词项过滤影响，零额外网络往返）。
+            bm25_body["aggs"] = {
+                "session_scope": {
+                    "global": {},
+                    "aggs": {
+                        "in_session": {
+                            "filter": {"bool": {"filter": filters}},
+                            "aggs": {"max_seq": {"max": {"field": "source_sequence"}}},
+                        }
+                    },
+                }
+            }
         if query_vector is None:
             try:
                 response = await self._es.search(index=self._index, body=bm25_body)
             except Exception as exc:
                 raise HistorySearchError(f"历史检索 BM25 查询失败：{exc}") from exc
-            return list(response.get("hits", {}).get("hits", []))
+            return list(response.get("hits", {}).get("hits", [])), _extract_es_max_seq(response)
 
         knn_body = {
             "knn": {
@@ -322,15 +344,16 @@ class ElasticsearchHistoryChunkSearcher:
             )
         if isinstance(bm25_resp, Exception):
             LOGGER.warning("历史检索 BM25 失败，使用 KNN 结果：%s", bm25_resp)
-            return list(knn_resp.get("hits", {}).get("hits", []))
+            return list(knn_resp.get("hits", {}).get("hits", [])), None
+        es_max_seq = _extract_es_max_seq(bm25_resp)
         if isinstance(knn_resp, Exception):
             LOGGER.warning("历史检索 KNN 失败，使用 BM25 结果：%s", knn_resp)
-            return list(bm25_resp.get("hits", {}).get("hits", []))
+            return list(bm25_resp.get("hits", {}).get("hits", [])), es_max_seq
 
         bm25_hits = bm25_resp.get("hits", {}).get("hits", [])
         knn_hits = knn_resp.get("hits", {}).get("hits", [])
         fused = self._rrf_fusion(bm25_hits, knn_hits)
-        return [{**hit, "_score": score} for hit, score in fused[: self._recall_size]]
+        return [{**hit, "_score": score} for hit, score in fused[: self._recall_size]], es_max_seq
 
     def _rrf_fusion(
         self,
@@ -488,6 +511,29 @@ class ElasticsearchHistoryChunkSearcher:
             )
         except Exception:
             LOGGER.warning("历史检索重排用量落账失败", exc_info=True)
+
+
+def _extract_es_max_seq(response: dict[str, Any]) -> int | None:
+    """从 BM25 响应的 global+filter 聚合中提取当前 Session 在 ES 已索引的最大序号。"""
+    aggs = response.get("aggregations")
+    if not isinstance(aggs, dict):
+        return None
+    scope = aggs.get("session_scope")
+    if not isinstance(scope, dict):
+        return None
+    in_session = scope.get("in_session")
+    if not isinstance(in_session, dict):
+        return None
+    max_seq = in_session.get("max_seq")
+    if not isinstance(max_seq, dict):
+        return None
+    value = max_seq.get("value")
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _extract_query_terms(query: str) -> list[str]:
