@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
 from agentos.domain.setting import SettingRecord
@@ -31,6 +31,8 @@ class SettingsSnapshot:
     # 工具执行审批：none=关闭；high_only/medium_up 按风险阈值拦截。
     approval_policy: str = "none"
     approval_timeout_seconds: int = 900
+    # 默认运行策略（LoopConfig 字段覆盖）：会话未显式指定的参数自动继承此处。
+    runtime_default_policy: dict[str, Any] = field(default_factory=dict)
 
 
 @runtime_checkable

@@ -9,11 +9,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import json
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 from agentos.capability.attachment_catalog import AttachmentCatalog
+from agentos.domain.loop import LoopConfig
 from agentos.domain.ports_settings import SettingsSnapshot
 
 # 元组类型仅在注解期使用，避免与 bootstrap.config 形成运行期循环依赖。
@@ -33,6 +35,7 @@ class SettingKind(StrEnum):
     BOOL = "bool"
     STRING = "string"
     STRING_SET = "string_set"
+    JSON = "json"
 
 
 class SettingsKey(StrEnum):
@@ -49,6 +52,8 @@ class SettingsKey(StrEnum):
     # none = 关闭；high_only = HIGH/CRITICAL 停下问；medium_up = MEDIUM 及以上都问。
     APPROVAL_POLICY = "approval.policy"
     APPROVAL_TIMEOUT_SECONDS = "approval.timeout_seconds"
+    # AgentOS 默认运行策略（窗口极限、Token 预算、压缩比例、步数与工具超时等）。
+    RUNTIME_DEFAULT_POLICY = "runtime.default_policy"
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +88,35 @@ class SettingsDefaults:
     quota_max_inflight_tasks: int = 0
     approval_policy: str = "none"
     approval_timeout_seconds: int = 900
+    runtime_default_policy: dict[str, Any] = field(default_factory=dict)
+
+    @staticmethod
+    def default_runtime_policy_dict() -> dict[str, Any]:
+        """返回 LoopConfig 默认参数字典，供未覆盖时展示与校验基准。"""
+        base = LoopConfig()
+        return {
+            "max_steps": base.max_steps,
+            "max_tokens_per_step": base.max_tokens_per_step,
+            "tool_timeout_seconds": base.tool_timeout_seconds,
+            "context_window_tokens": base.context_window_tokens,
+            "context_output_reserve_tokens": base.context_output_reserve_tokens,
+            "context_safety_margin_tokens": base.context_safety_margin_tokens,
+            "context_compression_trigger_ratio": base.context_compression_trigger_ratio,
+            "context_compression_target_ratio": base.context_compression_target_ratio,
+            "context_recent_tokens": base.context_recent_tokens,
+            "context_summary_max_chars": base.context_summary_max_chars,
+            "context_summary_max_tokens": base.context_summary_max_tokens,
+            "context_summary_input_tokens": base.context_summary_input_tokens,
+            "context_compression_max_attempts": base.context_compression_max_attempts,
+            "context_retrieval_top_k": base.context_retrieval_top_k,
+            "context_recent_window": base.context_recent_window,
+            "repeat_tool_call_threshold": base.repeat_tool_call_threshold,
+            "tool_injection_budget_bytes": base.tool_injection_budget_bytes,
+            "tool_search_top_k": base.tool_search_top_k,
+            "context_summary_budget_tokens": base.context_summary_budget_tokens,
+            "context_retrieval_budget_tokens": base.context_retrieval_budget_tokens,
+            "context_recent_window_budget_tokens": base.context_recent_window_budget_tokens,
+        }
 
     @classmethod
     def from_config(cls, config: AppConfig) -> SettingsDefaults:
@@ -150,6 +184,19 @@ class SettingsDefaults:
                 description="审批单等待人工决策的截止时长（秒）；超时自动过期，模型收到拒绝反馈",
                 default=self.approval_timeout_seconds,
             ),
+            SettingsKey.RUNTIME_DEFAULT_POLICY: SettingDescriptor(
+                key=SettingsKey.RUNTIME_DEFAULT_POLICY,
+                kind=SettingKind.JSON,
+                description=(
+                    "AgentOS 默认运行策略（窗口极限、Token 分区预算、压缩比例、步数与工具护栏）；"
+                    "修改后立即对后续新任务生效，单会话显式配置优先"
+                ),
+                default=(
+                    dict(self.runtime_default_policy)
+                    if self.runtime_default_policy
+                    else self.default_runtime_policy_dict()
+                ),
+            ),
         }
 
     def snapshot(self, catalog: AttachmentCatalog) -> SettingsSnapshot:
@@ -167,6 +214,7 @@ class SettingsDefaults:
             quota_max_inflight_tasks=self.quota_max_inflight_tasks,
             approval_policy=self.approval_policy,
             approval_timeout_seconds=self.approval_timeout_seconds,
+            runtime_default_policy=dict(self.runtime_default_policy),
         )
 
 
@@ -196,6 +244,18 @@ def parse_value(descriptor: SettingDescriptor, raw: Any) -> Any:
         if not isinstance(raw, str):
             raise SettingValidationError(f"{descriptor.key} 必须是字符串")
         return raw
+    if descriptor.kind is SettingKind.JSON:
+        if isinstance(raw, str):
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise SettingValidationError(f"{descriptor.key} 必须是合法的 JSON 对象") from exc
+            if not isinstance(parsed, dict):
+                raise SettingValidationError(f"{descriptor.key} 必须是 JSON 对象")
+            return parsed
+        if not isinstance(raw, dict):
+            raise SettingValidationError(f"{descriptor.key} 必须是 JSON 对象")
+        return dict(raw)
     # STRING_SET：存储为扩展名列表，统一规范化为有序小写集合。
     if isinstance(raw, str):
         raw = [raw]
@@ -252,16 +312,22 @@ def validate_value(key: str, value: Any, catalog: AttachmentCatalog) -> None:
         return
     if key == SettingsKey.APPROVAL_POLICY:
         if not isinstance(value, str) or value not in ("none", "high_only", "medium_up"):
-            raise SettingValidationError(
-                "approval.policy 只允许 none / high_only / medium_up"
-            )
+            raise SettingValidationError("approval.policy 只允许 none / high_only / medium_up")
         return
     if key == SettingsKey.APPROVAL_TIMEOUT_SECONDS:
         if isinstance(value, bool) or not isinstance(value, int):
             raise SettingValidationError("approval.timeout_seconds 必须是整数")
         if not 30 <= value <= 86_400:
-            raise SettingValidationError(
-                "approval.timeout_seconds 必须在 30 与 86400 之间"
-            )
+            raise SettingValidationError("approval.timeout_seconds 必须在 30 与 86400 之间")
+        return
+    if key == SettingsKey.RUNTIME_DEFAULT_POLICY:
+        if not isinstance(value, dict):
+            raise SettingValidationError("runtime.default_policy 必须是 JSON 对象")
+        from agentos.domain.runtime_policy import RuntimePolicyError, parse_runtime_policy
+
+        try:
+            parse_runtime_policy(value, base=LoopConfig())
+        except (RuntimePolicyError, ValueError) as exc:
+            raise SettingValidationError(f"runtime.default_policy 校验失败：{exc}") from exc
         return
     raise SettingValidationError(f"未知设置键：{key}")

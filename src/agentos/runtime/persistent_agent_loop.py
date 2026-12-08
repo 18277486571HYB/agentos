@@ -1088,9 +1088,24 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         ):
             raise ValueError("Session config.model_config 必须包含 provider 和 model")
         runtime = config.get("runtime_policy") or {}
+        # 租户/全局配置管理中的 runtime.default_policy 实时作为基线，单会话显式字段优先覆盖。
+        effective_base = self._context_defaults
+        settings = await self._resolve_settings(tenant_id)
+        if settings.runtime_default_policy:
+            try:
+                effective_base = parse_runtime_policy(
+                    settings.runtime_default_policy,
+                    base=self._context_defaults,
+                )
+            except Exception:
+                LOGGER.warning(
+                    "租户默认运行策略解析失败，回落进程默认值",
+                    extra={"tenant_id": tenant_id},
+                    exc_info=True,
+                )
         # 与 Console、Session 写入校验共用同一个解析器：同一份配置在任何入口
         # 都得到同一个 LoopConfig，非法值在这里显式抛错而不是被静默忽略。
-        loop_config = parse_runtime_policy(runtime, base=self._context_defaults)
+        loop_config = parse_runtime_policy(runtime, base=effective_base)
         return config, user_id, loop_config
 
     async def _lock_session_for_write(
