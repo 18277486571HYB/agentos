@@ -80,6 +80,13 @@ def _tenant_id(request: Request) -> str:
 # ── DTOs ──────────────────────────────────────────────────────────────────
 
 
+class UploadSkillResourceItem(BaseModel):
+    """在线创建/编辑 Skill 时附带的单个文本资源文件。"""
+
+    path: str = Field(..., description="资源相对路径，例如 references/guide.md")
+    content: str = Field(..., description="UTF-8 文本内容")
+
+
 class UploadSkillRequest(BaseModel):
     """manifest 直传：与 zip 包解析结果字段一致。"""
 
@@ -91,6 +98,10 @@ class UploadSkillRequest(BaseModel):
     tool_names: list[str] = Field(
         default_factory=list,
         description="声明推荐配合的工具；仅提示，不授予任何执行权限",
+    )
+    resources: list[UploadSkillResourceItem] = Field(
+        default_factory=list,
+        description="附带资源文件清单（用于在线编辑与发布新版本）",
     )
     metadata: dict[str, Any] = Field(default_factory=dict)
 
@@ -250,6 +261,7 @@ async def upload_skill(
             instructions=body.instructions,
             version=body.version,
             tool_names=body.tool_names,
+            resources=[(r.path, r.content) for r in body.resources],
             metadata=body.metadata,
             created_by=principal.user_id,
         )
