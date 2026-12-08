@@ -16,7 +16,7 @@ from typing import Any
 
 import asyncpg  # type: ignore[import-untyped]
 
-from agentos.domain.skill import Skill, SkillResource, SkillStatus
+from agentos.domain.skill import Skill, SkillResource, SkillResourceMeta, SkillStatus
 
 _SQL_DIR = Path(__file__).parent / "sql"
 
@@ -31,6 +31,8 @@ _SQL_LIST = _load("skill_list.sql")
 _SQL_UPSERT = _load("skill_upsert.sql")
 _SQL_RESOURCE_GET = _load("skill_resource_get.sql")
 _SQL_RESOURCE_LIST = _load("skill_resource_list.sql")
+_SQL_RESOURCE_LIST_META = _load("skill_resource_list_meta.sql")
+_SQL_RESOURCE_SEARCH = _load("skill_resource_search.sql")
 _SQL_RESOURCE_UPSERT = _load("skill_resource_upsert.sql")
 _SQL_RESOURCE_DELETE = _load("skill_resource_delete_by_skill.sql")
 
@@ -141,6 +143,39 @@ class PostgresSkillRepository:
 
     async def list_resources(self, *, skill_id: uuid.UUID, tenant_id: str) -> list[SkillResource]:
         rows = await self._conn.fetch(_SQL_RESOURCE_LIST, str(skill_id), tenant_id)
+        return [_row_to_resource(r) for r in rows]
+
+    async def list_resource_meta(
+        self, *, skill_id: uuid.UUID, tenant_id: str
+    ) -> list[SkillResourceMeta]:
+        rows = await self._conn.fetch(_SQL_RESOURCE_LIST_META, str(skill_id), tenant_id)
+        return [
+            SkillResourceMeta(
+                path=str(r["path"]),
+                char_count=int(r["char_count"] or 0),
+                line_count=int(r["line_count"] or 0),
+                content_hash=str(r["content_hash"]),
+            )
+            for r in rows
+        ]
+
+    async def search_resources(
+        self,
+        *,
+        skill_id: uuid.UUID,
+        tenant_id: str,
+        keyword: str,
+        path_prefix: str | None = None,
+        limit: int = 20,
+    ) -> list[SkillResource]:
+        rows = await self._conn.fetch(
+            _SQL_RESOURCE_SEARCH,
+            str(skill_id),
+            tenant_id,
+            keyword,
+            path_prefix,
+            limit,
+        )
         return [_row_to_resource(r) for r in rows]
 
     async def save_resource(self, resource: SkillResource) -> None:

@@ -147,6 +147,16 @@ class Skill:
 
 
 @dataclass(frozen=True, slots=True)
+class SkillResourceMeta:
+    """Skill 资源的轻量元数据（不含正文，供目录展示与大文件提示）。"""
+
+    path: str
+    char_count: int
+    line_count: int
+    content_hash: str
+
+
+@dataclass(frozen=True, slots=True)
 class SkillResource:
     """Skill 的附属资源文件（references / assets 等）。
 

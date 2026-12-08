@@ -40,6 +40,7 @@ from agentos.domain.errors import (
     ExecutionLeaseLostError,
     ExternalDependencyError,
     ForbiddenError,
+    InvalidArgumentError,
     NotFoundError,
 )
 from agentos.domain.event import AgentEvent, EventType
@@ -68,8 +69,10 @@ from agentos.prompts import load_base_agent_prompt
 from agentos.runtime.context import AgentContext
 from agentos.runtime.loop import AgentLoop
 from agentos.runtime.skill_loader import (
+    SKILL_GREP_RESOURCES_NAME,
     SKILL_LOAD_NAME,
     SKILL_READ_RESOURCE_NAME,
+    run_skill_grep_resources,
     run_skill_load,
     run_skill_read_resource,
 )
@@ -214,7 +217,9 @@ _DEFAULT_SETTINGS = SettingsSnapshot(
 
 # Skill 元能力名集合：_execute_one_tool 按它分流到 _run_skill_tool。
 # 这些调用只读知识内容、不产生外部副作用，不经执行器与审批闸。
-_SKILL_TOOL_NAMES = frozenset({SKILL_SEARCH_NAME, SKILL_LOAD_NAME, SKILL_READ_RESOURCE_NAME})
+_SKILL_TOOL_NAMES = frozenset(
+    {SKILL_SEARCH_NAME, SKILL_LOAD_NAME, SKILL_READ_RESOURCE_NAME, SKILL_GREP_RESOURCES_NAME}
+)
 
 
 class _ApprovalRequested(Exception):
@@ -1935,6 +1940,10 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     # Skill 后续更新不会覆盖本次 Task 已经加载的内容。
                     event_payload["skill"] = skill_anchor
                 context_policy = _context_policy_from_output(result.output)
+                if context_policy is None and skill_anchor:
+                    anchor_policy = skill_anchor.get("context_policy")
+                    if anchor_policy in {"normal", "ephemeral"}:
+                        context_policy = anchor_policy
                 if context_policy is not None:
                     # 临时检索类结果当轮可见，但压缩摘要与后续任务的基础上下文排除。
                     event_payload["context_policy"] = context_policy
@@ -2316,6 +2325,60 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 ToolResult(tool_call_id=tool_call.id, output=output, error=None),
                 anchor,
             )
+        if tool_call.tool_name == SKILL_GREP_RESOURCES_NAME:
+            name = str(tool_call.args.get("name", "")).strip()
+            query = str(tool_call.args.get("query", "")).strip()
+            if not name or not query:
+                return (
+                    ToolResult(
+                        tool_call_id=tool_call.id,
+                        output="name 与 query 都不能为空；请指定 Skill 名称与搜索关键词。",
+                        error=None,
+                    ),
+                    None,
+                )
+            path_prefix_raw = tool_call.args.get("path_prefix")
+            path_prefix = str(path_prefix_raw).strip() if path_prefix_raw else None
+            try:
+                context_lines = int(tool_call.args.get("context_lines", 2))
+            except (TypeError, ValueError):
+                context_lines = 2
+            try:
+                output, content_hash = await asyncio.wait_for(
+                    run_skill_grep_resources(
+                        store=self._skill_content_store,
+                        tool_call_id=tool_call.id,
+                        name=name,
+                        query=query,
+                        tenant_id=tenant_id,
+                        session_skill_names=session_skill_names,
+                        session_skill_versions=session_skill_versions,
+                        path_prefix=path_prefix,
+                        context_lines=context_lines,
+                    ),
+                    timeout_seconds,
+                )
+            except ForbiddenError as exc:
+                return (
+                    ToolResult(tool_call_id=tool_call.id, output=str(exc), error="forbidden"),
+                    None,
+                )
+            except NotFoundError:
+                return (
+                    ToolResult(
+                        tool_call_id=tool_call.id,
+                        output=f"Skill {name!r} 不存在或未启用，无法检索资源。",
+                        error=None,
+                    ),
+                    None,
+                )
+            except InvalidArgumentError as exc:
+                return ToolResult(tool_call_id=tool_call.id, output=str(exc), error=None), None
+            anchor = {"name": name, "content_hash": content_hash, "context_policy": "ephemeral"}
+            version = (session_skill_versions or {}).get(name)
+            if version:
+                anchor["version"] = version
+            return ToolResult(tool_call_id=tool_call.id, output=output, error=None), anchor
         # skills.read_resource
         name = str(tool_call.args.get("name", "")).strip()
         path = str(tool_call.args.get("path", "")).strip()
@@ -2329,6 +2392,14 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 None,
             )
         try:
+            start_line = int(tool_call.args.get("start_line", 1))
+        except (TypeError, ValueError):
+            start_line = 1
+        try:
+            max_lines = int(tool_call.args.get("max_lines", 200))
+        except (TypeError, ValueError):
+            max_lines = 200
+        try:
             output, content_hash = await asyncio.wait_for(
                 run_skill_read_resource(
                     store=self._skill_content_store,
@@ -2338,6 +2409,8 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     tenant_id=tenant_id,
                     session_skill_names=session_skill_names,
                     session_skill_versions=session_skill_versions,
+                    start_line=start_line,
+                    max_lines=max_lines,
                 ),
                 timeout_seconds,
             )
@@ -2352,7 +2425,12 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 ),
                 None,
             )
+        except InvalidArgumentError as exc:
+            return ToolResult(tool_call_id=tool_call.id, output=str(exc), error=None), None
         anchor = {"name": name, "path": path, "content_hash": content_hash}
+        if start_line > 1 or "[已截断：" in output:
+            # 大文件分页查阅结果只在本任务内保留，避免跨任务占满基础上下文。
+            anchor["context_policy"] = "ephemeral"
         version = (session_skill_versions or {}).get(name)
         if version:
             anchor["version"] = version
@@ -2794,6 +2872,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         不需要每轮拒绝无效请求。
         """
         from agentos.runtime.skill_loader import (
+            skill_grep_resources_definition,
             skill_load_definition,
             skill_read_resource_definition,
         )
@@ -2807,4 +2886,5 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
             skill_search_definition(),
             skill_load_definition(),
             skill_read_resource_definition(),
+            skill_grep_resources_definition(),
         ]

@@ -19,7 +19,9 @@ from agentos.domain.errors import InvalidArgumentError
 
 MAX_SKILL_NAME_CHARS = 128
 MAX_SKILL_DESCRIPTION_CHARS = 2_000
-MAX_INSTRUCTIONS_CHARS = 128_000
+# SKILL.md 作为总纲与核心 SOP 必须可完整加载；大段参考资料拆进 references/*，
+# 运行期通过 skills.grep_resources 定位行号并由 skills.read_resource 分页读取。
+MAX_INSTRUCTIONS_CHARS = 24_000
 MAX_TOOL_NAMES = 64
 MAX_RESOURCES = 64
 MAX_RESOURCE_PATH_CHARS = 256

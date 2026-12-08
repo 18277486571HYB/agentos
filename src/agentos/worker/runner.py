@@ -296,6 +296,7 @@ async def run_worker(config: AppConfig) -> None:
             # 先清空再写入）；单个租户库失败只记日志，索引层不是事实源。
             try:
                 all_skills: list[Any] = []
+                resource_paths_by_skill: dict[Any, list[str]] = {}
                 for scan_tenant_id, scan_pool in await tenant_pools.known_tenant_pools():
                     try:
                         from agentos.infrastructure.postgres.unit_of_work import (
@@ -303,13 +304,22 @@ async def run_worker(config: AppConfig) -> None:
                         )
 
                         async with _ScanUow(scan_pool) as scan_uow:
-                            all_skills.extend(await scan_uow.skills.list_by_tenant(scan_tenant_id))
+                            tenant_skills = await scan_uow.skills.list_by_tenant(scan_tenant_id)
+                            all_skills.extend(tenant_skills)
+                            for skill_item in tenant_skills:
+                                metas = await scan_uow.skills.list_resource_meta(
+                                    skill_id=skill_item.id, tenant_id=scan_tenant_id
+                                )
+                                if metas:
+                                    resource_paths_by_skill[skill_item.id] = [m.path for m in metas]
                     except Exception:
                         LOGGER.exception(
                             "租户库 Skill 索引重建收集失败（跳过该库）",
                             extra={"tenant_id": scan_tenant_id},
                         )
-                await skill_indexer.reindex_all(all_skills)
+                await skill_indexer.reindex_all(
+                    all_skills, resource_paths_by_skill=resource_paths_by_skill
+                )
             except Exception:
                 LOGGER.exception("Skill 检索索引启动重建失败（检索回落内存匹配）")
 

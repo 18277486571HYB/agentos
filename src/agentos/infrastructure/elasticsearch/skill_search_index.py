@@ -22,6 +22,8 @@
 from __future__ import annotations
 
 import logging
+import uuid
+from collections.abc import Sequence
 from typing import Any
 
 from agentos.domain.skill import Skill
@@ -76,6 +78,7 @@ class SkillSearchIndexer:
                 "status": {"type": "keyword"},
                 "display_name": self._text_mapping(),
                 "description": self._text_mapping(),
+                "resource_outline": self._text_mapping(),
                 "instructions": self._text_mapping(),
                 "tool_names": {"type": "keyword"},
                 "updated_at": {"type": "date"},
@@ -109,8 +112,13 @@ class SkillSearchIndexer:
         except Exception as exc:
             raise RuntimeError(f"Skill 检索索引初始化失败：{exc}") from exc
 
-    async def index_skill(self, skill: Skill) -> None:
-        """写入或更新一个 Skill 的检索文档（幂等 doc_id）。"""
+    async def index_skill(
+        self,
+        skill: Skill,
+        *,
+        resource_paths: Sequence[str] | None = None,
+    ) -> None:
+        """写入或更新一个 Skill 的检索文档（幂等 doc_id；整 Skill 单文档不切 Chunk）。"""
         document: dict[str, Any] = {
             "tenant_id": skill.tenant_id,
             "name": skill.name,
@@ -118,6 +126,7 @@ class SkillSearchIndexer:
             "status": skill.status.value,
             "display_name": skill.display_name,
             "description": skill.description,
+            "resource_outline": "\n".join(resource_paths or ()),
             "instructions": skill.instructions,
             "tool_names": list(skill.tool_names),
             "updated_at": skill.updated_at.isoformat(),
@@ -138,7 +147,12 @@ class SkillSearchIndexer:
         except Exception as exc:
             raise RuntimeError(f"Skill 检索文档删除失败：{exc}") from exc
 
-    async def reindex_all(self, skills: list[Skill]) -> int:
+    async def reindex_all(
+        self,
+        skills: list[Skill],
+        *,
+        resource_paths_by_skill: dict[uuid.UUID, list[str]] | None = None,
+    ) -> int:
         """全量重建：清空写索引后批量写入（Worker 启动兜底）。"""
         try:
             await self._es.delete_by_query(
@@ -147,8 +161,9 @@ class SkillSearchIndexer:
                 conflicts="proceed",
                 refresh=True,
             )
+            paths_map = resource_paths_by_skill or {}
             for skill in skills:
-                await self.index_skill(skill)
+                await self.index_skill(skill, resource_paths=paths_map.get(skill.id))
         except Exception as exc:
             raise RuntimeError(f"Skill 检索索引全量重建失败：{exc}") from exc
         return len(skills)
@@ -192,7 +207,12 @@ class ElasticsearchSkillSearcher:
                     "must": {
                         "multi_match": {
                             "query": query,
-                            "fields": ["display_name^2", "description", "instructions^0.5"],
+                            "fields": [
+                                "display_name^3",
+                                "description^2",
+                                "resource_outline",
+                                "instructions^0.5",
+                            ],
                         }
                     },
                     "filter": [

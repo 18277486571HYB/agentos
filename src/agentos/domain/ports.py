@@ -36,7 +36,7 @@ from agentos.domain.plugin import Plugin, PluginStatus
 from agentos.domain.ports_settings import SettingsRepository
 from agentos.domain.run import AgentRun, AgentStep
 from agentos.domain.session import Session, SessionViewerScope
-from agentos.domain.skill import Skill, SkillResource, SkillStatus
+from agentos.domain.skill import Skill, SkillResource, SkillResourceMeta, SkillStatus
 from agentos.domain.task import RecoveryClaim, Task, TaskStatus
 from agentos.domain.tenant import Tenant
 from agentos.domain.tool import Tool, ToolOrigin, ToolStatus
@@ -650,7 +650,25 @@ class SkillRepository(Protocol):
         ...
 
     async def list_resources(self, *, skill_id: uuid.UUID, tenant_id: str) -> list[SkillResource]:
-        """列出 Skill 的全部资源文件（管理端资源清单）。"""
+        """列出 Skill 的全部资源文件（含完整正文，供平台同步与管理端查看）。"""
+        ...
+
+    async def list_resource_meta(
+        self, *, skill_id: uuid.UUID, tenant_id: str
+    ) -> list[SkillResourceMeta]:
+        """列出 Skill 的资源轻量元数据（路径、字符数、行数，不传输正文）。"""
+        ...
+
+    async def search_resources(
+        self,
+        *,
+        skill_id: uuid.UUID,
+        tenant_id: str,
+        keyword: str,
+        path_prefix: str | None = None,
+        limit: int = 20,
+    ) -> list[SkillResource]:
+        """在单个 Skill 的资源中粗筛包含指定字面量关键词的资源文件。"""
         ...
 
     async def save_resource(self, resource: SkillResource) -> None:
