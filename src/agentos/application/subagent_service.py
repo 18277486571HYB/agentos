@@ -653,7 +653,10 @@ class SubAgentService:
 
         返回被唤醒的父 Task ID（未唤醒时返回 None）。
         """
-        existing = await uow.subagents.get_by_child_task(tenant_id, child_task_id)
+        subagents = getattr(uow, "subagents", None)
+        if subagents is None:
+            return None
+        existing = await subagents.get_by_child_task(tenant_id, child_task_id)
         if existing is None:
             return None
 
@@ -668,7 +671,7 @@ class SubAgentService:
             summary = _clip_summary(error_message or "子任务执行失败")
 
         now = datetime.now(UTC)
-        await uow.subagents.update_terminal_by_child_task(
+        await subagents.update_terminal_by_child_task(
             tenant_id,
             child_task_id,
             status=target_status,
@@ -680,7 +683,7 @@ class SubAgentService:
             return None
 
         if existing.wait_mode == SubAgentWaitMode.ANY and existing.wait_group_id:
-            await uow.subagents.clear_wait_group(
+            await subagents.clear_wait_group(
                 tenant_id,
                 existing.parent_task_id,
                 existing.wait_group_id,
@@ -691,12 +694,14 @@ class SubAgentService:
         if parent_task is None or parent_task.status != TaskStatus.WAITING_EXECUTION:
             return None
 
-        pending_execs = await uow.executions.list_pending_by_task(
-            tenant_id, existing.parent_task_id
-        )
-        if pending_execs:
-            return None
-        pending_subs = await uow.subagents.list_awaiting_by_parent_task(
+        executions = getattr(uow, "executions", None)
+        if executions is not None:
+            pending_execs = await executions.list_pending_by_task(
+                tenant_id, existing.parent_task_id
+            )
+            if pending_execs:
+                return None
+        pending_subs = await subagents.list_awaiting_by_parent_task(
             tenant_id, existing.parent_task_id
         )
         if pending_subs:
@@ -737,13 +742,16 @@ class SubAgentService:
         parent_task_id: uuid.UUID,
     ) -> int:
         """父任务取消时，在同一事务内级联标记并投递全部子任务取消消息。"""
-        running = await uow.subagents.list_running_by_parent_task(tenant_id, parent_task_id)
+        subagents = getattr(uow, "subagents", None)
+        if subagents is None:
+            return 0
+        running = await subagents.list_running_by_parent_task(tenant_id, parent_task_id)
         if not running:
             return 0
         now = datetime.now(UTC)
         cancelled_count = 0
         for item in running:
-            await uow.subagents.update_terminal_by_child_task(
+            await subagents.update_terminal_by_child_task(
                 tenant_id,
                 item.child_task_id,
                 status=SubAgentStatus.CANCELLED,

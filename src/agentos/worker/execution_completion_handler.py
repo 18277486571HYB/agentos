@@ -96,18 +96,20 @@ class ExecutionCompletionHandler:
                     },
                 )
                 return
-            pending_subs = await u.subagents.list_awaiting_by_parent_task(
-                tenant_id, execution.task_id
-            )
-            if pending_subs:
-                LOGGER.info(
-                    "同任务仍有等待中的 Sub-Agent，暂不恢复",
-                    extra={
-                        "task_id": str(execution.task_id),
-                        "pending_subagents": len(pending_subs),
-                    },
+            subagents = getattr(u, "subagents", None)
+            if subagents is not None:
+                pending_subs = await subagents.list_awaiting_by_parent_task(
+                    tenant_id, execution.task_id
                 )
-                return
+                if pending_subs:
+                    LOGGER.info(
+                        "同任务仍有等待中的 Sub-Agent，暂不恢复",
+                        extra={
+                            "task_id": str(execution.task_id),
+                            "pending_subagents": len(pending_subs),
+                        },
+                    )
+                    return
 
             # CAS bump generation + 同事务重投 EXECUTE（与审批恢复同机制）。
             claim = await u.tasks.bump_generation_for_resume(execution.task_id, tenant_id)

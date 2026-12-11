@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -18,6 +18,7 @@ from agentos.domain.model_history import (
 from agentos.runtime.tool_search import estimate_tools_tokens, fit_within_budget
 
 if TYPE_CHECKING:
+    from agentos.domain.event import AgentEvent
     from agentos.domain.ports import EventStore, UnitOfWork
     from agentos.domain.session import Session
 
@@ -65,10 +66,14 @@ class ContextInspectionService:
             if session is None:
                 raise NotFoundError("Session", str(session_id))
             load_active = getattr(uow.events, "load_active_session_events", None)
+            load_all = getattr(uow.events, "load_session_events", None)
+            events: Sequence[AgentEvent] | None
             if callable(load_active):
                 events = list(await load_active(session_id, tenant_id))
+            elif callable(load_all):
+                events = list(await load_all(session_id, tenant_id))
             else:
-                events = list(await uow.events.load_session_events(session_id, tenant_id))
+                events = None
             tool_names = [
                 str(name)
                 for name in (session.config.get("tool_names") or [])

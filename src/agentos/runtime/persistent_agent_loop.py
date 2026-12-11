@@ -1457,6 +1457,12 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
 
             uow = self._uow_factory()
             async with uow as u:
+                events = await self._load_events_incremental(
+                    u.events,
+                    session_id=session_id,
+                    tenant_id=tenant_id,
+                    event_cache=event_cache,
+                )
                 engine = _ApplicationEngine(u.events, _EmptyContextRetriever())
                 reserved_tokens = (
                     estimate_tokens(instructions)
@@ -1475,6 +1481,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     session_id=session_id,
                     query=input_message or "",
                     current_input=input_message,
+                    events=events,
                     task_id=task_id,
                     reserved_tokens=reserved_tokens,
                 )

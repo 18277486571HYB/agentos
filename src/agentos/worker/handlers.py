@@ -756,9 +756,11 @@ class TaskHandler:
             pending_execs = await u.executions.list_pending_by_task(tenant_id, task_id)
             if pending_execs:
                 return
-            pending_subs = await u.subagents.list_awaiting_by_parent_task(tenant_id, task_id)
-            if pending_subs:
-                return
+            subagents = getattr(u, "subagents", None)
+            if subagents is not None:
+                pending_subs = await subagents.list_awaiting_by_parent_task(tenant_id, task_id)
+                if pending_subs:
+                    return
             claim = await u.tasks.bump_generation_for_resume(task_id, tenant_id)
             if claim is None:
                 return
