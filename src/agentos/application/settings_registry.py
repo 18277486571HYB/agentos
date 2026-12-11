@@ -116,6 +116,10 @@ class SettingsDefaults:
             "context_summary_budget_tokens": base.context_summary_budget_tokens,
             "context_retrieval_budget_tokens": base.context_retrieval_budget_tokens,
             "context_recent_window_budget_tokens": base.context_recent_window_budget_tokens,
+            "max_spawn_depth": base.max_spawn_depth,
+            "max_subagents_per_task": base.max_subagents_per_task,
+            "subagent_fast_model": base.subagent_fast_model,
+            "subagent_strong_model": base.subagent_strong_model,
         }
 
     @classmethod

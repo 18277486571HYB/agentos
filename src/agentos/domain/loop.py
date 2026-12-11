@@ -36,6 +36,9 @@ MAX_TOOL_SEARCH_TOP_K = 50
 MAX_CONTEXT_SUMMARY_BUDGET_TOKENS = 64_000
 MAX_CONTEXT_RETRIEVAL_BUDGET_TOKENS = 128_000
 MAX_CONTEXT_RECENT_WINDOW_BUDGET_TOKENS = 128_000
+MAX_SPAWN_DEPTH_LIMIT = 5
+MAX_SUBAGENTS_PER_TASK_LIMIT = 32
+MAX_SUBAGENT_MODEL_NAME_CHARS = 128
 
 
 class MessageRole(StrEnum):
@@ -287,6 +290,11 @@ class LoopConfig:
     context_summary_budget_tokens: int = 0
     context_retrieval_budget_tokens: int = 0
     context_recent_window_budget_tokens: int = 0
+    # Sub-Agent 治理护栏：max_spawn_depth=0 表示禁用派生；fast/strong 为分层路由目标模型名。
+    max_spawn_depth: int = 2
+    max_subagents_per_task: int = 8
+    subagent_fast_model: str = ""
+    subagent_strong_model: str = ""
 
     @property
     def context_input_budget_tokens(self) -> int:
@@ -443,8 +451,7 @@ class LoopConfig:
             )
         if self.tool_injection_budget_bytes < 1:
             raise ValueError(
-                "tool_injection_budget_bytes 必须 >= 1，"
-                f"当前值：{self.tool_injection_budget_bytes}"
+                f"tool_injection_budget_bytes 必须 >= 1，当前值：{self.tool_injection_budget_bytes}"
             )
         if self.tool_injection_budget_bytes > MAX_TOOL_INJECTION_BUDGET_BYTES:
             raise ValueError(
@@ -453,9 +460,7 @@ class LoopConfig:
                 f"当前值：{self.tool_injection_budget_bytes}"
             )
         if self.tool_search_top_k < 1:
-            raise ValueError(
-                f"tool_search_top_k 必须 >= 1，当前值：{self.tool_search_top_k}"
-            )
+            raise ValueError(f"tool_search_top_k 必须 >= 1，当前值：{self.tool_search_top_k}")
         if self.tool_search_top_k > MAX_TOOL_SEARCH_TOP_K:
             raise ValueError(
                 "tool_search_top_k 不能超过 "
@@ -480,3 +485,24 @@ class LoopConfig:
         ):
             if value < 0 or value > maximum:
                 raise ValueError(f"{name} 必须在 0..{maximum} 范围内，当前值：{value}")
+        if self.max_spawn_depth < 0 or self.max_spawn_depth > MAX_SPAWN_DEPTH_LIMIT:
+            raise ValueError(
+                f"max_spawn_depth 必须在 0..{MAX_SPAWN_DEPTH_LIMIT} 范围内，"
+                f"当前值：{self.max_spawn_depth}"
+            )
+        if (
+            self.max_subagents_per_task < 1
+            or self.max_subagents_per_task > MAX_SUBAGENTS_PER_TASK_LIMIT
+        ):
+            raise ValueError(
+                f"max_subagents_per_task 必须在 1..{MAX_SUBAGENTS_PER_TASK_LIMIT} 范围内，"
+                f"当前值：{self.max_subagents_per_task}"
+            )
+        for field_name, model_name in (
+            ("subagent_fast_model", self.subagent_fast_model),
+            ("subagent_strong_model", self.subagent_strong_model),
+        ):
+            if not isinstance(model_name, str) or len(model_name) > MAX_SUBAGENT_MODEL_NAME_CHARS:
+                raise ValueError(
+                    f"{field_name} 必须是长度不超过 {MAX_SUBAGENT_MODEL_NAME_CHARS} 的字符串"
+                )

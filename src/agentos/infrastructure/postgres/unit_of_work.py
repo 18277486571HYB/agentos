@@ -42,6 +42,7 @@ from agentos.infrastructure.postgres.run_repository import PostgresRunRepository
 from agentos.infrastructure.postgres.session_repository import PostgresSessionRepository
 from agentos.infrastructure.postgres.settings_repository import PostgresSettingsRepository
 from agentos.infrastructure.postgres.skill_repository import PostgresSkillRepository
+from agentos.infrastructure.postgres.subagent_repository import PostgresSubAgentRepository
 from agentos.infrastructure.postgres.task_repository import PostgresTaskRepository
 from agentos.infrastructure.postgres.tenant_context import current_tenant_id
 from agentos.infrastructure.postgres.tenant_repository import PostgresTenantRepository
@@ -90,6 +91,7 @@ class PostgresUnitOfWork:
         self.authorization_snapshot: PostgresAuthorizationSnapshotRepository
         self.plugins: PostgresPluginRepository
         self.skills: PostgresSkillRepository
+        self.subagents: PostgresSubAgentRepository
         self.memories: PostgresMemoryRepository
         self.settings: PostgresSettingsRepository
         self.admin_queries: PostgresAdminQueryRepository
@@ -122,6 +124,7 @@ class PostgresUnitOfWork:
         self.authorization_snapshot = PostgresAuthorizationSnapshotRepository(self._conn)
         self.plugins = PostgresPluginRepository(self._conn)
         self.skills = PostgresSkillRepository(self._conn)
+        self.subagents = PostgresSubAgentRepository(self._conn)
         self.memories = PostgresMemoryRepository(self._conn)
         self.settings = PostgresSettingsRepository(self._conn)
         self.admin_queries = PostgresAdminQueryRepository(self._conn)

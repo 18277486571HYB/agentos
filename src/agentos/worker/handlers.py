@@ -331,6 +331,15 @@ class TaskHandler:
                     session_id=task.session_id,
                     tenant_id=tenant_id,
                 )
+                from agentos.application.subagent_service import SubAgentService
+
+                await SubAgentService.on_child_task_finished_in_tx(
+                    u2,
+                    tenant_id=tenant_id,
+                    child_task_id=task_id,
+                    terminal_status=TaskStatus.COMPLETED,
+                    output_message=result.final_output,
+                )
                 await u2.commit()
 
         except ExecutionLeaseLostError:
@@ -455,6 +464,20 @@ class TaskHandler:
                         idempotency_key=message_out.idempotency_key,
                         tenant_id=tenant_id,
                     )
+            from agentos.application.subagent_service import SubAgentService
+
+            await SubAgentService.cascade_cancel_children_in_tx(
+                u,
+                tenant_id=tenant_id,
+                parent_task_id=task_id,
+            )
+            await SubAgentService.on_child_task_finished_in_tx(
+                u,
+                tenant_id=tenant_id,
+                child_task_id=task_id,
+                terminal_status=TaskStatus.CANCELLED,
+                error_message="任务已取消",
+            )
             await u.commit()
             LOGGER.info(
                 "Task 已取消，传播取消请求到 %d 条活动 Execution",
@@ -727,11 +750,14 @@ class TaskHandler:
         )
 
     async def _resume_if_no_pending_execution(self, *, task_id: uuid.UUID, tenant_id: str) -> None:
-        """挂起后复查：没有等待中的 Execution 就代次 +1 重投 EXECUTE。"""
+        """挂起后复查：没有等待中的 Execution 与 Sub-Agent 就代次 +1 重投 EXECUTE。"""
         uow = self._uow_factory()
         async with uow as u:
-            pending = await u.executions.list_pending_by_task(tenant_id, task_id)
-            if pending:
+            pending_execs = await u.executions.list_pending_by_task(tenant_id, task_id)
+            if pending_execs:
+                return
+            pending_subs = await u.subagents.list_awaiting_by_parent_task(tenant_id, task_id)
+            if pending_subs:
                 return
             claim = await u.tasks.bump_generation_for_resume(task_id, tenant_id)
             if claim is None:
@@ -809,6 +835,20 @@ class TaskHandler:
                     fencing_token=lease.fencing_token,
                 ):
                     raise LeaseExpiredError("Task lease fencing 校验失败")
+            from agentos.application.subagent_service import SubAgentService
+
+            await SubAgentService.cascade_cancel_children_in_tx(
+                u,
+                tenant_id=tenant_id,
+                parent_task_id=task_id,
+            )
+            await SubAgentService.on_child_task_finished_in_tx(
+                u,
+                tenant_id=tenant_id,
+                child_task_id=task_id,
+                terminal_status=TaskStatus.CANCELLED,
+                error_message="任务已取消",
+            )
             await u.commit()
 
     async def _mark_failed(
@@ -867,6 +907,20 @@ class TaskHandler:
                     fencing_token=lease.fencing_token,
                 ):
                     raise LeaseExpiredError("Task lease fencing 校验失败")
+            from agentos.application.subagent_service import SubAgentService
+
+            await SubAgentService.cascade_cancel_children_in_tx(
+                u,
+                tenant_id=tenant_id,
+                parent_task_id=task_id,
+            )
+            await SubAgentService.on_child_task_finished_in_tx(
+                u,
+                tenant_id=tenant_id,
+                child_task_id=task_id,
+                terminal_status=TaskStatus.FAILED,
+                error_message=error,
+            )
             await u.commit()
 
     async def _restore_session_idle(

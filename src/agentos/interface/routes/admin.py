@@ -1163,3 +1163,29 @@ async def test_alert_webhook(
             status_code=0,
             message=f"Webhook 发送失败：{exc}",
         )
+
+
+@router.get(
+    "/tasks/{task_id}/tree",
+    summary="查询 Task 父子调用树及全树成本归集",
+    description=(
+        "平台管理员专用（需 X-AgentOS-Tenant 头）。自动追溯至 root_task_id，"
+        "返回主从 Agent 层级结构、运行状态、每节点及全树累计 Token 与费用。"
+    ),
+)
+async def get_task_tree(
+    task_id: uuid.UUID,
+    principal: PlatformPrincipalDep,
+    tenant: PlatformTenantDep,
+    request: Request,
+) -> dict[str, Any]:
+    _ = principal
+    uow_factory = getattr(request.app.state.container, "uow_factory", None)
+    if uow_factory is None:
+        raise HTTPException(status_code=503, detail="数据库连接尚未就绪，请稍后重试")
+    from agentos.application.subagent_service import SubAgentService
+
+    return await SubAgentService(uow_factory).get_task_tree(
+        tenant_id=tenant,
+        task_id=task_id,
+    )

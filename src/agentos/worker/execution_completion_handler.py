@@ -84,7 +84,7 @@ class ExecutionCompletionHandler:
                 # 已被取消 / 已恢复 / 从未挂起：消息幂等跳过。
                 return
 
-            # 批次完整性：Task 的全部 Execution 都不在等待集合才恢复。
+            # 批次完整性：Task 的全部 Execution 与等待中的 Sub-Agent 都不在等待集合才恢复。
             pending = await u.executions.list_pending_by_task(tenant_id, execution.task_id)
             if pending:
                 LOGGER.info(
@@ -93,6 +93,18 @@ class ExecutionCompletionHandler:
                         "task_id": str(execution.task_id),
                         "pending_count": len(pending),
                         "pending_ids": [str(e.id) for e in pending[:5]],
+                    },
+                )
+                return
+            pending_subs = await u.subagents.list_awaiting_by_parent_task(
+                tenant_id, execution.task_id
+            )
+            if pending_subs:
+                LOGGER.info(
+                    "同任务仍有等待中的 Sub-Agent，暂不恢复",
+                    extra={
+                        "task_id": str(execution.task_id),
+                        "pending_subagents": len(pending_subs),
                     },
                 )
                 return

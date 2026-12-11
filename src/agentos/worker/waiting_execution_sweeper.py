@@ -119,6 +119,11 @@ class WaitingExecutionSweeper:
         with tenant_scope(claim.tenant_id):
             async with uow_factory() as u:
                 executions = await u.executions.list_by_task(claim.tenant_id, claim.task_id)
+                pending_subs = await u.subagents.list_awaiting_by_parent_task(
+                    claim.tenant_id, claim.task_id
+                )
+            if pending_subs:
+                return
             pending = [e for e in executions if e.is_pending]
             if pending:
                 await self._reschedule_stale_queued(uow_factory, pending)

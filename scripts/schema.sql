@@ -615,6 +615,9 @@ CREATE POLICY tenant_isolation ON agent_settings
 -- ── long_term_memories（跨会话长期记忆，含 RLS）──────────────────────────────
 \i src/agentos/infrastructure/postgres/sql/memories_schema.sql
 
+-- ── subagent_delegations（Sub-Agent 委派调用树，含 RLS）──────────────────────
+\i src/agentos/infrastructure/postgres/sql/subagents_schema.sql
+
 -- ── usage_idempotency_keys（计费幂等锁，不分区）──────────────────────────────
 \i src/agentos/infrastructure/postgres/sql/usage_idempotency_keys.sql
 

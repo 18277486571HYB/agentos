@@ -35,6 +35,7 @@ from agentos.application.usage_ledger import save_usage_metrics
 from agentos.capability.attachment_catalog import DEFAULT_CATALOG
 from agentos.domain.authorization_snapshot import AuthorizationContext
 from agentos.domain.errors import (
+    ConflictError,
     ContextCompressionError,
     DeadlineExceededError,
     ExecutionLeaseLostError,
@@ -42,6 +43,7 @@ from agentos.domain.errors import (
     ForbiddenError,
     InvalidArgumentError,
     NotFoundError,
+    PolicyViolationError,
 )
 from agentos.domain.event import AgentEvent, EventType
 from agentos.domain.execution import ExecutionStatus
@@ -81,6 +83,17 @@ from agentos.runtime.skill_search import (
     format_skill_results,
     search_skills,
     skill_search_definition,
+)
+from agentos.runtime.subagent_tools import (
+    AGENT_CANCEL_NAME,
+    AGENT_DELEGATE_NAME,
+    AGENT_SEND_MESSAGE_NAME,
+    AGENT_SPAWN_NAME,
+    AGENT_WAIT_NAME,
+    SUBAGENT_TOOL_NAMES,
+    format_delegation_result,
+    format_wait_results,
+    subagent_tool_definitions,
 )
 from agentos.runtime.tool_search import (
     TOOL_INVOKE_NAME,
@@ -281,6 +294,19 @@ class _ExecutionPending(Exception):
     def __init__(self, *, execution_id: str, tool_call_id: str, tool_name: str) -> None:
         super().__init__(f"工具 {tool_name} 已提交 Execution（{execution_id}），等待执行完成")
         self.execution_id = execution_id
+        self.tool_call_id = tool_call_id
+        self.tool_name = tool_name
+
+
+class _SubAgentPending(Exception):
+    """本批工具调用中出现了需要等待后台 Sub-Agent 完成的挂起信号。"""
+
+    def __init__(
+        self, *, delegation_id: str, child_task_id: str, tool_call_id: str, tool_name: str
+    ) -> None:
+        super().__init__(f"Sub-Agent {tool_name}（{child_task_id}）正在后台执行，等待完成")
+        self.delegation_id = delegation_id
+        self.child_task_id = child_task_id
         self.tool_call_id = tool_call_id
         self.tool_name = tool_name
 
@@ -518,10 +544,18 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         # 解析失败不阻断执行：回落到 Catalog 全集 + 关闭原生图片，逻辑保持安全失败。
         settings = await self._resolve_settings(tenant_id)
 
-        # 1. 加载 Session 中保存的通用 Agent 配置
-        agent_config, session_user_id, loop_config = await self._load_agent_config(
+        # 1. 加载 Session 中保存的通用 Agent 配置与 Sub-Agent 层级元数据
+        agent_config, session_user_id, loop_config, subagent_meta = await self._load_agent_config(
             session_id=session_id, tenant_id=tenant_id
         )
+        raw_depth = subagent_meta.get("spawn_depth", 0)
+        spawn_depth = (
+            int(raw_depth) if isinstance(raw_depth, int) and not isinstance(raw_depth, bool) else 0
+        )
+        raw_root_task = subagent_meta.get("root_task_id")
+        root_task_uuid = uuid.UUID(str(raw_root_task)) if raw_root_task else task_id
+        raw_root_session = subagent_meta.get("root_session_id")
+        root_session_uuid = uuid.UUID(str(raw_root_session)) if raw_root_session else session_id
         # 本次会话允许的工具范围。执行边界用它复核「模型没看到 ≠ 不能执行」：
         # 注入过滤挡不住模型幻觉、提示注入或 Recovery 重放的历史 tool_call。
         session_tool_names = frozenset(
@@ -665,6 +699,11 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 if skill_definitions:
                     tools = tools + skill_definitions
 
+                # Sub-Agent 元能力注入：仅在未达到 max_spawn_depth 上限且大于 0 时固定注入，
+                # 到达递归深度上限时物理剥离派生工具，杜绝无限套娃。
+                if loop_config.max_spawn_depth > 0 and spawn_depth < loop_config.max_spawn_depth:
+                    tools = tools + subagent_tool_definitions()
+
                 tools_tokens = estimate_tools_tokens(tools)
                 images_tokens = (
                     sum(
@@ -722,6 +761,10 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                             # 恢复路径同样要带本次租户设置：漏传会让审批策略
                             # 回落 none，被拒绝/超时的调用在重投后被直接放行。
                             settings=settings,
+                            agent_config=agent_config,
+                            spawn_depth=spawn_depth,
+                            root_task_id=root_task_uuid,
+                            root_session_id=root_session_uuid,
                         )
                     except _ApprovalRequested as pending:
                         # 恢复路径再次命中需审批的调用（批次里还有未批准的）：
@@ -737,15 +780,14 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                             },
                         )
                         break
-                    except _ExecutionPending as pending:
-                        # 恢复路径命中 durable 调用且 Execution 仍在执行：
-                        # 已完成的兄弟调用刚补完，剩余的继续等 Execution。
+                    except (_ExecutionPending, _SubAgentPending) as pending:
+                        # 恢复路径命中 durable 调用或 Sub-Agent 仍在后台执行：
+                        # 已完成的兄弟调用刚补完，剩余的继续等后台完成。
                         finish_reason = "waiting_execution"
                         LOGGER.info(
-                            "恢复执行中仍有调用等待 Execution 完成，任务继续挂起",
+                            "恢复执行中仍有调用等待后台完成，任务继续挂起",
                             extra={
                                 "task_id": str(task_id),
-                                "execution_id": pending.execution_id,
                                 "tool_name": pending.tool_name,
                             },
                         )
@@ -927,6 +969,10 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                         injected_tool_names=injected_tool_names,
                         authorization_context=authorization_context,
                         settings=settings,
+                        agent_config=agent_config,
+                        spawn_depth=spawn_depth,
+                        root_task_id=root_task_uuid,
+                        root_session_id=root_session_uuid,
                     )
                 except _ApprovalRequested as pending:
                     # 高危工具等待人工审批：挂起调用的 Operation 保持 PENDING、
@@ -945,17 +991,14 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                         },
                     )
                     break
-                except _ExecutionPending as pending:
-                    # durable 工具已提交 Execution：挂起调用的 Operation 保持
-                    # PENDING（副作用未发出），Execution Worker 完成后由
-                    # Completion Handler 恢复任务。Loop 在此收敛为等待执行，
-                    # Task 状态由 handler 翻转（WAITING_EXECUTION）。
+                except (_ExecutionPending, _SubAgentPending) as pending:
+                    # durable 工具或 Sub-Agent 已在后台执行：Loop 收敛为 waiting_execution，
+                    # Task 状态由 handler 翻转并释放 Worker 协程，完成后自动唤醒重投。
                     finish_reason = "waiting_execution"
                     LOGGER.info(
-                        "工具调用已提交 Execution，任务挂起等待执行完成",
+                        "工具调用或 Sub-Agent 已提交后台执行，任务挂起等待完成",
                         extra={
                             "task_id": str(task_id),
-                            "execution_id": pending.execution_id,
                             "tool_name": pending.tool_name,
                             "tool_call_id": pending.tool_call_id,
                         },
@@ -1074,8 +1117,8 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         *,
         session_id: uuid.UUID,
         tenant_id: str,
-    ) -> tuple[dict[str, Any], str, LoopConfig]:
-        """加载 Session 保存的通用 Agent 配置、创建者和运行限制。
+    ) -> tuple[dict[str, Any], str, LoopConfig, dict[str, Any]]:
+        """加载 Session 保存的通用 Agent 配置、创建者、运行限制与 Sub-Agent 元数据。
 
         同时返回 session.user_id：运行时闸门要按创建者的主体授权过滤工具，
         而 Session 对象在 UoW 关闭后不可再用，必须在这里带出。
@@ -1087,6 +1130,8 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 raise ValueError(f"Session {session_id} 不存在")
             config = dict(session.config)
             user_id = session.user_id
+            raw_sub = session.metadata.get("subagent")
+            subagent_meta = dict(raw_sub) if isinstance(raw_sub, dict) else {}
         model_config = config.get("model_config")
         if (
             not isinstance(model_config, dict)
@@ -1113,7 +1158,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         # 与 Console、Session 写入校验共用同一个解析器：同一份配置在任何入口
         # 都得到同一个 LoopConfig，非法值在这里显式抛错而不是被静默忽略。
         loop_config = parse_runtime_policy(runtime, base=effective_base)
-        return config, user_id, loop_config
+        return config, user_id, loop_config, subagent_meta
 
     async def _lock_session_for_write(
         self,
@@ -1763,6 +1808,10 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         injected_tool_names: Collection[str] = (),
         authorization_context: AuthorizationContext | None = None,
         settings: SettingsSnapshot | None = None,
+        agent_config: dict[str, Any] | None = None,
+        spawn_depth: int = 0,
+        root_task_id: uuid.UUID | None = None,
+        root_session_id: uuid.UUID | None = None,
     ) -> list[str]:
         """并发执行所有工具调用，每次调用前写 Operation PENDING，完成后更新终态。
 
@@ -1805,6 +1854,11 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 authorization_context=authorization_context,
                 settings=settings,
                 search_top_k=loop_config.tool_search_top_k,
+                loop_config=loop_config,
+                agent_config=agent_config,
+                spawn_depth=spawn_depth,
+                root_task_id=root_task_id,
+                root_session_id=root_session_id,
             )
             for index, tc in enumerate(tool_calls)
             if tc.id not in completed_ids
@@ -1820,6 +1874,9 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 raise item
         for item in results:
             if isinstance(item, _ExecutionPending):
+                raise item
+        for item in results:
+            if isinstance(item, _SubAgentPending):
                 raise item
         if results and all(isinstance(item, BaseException) for item in results):
             # 全部失败：保持既有语义，把首个异常抛给调用方。
@@ -1852,6 +1909,11 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         authorization_context: AuthorizationContext | None = None,
         settings: SettingsSnapshot | None = None,
         search_top_k: int = 8,
+        loop_config: LoopConfig | None = None,
+        agent_config: dict[str, Any] | None = None,
+        spawn_depth: int = 0,
+        root_task_id: uuid.UUID | None = None,
+        root_session_id: uuid.UUID | None = None,
     ) -> list[str]:
         """执行单个工具调用并持久化 Operation 和 TOOL_RESULT 事件。
 
@@ -1865,7 +1927,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
             try:
                 effective_call = unwrap_tool_invoke(
                     tool_call,
-                    forbidden_targets=_SKILL_TOOL_NAMES,
+                    forbidden_targets=frozenset(_SKILL_TOOL_NAMES) | SUBAGENT_TOOL_NAMES,
                 )
                 invoked_via = TOOL_INVOKE_NAME
             except ValueError as exc:
@@ -1920,6 +1982,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
             self._execution_client is not None
             and effective_call.tool_name not in _SKILL_TOOL_NAMES
             and effective_call.tool_name != TOOL_SEARCH_NAME
+            and effective_call.tool_name not in SUBAGENT_TOOL_NAMES
         ):
             durable_tool = await self._load_registered_tool(effective_call.tool_name, tenant_id)
             if durable_tool is not None and durable_tool.execution_policy != "durable":
@@ -1951,6 +2014,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         is_readonly_meta = (
             effective_call.tool_name == TOOL_SEARCH_NAME
             or effective_call.tool_name in _SKILL_TOOL_NAMES
+            or effective_call.tool_name in SUBAGENT_TOOL_NAMES
         )
         uow = self._uow_factory()
         async with uow as u:
@@ -2034,6 +2098,24 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                         limit=search_top_k,
                         timeout_seconds=timeout_seconds,
                         authorization_context=authorization_context,
+                    ),
+                    cancel_event,
+                )
+            elif effective_call.tool_name in SUBAGENT_TOOL_NAMES:
+                result = await self._await_with_cancel(
+                    self._run_subagent_tool(
+                        tool_call=effective_call,
+                        tenant_id=tenant_id,
+                        user_id=user_id,
+                        session_id=session_id,
+                        task_id=task_id,
+                        loop_config=loop_config or LoopConfig(),
+                        agent_config=agent_config or {},
+                        session_tool_names=session_tool_names,
+                        session_skill_names=session_skill_names,
+                        spawn_depth=spawn_depth,
+                        root_task_id=root_task_id,
+                        root_session_id=root_session_id,
                     ),
                     cancel_event,
                 )
@@ -2286,11 +2368,9 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     "error_type": type(exc).__name__,
                 },
             )
-        except _ExecutionPending:
-            # durable 执行已提交、副作用尚未发出：Operation 保持 PENDING，
-            # 挂起信号原样上抛给批次汇总，由 _run_task 收敛为
-            # waiting_execution。若被下面的通用 except 吞掉，模型会收到
-            # "[error] _ExecutionPending" 继续推理，任务永远不会挂起等待。
+        except (_ExecutionPending, _SubAgentPending):
+            # durable 执行或 Sub-Agent 已在后台执行：Operation 保持 PENDING，
+            # 挂起信号原样上抛给批次汇总，由 _run_task 收敛为 waiting_execution。
             raise
         except Exception as exc:
             # 未知异常同样不能假设副作用未发生。
@@ -3128,3 +3208,168 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
             skill_read_resource_definition(),
             skill_grep_resources_definition(),
         ]
+
+    async def _run_subagent_tool(
+        self,
+        *,
+        tool_call: ToolCall,
+        tenant_id: str,
+        user_id: str | None,
+        session_id: uuid.UUID,
+        task_id: uuid.UUID,
+        loop_config: LoopConfig,
+        agent_config: dict[str, Any],
+        session_tool_names: Collection[str] | None,
+        session_skill_names: frozenset[str] | None,
+        spawn_depth: int,
+        root_task_id: uuid.UUID | None,
+        root_session_id: uuid.UUID | None,
+    ) -> ToolResult:
+        """执行 Sub-Agent 元能力（delegate / spawn / wait / send_message / cancel）。
+
+        需要等待子任务结果时抛出 ``_SubAgentPending``，由外层批量汇总后把父任务
+        转为 ``waiting_execution``；若子任务已终态（恢复重投或先完成），直接返回结果。
+        """
+        from agentos.application.subagent_service import SubAgentService
+
+        svc = SubAgentService(self._uow_factory)
+        args = dict(tool_call.args or {})
+        effective_user_id = str(user_id or "").strip()
+
+        try:
+            if tool_call.tool_name in {AGENT_DELEGATE_NAME, AGENT_SPAWN_NAME}:
+                if not effective_user_id:
+                    raise ToolAuthorizationError("当前会话缺少受信任用户身份，禁止派生 Sub-Agent")
+                mode = "delegate" if tool_call.tool_name == AGENT_DELEGATE_NAME else "spawn"
+                raw_tools = args.get("tool_names")
+                req_tools = [str(x) for x in raw_tools] if isinstance(raw_tools, list) else None
+                raw_skills = args.get("skill_names")
+                req_skills = [str(x) for x in raw_skills] if isinstance(raw_skills, list) else None
+                raw_steps = args.get("max_steps")
+                req_steps = (
+                    int(raw_steps)
+                    if isinstance(raw_steps, int) and not isinstance(raw_steps, bool)
+                    else None
+                )
+                delegation = await svc.delegate_or_spawn(
+                    tenant_id=tenant_id,
+                    user_id=effective_user_id,
+                    parent_session_id=session_id,
+                    parent_task_id=task_id,
+                    parent_tool_call_id=tool_call.id,
+                    parent_model_config=dict(agent_config.get("model_config") or {}),
+                    parent_runtime_policy=dict(agent_config.get("runtime_policy") or {}),
+                    parent_loop_config=loop_config,
+                    parent_tool_names=session_tool_names,
+                    parent_skill_names=session_skill_names,
+                    parent_spawn_depth=spawn_depth,
+                    root_task_id=root_task_id,
+                    root_session_id=root_session_id,
+                    mode=mode,
+                    role=str(args.get("role") or "子代理"),
+                    prompt=str(args.get("prompt") or ""),
+                    expected_output=str(args.get("expected_output") or ""),
+                    base_instructions=str(args.get("instructions") or ""),
+                    context_mode=str(args.get("context_mode") or "fresh"),
+                    model_tier=str(args.get("model_tier") or "inherit"),
+                    requested_tool_names=req_tools,
+                    requested_skill_names=req_skills,
+                    max_steps=req_steps,
+                )
+                if mode == "delegate" and not delegation.status.is_terminal:
+                    raise _SubAgentPending(
+                        delegation_id=str(delegation.id),
+                        child_task_id=str(delegation.child_task_id),
+                        tool_call_id=tool_call.id,
+                        tool_name=tool_call.tool_name,
+                    )
+                return ToolResult(
+                    tool_call_id=tool_call.id,
+                    output=format_delegation_result(delegation),
+                    error=None,
+                )
+
+            if tool_call.tool_name == AGENT_WAIT_NAME:
+                raw_sids = args.get("sub_session_ids")
+                sub_session_ids: list[uuid.UUID] | None = None
+                if isinstance(raw_sids, list) and raw_sids:
+                    sub_session_ids = [uuid.UUID(str(sid).strip()) for sid in raw_sids]
+                items, ready = await svc.wait_for_subagents(
+                    tenant_id=tenant_id,
+                    parent_session_id=session_id,
+                    parent_task_id=task_id,
+                    parent_tool_call_id=tool_call.id,
+                    sub_session_ids=sub_session_ids,
+                    wait_for=str(args.get("wait_for") or "all"),
+                )
+                if not ready:
+                    first_running = next(
+                        (item for item in items if not item.status.is_terminal), items[0]
+                    )
+                    raise _SubAgentPending(
+                        delegation_id=str(first_running.id),
+                        child_task_id=str(first_running.child_task_id),
+                        tool_call_id=tool_call.id,
+                        tool_name=tool_call.tool_name,
+                    )
+                return ToolResult(
+                    tool_call_id=tool_call.id,
+                    output=format_wait_results(items),
+                    error=None,
+                )
+
+            if tool_call.tool_name == AGENT_SEND_MESSAGE_NAME:
+                sub_sid = uuid.UUID(str(args.get("sub_session_id") or "").strip())
+                wait_flag = args.get("wait", True)
+                wait_bool = bool(wait_flag) if isinstance(wait_flag, bool) else True
+                delegation, ready = await svc.send_message_to_subagent(
+                    tenant_id=tenant_id,
+                    parent_session_id=session_id,
+                    parent_task_id=task_id,
+                    parent_tool_call_id=tool_call.id,
+                    sub_session_id=sub_sid,
+                    message=str(args.get("message") or ""),
+                    wait=wait_bool,
+                )
+                if wait_bool and not ready and not delegation.status.is_terminal:
+                    raise _SubAgentPending(
+                        delegation_id=str(delegation.id),
+                        child_task_id=str(delegation.child_task_id),
+                        tool_call_id=tool_call.id,
+                        tool_name=tool_call.tool_name,
+                    )
+                return ToolResult(
+                    tool_call_id=tool_call.id,
+                    output=format_delegation_result(delegation),
+                    error=None,
+                )
+
+            if tool_call.tool_name == AGENT_CANCEL_NAME:
+                sub_sid = uuid.UUID(str(args.get("sub_session_id") or "").strip())
+                delegation = await svc.cancel_subagent(
+                    tenant_id=tenant_id,
+                    parent_session_id=session_id,
+                    sub_session_id=sub_sid,
+                )
+                return ToolResult(
+                    tool_call_id=tool_call.id,
+                    output=format_delegation_result(delegation),
+                    error=None,
+                )
+
+            raise ToolExecutorError(f"未知的 Sub-Agent 工具：{tool_call.tool_name}")
+        except _SubAgentPending:
+            raise
+        except (
+            ValueError,
+            InvalidArgumentError,
+            ConflictError,
+            NotFoundError,
+            PolicyViolationError,
+            ForbiddenError,
+        ) as exc:
+            return ToolResult(
+                tool_call_id=tool_call.id,
+                output="",
+                error=str(exc),
+            )

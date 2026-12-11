@@ -38,6 +38,12 @@ from agentos.domain.ports_settings import SettingsRepository
 from agentos.domain.run import AgentRun, AgentStep
 from agentos.domain.session import Session, SessionViewerScope
 from agentos.domain.skill import Skill, SkillResource, SkillResourceMeta, SkillStatus
+from agentos.domain.subagent import (
+    SessionUsageTotals,
+    SubAgentDelegation,
+    SubAgentStatus,
+    SubAgentWaitMode,
+)
 from agentos.domain.task import RecoveryClaim, Task, TaskStatus
 from agentos.domain.tenant import Tenant
 from agentos.domain.tool import Tool, ToolOrigin, ToolStatus
@@ -893,6 +899,120 @@ class ToolAuthorizationRepository(Protocol):
 
 
 @runtime_checkable
+class SubAgentRepository(Protocol):
+    """Sub-Agent 委派链路与调用树聚合查询端口。"""
+
+    async def save(self, delegation: SubAgentDelegation) -> SubAgentDelegation:
+        """持久化新建的 Sub-Agent 委派记录。"""
+        ...
+
+    async def get_by_parent_tool_call(
+        self, tenant_id: str, parent_task_id: uuid.UUID, parent_tool_call_id: str
+    ) -> SubAgentDelegation | None:
+        """按父 Task 与触发 tool_call_id 查询幂等记录。"""
+        ...
+
+    async def get_by_child_task(
+        self, tenant_id: str, child_task_id: uuid.UUID
+    ) -> SubAgentDelegation | None:
+        """按子 Task ID 反查所属委派记录。"""
+        ...
+
+    async def get_by_child_session(
+        self, tenant_id: str, parent_session_id: uuid.UUID, child_session_id: uuid.UUID
+    ) -> SubAgentDelegation | None:
+        """在父会话边界内按 child_session_id 查询委派记录。"""
+        ...
+
+    async def list_by_parent_session(
+        self, tenant_id: str, parent_session_id: uuid.UUID
+    ) -> list[SubAgentDelegation]:
+        """列出某个父会话派生的全部子 Agent 委派记录。"""
+        ...
+
+    async def list_awaiting_by_parent_task(
+        self, tenant_id: str, parent_task_id: uuid.UUID
+    ) -> list[SubAgentDelegation]:
+        """列出当前父任务正在挂起等待的未终态子 Agent。"""
+        ...
+
+    async def list_running_by_parent_task(
+        self, tenant_id: str, parent_task_id: uuid.UUID
+    ) -> list[SubAgentDelegation]:
+        """列出当前父任务名下所有仍在运行中的子 Agent（用于级联取消）。"""
+        ...
+
+    async def count_by_parent_task(self, tenant_id: str, parent_task_id: uuid.UUID) -> int:
+        """统计单个父任务已派生的子 Agent 总数（数量护栏）。"""
+        ...
+
+    async def list_by_root_task(
+        self, tenant_id: str, root_task_id: uuid.UUID
+    ) -> list[SubAgentDelegation]:
+        """查询整棵调用树（同一 root_task_id）的全部子 Agent 委派。"""
+        ...
+
+    async def mark_awaiting(
+        self,
+        tenant_id: str,
+        delegation_ids: list[uuid.UUID],
+        *,
+        parent_task_id: uuid.UUID,
+        wait_mode: SubAgentWaitMode,
+        wait_group_id: str,
+        updated_at: datetime,
+    ) -> None:
+        """将运行中的子 Agent 标记为被父任务等待（用于 wait_all / wait_any）。"""
+        ...
+
+    async def clear_wait_group(
+        self,
+        tenant_id: str,
+        parent_task_id: uuid.UUID,
+        wait_group_id: str,
+        *,
+        updated_at: datetime,
+    ) -> None:
+        """在 wait_any 命中首个完成子 Agent 时解除同组其余等待标记。"""
+        ...
+
+    async def update_terminal_by_child_task(
+        self,
+        tenant_id: str,
+        child_task_id: uuid.UUID,
+        *,
+        status: SubAgentStatus,
+        result_summary: str | None,
+        finished_at: datetime,
+    ) -> SubAgentDelegation | None:
+        """当子 Task 进入终态时同步更新委派状态并清除 awaiting_parent。"""
+        ...
+
+    async def update_for_new_turn(
+        self,
+        tenant_id: str,
+        delegation_id: uuid.UUID,
+        *,
+        parent_task_id: uuid.UUID,
+        child_task_id: uuid.UUID,
+        prompt: str,
+        awaiting_parent: bool,
+        wait_mode: SubAgentWaitMode,
+        wait_group_id: str | None,
+        updated_at: datetime,
+        parent_tool_call_id: str,
+    ) -> SubAgentDelegation | None:
+        """Continuable 子会话收到追问发起新一轮 Task 时更新委托记录。"""
+        ...
+
+    async def sum_usage_by_sessions(
+        self, tenant_id: str, session_ids: list[uuid.UUID]
+    ) -> dict[uuid.UUID, SessionUsageTotals]:
+        """按 session_id 批量汇总调用树的 Token、费用与工具调用统计。"""
+        ...
+
+
+@runtime_checkable
 class MemoryRepository(Protocol):
     """跨会话长期记忆持久化端口（含租户隔离与软删除语义）。"""
 
@@ -1171,6 +1291,7 @@ class UnitOfWork(Protocol):
     authorization_snapshot: AuthorizationSnapshotRepository
     plugins: PluginRepository
     skills: SkillRepository
+    subagents: SubAgentRepository
     memories: MemoryRepository
     settings: SettingsRepository
     outbox: OutboxPort

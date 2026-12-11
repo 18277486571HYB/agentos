@@ -199,6 +199,20 @@ class TaskApplicationService:
                 idempotency_key=cancel_message.idempotency_key,
                 tenant_id=tenant_id,
             )
+            from agentos.application.subagent_service import SubAgentService
+
+            await SubAgentService.cascade_cancel_children_in_tx(
+                uow,
+                tenant_id=tenant_id,
+                parent_task_id=task.id,
+            )
+            await SubAgentService.on_child_task_finished_in_tx(
+                uow,
+                tenant_id=tenant_id,
+                child_task_id=task.id,
+                terminal_status=TaskStatus.CANCELLED,
+                error_message="任务已取消",
+            )
             await uow.commit()
         return cancelled
 

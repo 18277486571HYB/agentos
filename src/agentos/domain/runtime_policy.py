@@ -43,6 +43,7 @@ _FLOAT_FIELDS = frozenset(
 )
 
 _nullable_int_fields = frozenset({"context_recent_tokens"})
+_STR_FIELDS = frozenset({"subagent_fast_model", "subagent_strong_model"})
 
 _FIELD_NAMES = frozenset(field.name for field in fields(LoopConfig))
 
@@ -105,6 +106,12 @@ def _resolve(defaults: LoopConfig, values: dict[str, Any], name: str) -> int:
 
 
 def _coerce(key: str, value: Any) -> Any:
+    if key in _STR_FIELDS:
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            return value.strip()
+        raise RuntimePolicyError(f"runtime_policy.{key} 必须是字符串")
     if isinstance(value, bool):
         raise RuntimePolicyError(f"runtime_policy.{key} 不接受布尔值")
     if key in _FLOAT_FIELDS:
