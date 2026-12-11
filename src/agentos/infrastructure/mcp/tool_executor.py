@@ -108,6 +108,7 @@ class McpToolExecutor:
         timeout_seconds: float,
         session_id: str | None = None,
         task_id: str | None = None,
+        user_id: str | None = None,
         attachments: list[InlineAttachment] | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> ToolResult:
@@ -122,6 +123,7 @@ class McpToolExecutor:
                 timeout_seconds=timeout_seconds,
                 session_id=session_id,
                 task_id=task_id,
+                user_id=user_id,
                 attachments=attachments,
             )
 
@@ -242,9 +244,7 @@ class McpToolLister:
         except ToolExecutorError:
             raise
         except Exception as exc:
-            raise ToolExecutorError(
-                f"MCP 服务端 {url} 的 tools/list 失败：{exc}"
-            ) from exc
+            raise ToolExecutorError(f"MCP 服务端 {url} 的 tools/list 失败：{exc}") from exc
 
         definitions: list[dict[str, Any]] = []
         for tool in getattr(listed, "tools", None) or []:

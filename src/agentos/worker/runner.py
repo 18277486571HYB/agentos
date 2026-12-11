@@ -930,6 +930,9 @@ def _build_tool_executor(
         InlineAttachmentResolverFactory,
     )
     from agentos.infrastructure.tools.inprocess_executor import InProcessToolExecutor
+    from agentos.infrastructure.tools.memory_tools import (
+        set_uow_factory as set_memory_uow_factory,
+    )
     from agentos.infrastructure.tools.ops_tools import set_uow_factory
 
     register_all_builtin_tools()
@@ -938,6 +941,8 @@ def _build_tool_executor(
     set_uow_factory(uow_factory)
     # 管理域只读工具（插件/工具清单）同样按租户库查询，独立注入。
     set_admin_uow_factory(uow_factory)
+    # 跨会话长期记忆工具同样按租户库查询与写入。
+    set_memory_uow_factory(uow_factory)
     sink_factory = None
     if artifact_storage_dir.strip():
         from agentos.infrastructure.storage.local_artifact_store import (

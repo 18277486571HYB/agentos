@@ -78,6 +78,7 @@ class InProcessToolExecutor:
         timeout_seconds: float,
         session_id: str | None = None,
         task_id: str | None = None,
+        user_id: str | None = None,
         attachments: list[InlineAttachment] | None = None,
     ) -> ToolResult:
         fn = _REGISTRY.get(call.tool_name)
@@ -105,6 +106,7 @@ class InProcessToolExecutor:
             tenant_id=tenant_id,
             session_id=session_id,
             task_id=task_id,
+            user_id=user_id,
             attachment_resolver=resolver,
             artifact_sink=sink,
         )

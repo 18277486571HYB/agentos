@@ -30,6 +30,7 @@ from agentos.infrastructure.tools.history_tools import (
     HISTORY_RETRIEVAL_TOOL,
     HISTORY_SEARCH_TOOL,
 )
+from agentos.infrastructure.tools.memory_tools import MEMORY_TOOLS
 from agentos.infrastructure.tools.ops_tools import OPS_TOOLS
 
 if TYPE_CHECKING:
@@ -46,6 +47,14 @@ _BUILTIN_PLUGINS = [
         "description": "在当前会话历史中检索与当前问题相关的参考事件",
         "entry_endpoint": "inprocess://history",
         "tools": [HISTORY_RETRIEVAL_TOOL, HISTORY_SEARCH_TOOL, HISTORY_CHAIN_TOOL],
+    },
+    {
+        "name": "com.chatmov.builtin.memory",
+        "display_name": "跨会话长期记忆",
+        "version": "1.0.0",
+        "description": "按租户与用户作用域跨会话保存、检索与管理长期偏好、约束和项目背景",
+        "entry_endpoint": "inprocess://memory",
+        "tools": MEMORY_TOOLS,
     },
     {
         "name": "com.chatmov.builtin.document",
@@ -430,7 +439,7 @@ async def bootstrap_builtin_plugins(uow_factory: Callable[[], UnitOfWork]) -> No
     LOGGER.info("内置插件预装完成，共 %d 个", len(_BUILTIN_PLUGINS))
 
 
-async def _ensure_plugin_installed(uow: UnitOfWork, plugin_def: dict) -> None:
+async def _ensure_plugin_installed(uow: UnitOfWork, plugin_def: dict[str, Any]) -> None:
     """确保单个内置插件已安装（幂等：已安装时跳过）。"""
     name = plugin_def["name"]
     version = plugin_def["version"]
@@ -518,7 +527,9 @@ async def _ensure_plugin_tools_declared(
     LOGGER.info("内置插件工具声明已同步：%s，新增 %s", plugin_def["name"], added)
 
 
-async def _ensure_tools_registered(uow: UnitOfWork, plugin_def: dict, version: str) -> None:
+async def _ensure_tools_registered(
+    uow: UnitOfWork, plugin_def: dict[str, Any], version: str
+) -> None:
     """将插件内每个工具写入 tool_registry（幂等 upsert，schema 变化时更新）。
 
     用 ``get_any_by_name`` 而非 ``get_by_name``：后者只查 ACTIVE，租户下线某个

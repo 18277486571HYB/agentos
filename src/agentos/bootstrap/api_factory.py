@@ -711,6 +711,9 @@ def create_app(
     app.include_router(artifacts_router.router)
     app.include_router(plugins_router.router)
     app.include_router(skills_router.router)
+    from agentos.interface.routes import memories as memories_router
+
+    app.include_router(memories_router.router)
     from agentos.interface.routes import tools as tools_router
 
     app.include_router(tools_router.router)

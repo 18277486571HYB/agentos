@@ -56,7 +56,7 @@ from agentos.domain.loop import (
     ToolCall,
     ToolResult,
 )
-from agentos.domain.model_history import ToolLoopDiagnostics, estimate_tokens
+from agentos.domain.model_history import ToolLoopDiagnostics, estimate_image_tokens, estimate_tokens
 from agentos.domain.operation import Operation, OperationStatus
 from agentos.domain.ports_settings import SettingsSnapshot
 from agentos.domain.run import AgentRun, AgentStep, RunStatus
@@ -104,10 +104,6 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
-
-# 首轮随消息原生发送的每张图片的保守 Token 估算值（主流多模态高分图约 765~1600 tokens），
-# 计入上下文预算总账，防止图片叠加长历史撞穿模型物理窗口。
-_ESTIMATED_TOKENS_PER_IMAGE = 1024
 
 
 def _catalog_image_mime(extension: str) -> str | None:
@@ -671,7 +667,10 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
 
                 tools_tokens = estimate_tools_tokens(tools)
                 images_tokens = (
-                    len(native_images) * _ESTIMATED_TOKENS_PER_IMAGE
+                    sum(
+                        estimate_image_tokens(img.content, mime_type=img.mime_type)
+                        for img in native_images
+                    )
                     if native_images and not images_stripped and steps_executed == 0
                     else 0
                 )
@@ -1232,16 +1231,24 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         tenant_id: str,
         event_cache: list[AgentEvent] | None,
     ) -> list[AgentEvent]:
-        """按缓存游标增量加载 Session 事件；不支持 after_sequence 的桩实现自动回退全量读取。"""
+        """按压缩锚点与缓存游标增量加载 Session 事件，兼容仅实现基础读取的桩实现。"""
         if event_cache is None or not event_cache:
-            events = list(await event_store.load_session_events(session_id, tenant_id))
+            load_active = getattr(event_store, "load_active_session_events", None)
+            if callable(load_active):
+                events = list(await load_active(session_id, tenant_id))
+            else:
+                events = list(await event_store.load_session_events(session_id, tenant_id))
             if event_cache is not None:
                 event_cache[:] = events
             return events
 
         last_seq = max((event.sequence or 0) for event in event_cache)
         if last_seq <= 0:
-            events = list(await event_store.load_session_events(session_id, tenant_id))
+            load_active = getattr(event_store, "load_active_session_events", None)
+            if callable(load_active):
+                events = list(await load_active(session_id, tenant_id))
+            else:
+                events = list(await event_store.load_session_events(session_id, tenant_id))
             event_cache[:] = events
             return events
 

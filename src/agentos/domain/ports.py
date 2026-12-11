@@ -31,6 +31,7 @@ from agentos.domain.event_chain import EventNavigationNode
 from agentos.domain.event_chunk import EventChunk
 from agentos.domain.execution import Execution, ExecutionLease, ExecutionStatus
 from agentos.domain.loop import DeltaCallback, LoopConfig, ModelResponse
+from agentos.domain.memory import LongTermMemory, MemoryCategory, MemoryScope
 from agentos.domain.operation import Operation
 from agentos.domain.plugin import Plugin, PluginStatus
 from agentos.domain.ports_settings import SettingsRepository
@@ -892,6 +893,55 @@ class ToolAuthorizationRepository(Protocol):
 
 
 @runtime_checkable
+class MemoryRepository(Protocol):
+    """跨会话长期记忆持久化端口（含租户隔离与软删除语义）。"""
+
+    async def upsert(self, memory: LongTermMemory) -> LongTermMemory:
+        """写入记忆；相同 (tenant_id, scope, user_id, memory_key) 的活跃条目幂等覆盖。"""
+        ...
+
+    async def get(self, memory_id: uuid.UUID, tenant_id: str) -> LongTermMemory | None:
+        """按 ID 读取处于 active 状态的长期记忆；不存在返回 None。"""
+        ...
+
+    async def search(
+        self,
+        tenant_id: str,
+        *,
+        user_id: str | None = None,
+        scope: MemoryScope | None = None,
+        category: MemoryCategory | None = None,
+        query: str = "",
+        limit: int = 20,
+        offset: int = 0,
+    ) -> list[LongTermMemory]:
+        """按租户/用户/作用域/分类与关键词检索活跃记忆，按重要度与更新时间倒序。"""
+        ...
+
+    async def touch(
+        self,
+        tenant_id: str,
+        memory_ids: list[uuid.UUID],
+        accessed_at: datetime,
+    ) -> None:
+        """批量刷新被检索命中的记忆最后访问时间。"""
+        ...
+
+    async def soft_delete(
+        self,
+        tenant_id: str,
+        *,
+        memory_id: uuid.UUID | None = None,
+        scope: MemoryScope | None = None,
+        user_id: str | None = None,
+        memory_key: str | None = None,
+        updated_at: datetime,
+    ) -> bool:
+        """软删除匹配记忆；至少删除一条时返回 True。"""
+        ...
+
+
+@runtime_checkable
 class OperationRepository(Protocol):
     """Operation 幂等账本持久化端口。
 
@@ -1121,6 +1171,7 @@ class UnitOfWork(Protocol):
     authorization_snapshot: AuthorizationSnapshotRepository
     plugins: PluginRepository
     skills: SkillRepository
+    memories: MemoryRepository
     settings: SettingsRepository
     outbox: OutboxPort
     admin_queries: AdminQueryRepository

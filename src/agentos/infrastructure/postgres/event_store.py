@@ -34,6 +34,7 @@ def _load_sql(name: str) -> str:
 
 _SQL_INSERT = _load_sql("event_insert.sql")
 _SQL_LIST = _load_sql("event_list.sql")
+_SQL_LIST_ACTIVE = _load_sql("event_list_from_last_compaction.sql")
 _SQL_MAX_SEQUENCE = _load_sql("event_max_sequence.sql")
 _SQL_LATEST_SEQUENCE = _load_sql("event_latest_sequence.sql")
 _SQL_LOCK_SESSION = _load_sql("session_lock.sql")
@@ -154,6 +155,15 @@ class PostgresAgentEventStore:
     ) -> list[AgentEvent]:
         """加载 Session 事件流，可从指定 sequence 后分页加载。"""
         rows = await self._conn.fetch(_SQL_LIST, session_id, tenant_id, after_sequence)
+        return [_row_to_event(r) for r in rows]
+
+    async def load_active_session_events(
+        self,
+        session_id: uuid.UUID,
+        tenant_id: str,
+    ) -> list[AgentEvent]:
+        """按最新上下文压缩点仅加载活跃事件流，避免长会话全量读取已覆盖原文。"""
+        rows = await self._conn.fetch(_SQL_LIST_ACTIVE, session_id, tenant_id)
         return [_row_to_event(r) for r in rows]
 
     async def latest_sequence(self, session_id: uuid.UUID, tenant_id: str) -> int | None:

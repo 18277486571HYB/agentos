@@ -27,6 +27,7 @@ TTL，落后或过期就从进程缓存重建——判定是纯内存操作，�
 
 from __future__ import annotations
 
+import inspect
 import uuid
 from collections.abc import Callable, Collection
 from datetime import UTC, datetime, timedelta
@@ -92,6 +93,7 @@ class EndpointToolExecutor(Protocol):
         timeout_seconds: float,
         session_id: str | None = None,
         task_id: str | None = None,
+        user_id: str | None = None,
         attachments: list[InlineAttachment] | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> ToolResult: ...
@@ -236,18 +238,27 @@ class AuthorizedToolExecutor:
             # durable 提交前的执行闸预检：全部闸（范围/主体/授权/策略/
             # 配额/审批）已放行，endpoint 未分派——真实工具零执行。
             raise ToolPrecheckPassed(f"工具 {call.tool_name!r} 执行闸预检通过（dry-run）")
-        return await self._endpoint_executor.execute_endpoint(
-            call,
-            endpoint=endpoint,
-            tenant_id=tenant_id,
-            run_id=run_id,
-            step_id=step_id,
-            timeout_seconds=timeout_seconds,
-            session_id=session_id,
-            task_id=task_id,
-            attachments=attachments,
-            metadata=tool.metadata,
-        )
+        kwargs: dict[str, Any] = {
+            "endpoint": endpoint,
+            "tenant_id": tenant_id,
+            "run_id": run_id,
+            "step_id": step_id,
+            "timeout_seconds": timeout_seconds,
+            "session_id": session_id,
+            "task_id": task_id,
+            "attachments": attachments,
+            "metadata": tool.metadata,
+        }
+        # 兼容未接受 user_id 的测试桩或旧执行器实现
+        try:
+            params = inspect.signature(self._endpoint_executor.execute_endpoint).parameters
+            if "user_id" in params or any(
+                param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+            ):
+                kwargs["user_id"] = user_id
+        except (TypeError, ValueError):
+            pass
+        return await self._endpoint_executor.execute_endpoint(call, **kwargs)
 
     async def _load_tool(self, name: str, tenant_id: str) -> Tool | None:
         """按名称取当前租户（含平台内置）的 ACTIVE 工具。"""

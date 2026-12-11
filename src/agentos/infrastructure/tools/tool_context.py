@@ -115,6 +115,7 @@ class ToolInvocationContext:
         "session_id",
         "task_id",
         "tenant_id",
+        "user_id",
     )
 
     def __init__(
@@ -123,11 +124,13 @@ class ToolInvocationContext:
         tenant_id: str,
         session_id: str | None = None,
         task_id: str | None = None,
+        user_id: str | None = None,
         attachment_resolver: AttachmentResolver | None = None,
         artifact_sink: ArtifactSink | None = None,
     ) -> None:
         self.tenant_id = tenant_id
         self.session_id = session_id
         self.task_id = task_id
+        self.user_id = user_id
         self.attachment_resolver = attachment_resolver
         self.artifact_sink = artifact_sink

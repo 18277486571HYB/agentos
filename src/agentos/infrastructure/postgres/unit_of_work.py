@@ -34,6 +34,7 @@ from agentos.infrastructure.postgres.event_navigation_repository import (
 )
 from agentos.infrastructure.postgres.event_store import PostgresAgentEventStore
 from agentos.infrastructure.postgres.execution_repository import PostgresExecutionRepository
+from agentos.infrastructure.postgres.memory_repository import PostgresMemoryRepository
 from agentos.infrastructure.postgres.operation_repository import PostgresOperationRepository
 from agentos.infrastructure.postgres.outbox_repository import PostgresOutboxRepository
 from agentos.infrastructure.postgres.plugin_repository import PostgresPluginRepository
@@ -88,6 +89,8 @@ class PostgresUnitOfWork:
         self.tool_auth: PostgresToolAuthorizationRepository
         self.authorization_snapshot: PostgresAuthorizationSnapshotRepository
         self.plugins: PostgresPluginRepository
+        self.skills: PostgresSkillRepository
+        self.memories: PostgresMemoryRepository
         self.settings: PostgresSettingsRepository
         self.admin_queries: PostgresAdminQueryRepository
 
@@ -119,6 +122,7 @@ class PostgresUnitOfWork:
         self.authorization_snapshot = PostgresAuthorizationSnapshotRepository(self._conn)
         self.plugins = PostgresPluginRepository(self._conn)
         self.skills = PostgresSkillRepository(self._conn)
+        self.memories = PostgresMemoryRepository(self._conn)
         self.settings = PostgresSettingsRepository(self._conn)
         self.admin_queries = PostgresAdminQueryRepository(self._conn)
         return self
