@@ -83,10 +83,14 @@ from agentos.runtime.skill_search import (
     skill_search_definition,
 )
 from agentos.runtime.tool_search import (
+    TOOL_INVOKE_NAME,
     TOOL_SEARCH_NAME,
+    estimate_tools_tokens,
     fit_within_budget,
     format_results,
+    invoke_definition,
     search_definition,
+    unwrap_tool_invoke,
 )
 
 if TYPE_CHECKING:
@@ -100,6 +104,10 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
+
+# 首轮随消息原生发送的每张图片的保守 Token 估算值（主流多模态高分图约 765~1600 tokens），
+# 计入上下文预算总账，防止图片叠加长历史撞穿模型物理窗口。
+_ESTIMATED_TOKENS_PER_IMAGE = 1024
 
 
 def _catalog_image_mime(extension: str) -> str | None:
@@ -612,13 +620,16 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         # 附件清单每轮都要注入：上下文每轮从事件流重建，而清单本身不落库，
         # 只在首轮注入会让模型在第一次工具调用后丢掉其余附件的 ID。
         attachment_note = self._attachment_note(attachments, settings)
+        # 任务内增量事件缓存：首步加载一次后，后续步骤仅按 after_sequence 增量拉取新事件，
+        # 避免长会话在多步循环里产生 O(步数 × 事件总数) 的数据库读放大。
+        session_events_cache: list[AgentEvent] = []
 
         try:
             # 3. Agent 主循环：每一轮都从持久化事件重建上下文。
             #
             # 一轮的完整生命周期是：
-            #   重建上下文
-            #     → 加载当前可用工具定义
+            #   加载固定前缀的工具定义（计入本轮 Token 预算）
+            #     → 重建上下文（含全口径预算校验与事务外压缩）
             #     → 恢复上次未完成的工具调用（如有）
             #     → 调用模型
             #     → 持久化 MODEL_RESPONSE / AgentStep / Usage
@@ -632,7 +643,40 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     finish_reason = "cancelled"
                     break
 
-                # 从 EventStore 重建上下文
+                # 先加载本次通用 Agent 配置允许的工具 schema，再重建上下文：
+                # 1) 每轮按当前授权状态重新过滤（闸门 2），撤销后下一轮即失效；
+                # 2) stable_prefix=True 保证超预算时顶层工具数组固定为
+                #    [预算内核心工具..., tools.search, tools.invoke]，后续检索到的扩展工具
+                #    经 tools.invoke 调用，不改写顶层 tools 数组从而保护大模型 Prefix Cache；
+                # 3) 提前得到完整 tools 列表，把工具 Schema 与首轮图片 Token 纳入上下文总账。
+                tools, _truncated = await self._load_tool_definitions(
+                    tenant_id=tenant_id,
+                    user_id=session_user_id,
+                    tool_names=list(agent_config.get("tool_names", [])),
+                    discovered=discovered_tools or (),
+                    budget_bytes=loop_config.tool_injection_budget_bytes,
+                    stable_prefix=True,
+                )
+                injected_tool_names = frozenset(
+                    d.name for d in tools if d.name not in {TOOL_SEARCH_NAME, TOOL_INVOKE_NAME}
+                )
+
+                # Skill 元能力注入：Session 配置了 skill_names 时追加只读元工具，
+                # 固定排在业务工具之后，同样计入最终上下文 Token 总账。
+                skill_definitions = await self._load_skill_definitions(
+                    tenant_id=tenant_id, session_skill_names=session_skill_names
+                )
+                if skill_definitions:
+                    tools = tools + skill_definitions
+
+                tools_tokens = estimate_tools_tokens(tools)
+                images_tokens = (
+                    len(native_images) * _ESTIMATED_TOKENS_PER_IMAGE
+                    if native_images and not images_stripped and steps_executed == 0
+                    else 0
+                )
+
+                # 从 EventStore 增量重建上下文（含工具 Schema 与图片 Token 总账）
                 ctx = await self._rebuild_context(
                     run_id=run.id,
                     session_id=session_id,
@@ -642,46 +686,10 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     input_message=input_message,
                     task_id=task_id,
                     attachment_note=attachment_note,
+                    tools_tokens=tools_tokens,
+                    images_tokens=images_tokens,
+                    event_cache=session_events_cache,
                 )
-
-                # 加载本次通用 Agent 配置允许的工具 schema，注入给模型。
-                # 每轮都按当前授权状态重新过滤（闸门 2）：会话创建后被撤销的
-                # 工具在下一轮就不再注入，无需重建会话。
-                tools, truncated = await self._load_tool_definitions(
-                    tenant_id=tenant_id,
-                    user_id=session_user_id,
-                    tool_names=list(agent_config.get("tool_names", [])),
-                    discovered=discovered_tools or (),
-                    budget_bytes=loop_config.tool_injection_budget_bytes,
-                )
-                if truncated and discovered_tools is None:
-                    # 首次触发检索模式：Worker 崩溃重放时，上一轮检索到的工具
-                    # 只剩事件流里的记录，据此重建。重建为空（本会话从未检索过）
-                    # 时沿用第一次的注入结果，不再多查一次注册表。
-                    rebuilt = await self._load_discovered_tool_names(
-                        session_id=session_id, tenant_id=tenant_id
-                    )
-                    if rebuilt:
-                        discovered_tools = rebuilt
-                        tools, _ = await self._load_tool_definitions(
-                            tenant_id=tenant_id,
-                            user_id=session_user_id,
-                            tool_names=list(agent_config.get("tool_names", [])),
-                            discovered=discovered_tools,
-                            budget_bytes=loop_config.tool_injection_budget_bytes,
-                        )
-                    else:
-                        discovered_tools = set()
-                injected_tool_names = frozenset(d.name for d in tools)
-
-                # Skill 元能力注入：Session 配置了 skill_names 时追加三个只读
-                # 元工具（search / load / read_resource）。它们不是业务工具，
-                # 不占工具注入预算，也不参与 tools.search 的 exclude 集合。
-                skill_definitions = await self._load_skill_definitions(
-                    tenant_id=tenant_id, session_skill_names=session_skill_names
-                )
-                if skill_definitions:
-                    tools = tools + skill_definitions
 
                 # 如果上一轮已经把 assistant 的 tool_calls 写入事件，但 Worker 在
                 # 写 TOOL_RESULT 前崩溃，ContextEngine 会把这些调用标成 pending。
@@ -1216,6 +1224,49 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
             steps = await u.runs.list_steps(tenant_id=tenant_id, run_id=run_id)
         return len(steps)
 
+    @staticmethod
+    async def _load_events_incremental(
+        event_store: Any,
+        *,
+        session_id: uuid.UUID,
+        tenant_id: str,
+        event_cache: list[AgentEvent] | None,
+    ) -> list[AgentEvent]:
+        """按缓存游标增量加载 Session 事件；不支持 after_sequence 的桩实现自动回退全量读取。"""
+        if event_cache is None or not event_cache:
+            events = list(await event_store.load_session_events(session_id, tenant_id))
+            if event_cache is not None:
+                event_cache[:] = events
+            return events
+
+        last_seq = max((event.sequence or 0) for event in event_cache)
+        if last_seq <= 0:
+            events = list(await event_store.load_session_events(session_id, tenant_id))
+            event_cache[:] = events
+            return events
+
+        try:
+            delta = list(
+                await event_store.load_session_events(
+                    session_id,
+                    tenant_id,
+                    after_sequence=last_seq,
+                )
+            )
+        except TypeError:
+            events = list(await event_store.load_session_events(session_id, tenant_id))
+            event_cache[:] = events
+            return events
+
+        if delta:
+            known_seqs = {event.sequence for event in event_cache if event.sequence is not None}
+            for item in delta:
+                if item.sequence is None or item.sequence not in known_seqs:
+                    event_cache.append(item)
+                    if item.sequence is not None:
+                        known_seqs.add(item.sequence)
+        return list(event_cache)
+
     async def _rebuild_context(
         self,
         *,
@@ -1227,12 +1278,15 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         task_id: uuid.UUID,
         input_message: str | None,
         attachment_note: str | None = None,
+        tools_tokens: int = 0,
+        images_tokens: int = 0,
+        event_cache: list[AgentEvent] | None = None,
     ) -> AgentContext:
         """在当前 UoW 中从持久化事件恢复本轮模型上下文。
 
-        ``instructions`` 和 ``attachment_note`` 不属于 EventStore 历史，但会被
-        作为本轮提示词的一部分计入预算。先用同一份 ``reserved_tokens`` 判断
-        是否需要压缩，再用同一份数值执行最终预算校验，避免前后口径不一致。
+        ``instructions``、``attachment_note``、``tools_tokens`` 与 ``images_tokens``
+        不属于 EventStore 历史，但都会消耗本轮模型输入窗口。先用同一份 ``reserved_tokens``
+        判断是否需要压缩，再用同一份数值执行最终预算校验，保证压缩触发与预算门禁口径闭合。
         ``attachment_note`` 最终会插在最后一条 user 消息之后；它只包含附件
         ID、文件名、类型和大小，不包含文件内容。
         """
@@ -1242,12 +1296,19 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 estimate_tokens(instructions)
                 + estimate_tokens(self._platform_instructions)
                 + estimate_tokens(attachment_note or "")
+                + max(0, tools_tokens)
+                + max(0, images_tokens)
             )
-            # 事务 1（短只读）：仅加载当前会话事件快照，随后立即关闭事务并归还连接，
-            # 避免后续远端摘要 LLM 调用长时间占用 PostgreSQL 连接池。
+            # 事务 1（短只读）：仅加载当前会话事件快照（多步内按游标增量读取），随后立即关闭
+            # 事务并归还连接，避免后续远端摘要 LLM 调用长时间占用 PostgreSQL 连接池。
             read_uow = self._uow_factory()
             async with read_uow as u:
-                events = await u.events.load_session_events(session_id, tenant_id)
+                events = await self._load_events_incremental(
+                    u.events,
+                    session_id=session_id,
+                    tenant_id=tenant_id,
+                    event_cache=event_cache,
+                )
 
             detached_engine = self._context_engine_factory(cast(EventStore, _DetachedEventStore()))
             if callable(getattr(detached_engine, "prepare_compression", None)) and callable(
@@ -1264,10 +1325,15 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     extra_tokens=reserved_tokens,
                 )
                 if draft is not None:
-                    # 事务 2（短写事务）：重新读取最新事件做并发防重校验并落库。
+                    # 事务 2（短写事务）：增量补齐摘要期间可能新增的事件做并发防重校验并落库。
                     write_uow = self._uow_factory()
                     async with write_uow as u:
-                        latest_events = await u.events.load_session_events(session_id, tenant_id)
+                        latest_events = await self._load_events_incremental(
+                            u.events,
+                            session_id=session_id,
+                            tenant_id=tenant_id,
+                            event_cache=event_cache,
+                        )
                         write_engine = self._context_engine_factory(u.events)
                         compression = await write_engine.commit_compression_draft(
                             draft,
@@ -1279,6 +1345,8 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                         compression.event,
                         *(event for event in latest_events if (event.sequence or 0) > cutoff),
                     ]
+                    if event_cache is not None:
+                        event_cache[:] = events
                 context = await detached_engine.build(
                     instructions=instructions,
                     platform_instructions=self._platform_instructions,
@@ -1314,6 +1382,8 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                             fallback_compression.event,
                             *(event for event in events if (event.sequence or 0) > cutoff),
                         ]
+                        if event_cache is not None:
+                            event_cache[:] = events
                     context = await engine.build(
                         instructions=instructions,
                         platform_instructions=self._platform_instructions,
@@ -1340,6 +1410,8 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     estimate_tokens(instructions)
                     + estimate_tokens(self._platform_instructions)
                     + estimate_tokens(attachment_note or "")
+                    + max(0, tools_tokens)
+                    + max(0, images_tokens)
                 )
                 context = await engine.build(
                     instructions=instructions,
@@ -1778,6 +1850,60 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
 
         返回本次检索新命中的工具名（非检索工具恒为空列表）。
         """
+        # tools.invoke 稳定前缀代理工具解包：保留原 tool_call.id 维持协议配对与幂等账本，
+        # 其余全部走目标业务工具的 durable 判定、授权/审批四道闸门与审计落账，零权限绕过。
+        invoked_via: str | None = None
+        effective_call = tool_call
+        if tool_call.tool_name == TOOL_INVOKE_NAME:
+            try:
+                effective_call = unwrap_tool_invoke(
+                    tool_call,
+                    forbidden_targets=_SKILL_TOOL_NAMES,
+                )
+                invoked_via = TOOL_INVOKE_NAME
+            except ValueError as exc:
+                invalid_op_id = f"op-{task_id}-{tool_call.id}"
+                invalid_op = Operation.create(
+                    operation_id=invalid_op_id,
+                    tenant_id=tenant_id,
+                    category=f"tool_call.{TOOL_INVOKE_NAME}",
+                    intent=f"执行代理工具 {TOOL_INVOKE_NAME}（step_index={step_index}）",
+                    metadata={"tool_call_id": tool_call.id, "tool_name": TOOL_INVOKE_NAME},
+                ).mark_failed(result_summary="invalid_tool_invoke_args")
+                invalid_event = AgentEvent.create(
+                    tenant_id=tenant_id,
+                    session_id=session_id,
+                    event_type=EventType.TOOL_ERROR,
+                    task_id=task_id,
+                    step_index=step_index,
+                    correlation_id=tool_call.id,
+                    payload={
+                        "tool_call_id": tool_call.id,
+                        "tool_call_index": tool_call_index,
+                        "tool_name": TOOL_INVOKE_NAME,
+                        "error": str(exc),
+                        "operation_id": invalid_op_id,
+                    },
+                )
+                uow_invalid = self._uow_factory()
+                async with uow_invalid as u_inv:
+                    await self._lock_session_for_write(
+                        u_inv,
+                        session_id=session_id,
+                        tenant_id=tenant_id,
+                    )
+                    await self._lock_current_lease(
+                        u_inv,
+                        task_id=task_id,
+                        lease_worker_id=lease_worker_id,
+                        fencing_token=fencing_token,
+                    )
+                    await u_inv.operations.save(invalid_op)
+                    persisted_inv = await u_inv.events.append(invalid_event)
+                    await self._publish_index_message(u_inv, persisted_inv)
+                    await u_inv.commit()
+                return []
+
         # durable 判定先行：工具注册声明 durable 且 ExecutionClient 已注入时，
         # 授权/审批闸仍由 AuthorizedToolExecutor 承担（见 _submit_durable_execution
         # 的预检执行），Operation 由 ExecutionService 用 execution id 派生创建，
@@ -1785,32 +1911,39 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         durable_tool: Any | None = None
         if (
             self._execution_client is not None
-            and tool_call.tool_name not in _SKILL_TOOL_NAMES
-            and tool_call.tool_name != TOOL_SEARCH_NAME
+            and effective_call.tool_name not in _SKILL_TOOL_NAMES
+            and effective_call.tool_name != TOOL_SEARCH_NAME
         ):
-            durable_tool = await self._load_registered_tool(tool_call.tool_name, tenant_id)
+            durable_tool = await self._load_registered_tool(effective_call.tool_name, tenant_id)
             if durable_tool is not None and durable_tool.execution_policy != "durable":
                 durable_tool = None
 
         if durable_tool is None:
             # 稳定派生：与 durable 路径同口径，确保恢复重入时能查到同一条账本，
             # 避免崩溃后新建随机 operation_id 盲重跑外部副作用。
-            operation_id = f"op-{task_id}-{tool_call.id}"
+            operation_id = f"op-{task_id}-{effective_call.id}"
         else:
             # 稳定派生：与 ExecutionService 建单的 operation_id 同源，
             # 预检执行与提交共用同一条账本记录。
-            operation_id = f"exec-{task_id}-{tool_call.id}"
+            operation_id = f"exec-{task_id}-{effective_call.id}"
 
         # 写 Operation PENDING（外部副作用意图记录）；先查已有账本防盲重跑。
+        op_metadata: dict[str, Any] = {
+            "tool_call_id": effective_call.id,
+            "tool_name": effective_call.tool_name,
+        }
+        if invoked_via is not None:
+            op_metadata["invoked_via"] = invoked_via
         op = Operation.create(
             operation_id=operation_id,
             tenant_id=tenant_id,
-            category=f"tool_call.{tool_call.tool_name}",
-            intent=f"执行工具 {tool_call.tool_name}（step_index={step_index}）",
-            metadata={"tool_call_id": tool_call.id, "tool_name": tool_call.tool_name},
+            category=f"tool_call.{effective_call.tool_name}",
+            intent=f"执行工具 {effective_call.tool_name}（step_index={step_index}）",
+            metadata=op_metadata,
         )
         is_readonly_meta = (
-            tool_call.tool_name == TOOL_SEARCH_NAME or tool_call.tool_name in _SKILL_TOOL_NAMES
+            effective_call.tool_name == TOOL_SEARCH_NAME
+            or effective_call.tool_name in _SKILL_TOOL_NAMES
         )
         uow = self._uow_factory()
         async with uow as u:
@@ -1835,23 +1968,26 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 # 崩溃恢复重入且账本已进入 UNKNOWN / SUCCESS：禁止盲重跑外部副作用，
                 # 明确写 TOOL_ERROR 告知模型或转人工核查。
                 guard_msg = (
-                    f"工具 {tool_call.tool_name!r} 已有账本状态 {existing_op.status.value}，"
+                    f"工具 {effective_call.tool_name!r} 已有账本状态 {existing_op.status.value}，"
                     "为避免重复外部副作用已阻止重跑，请人工核查"
                 )
+                guard_payload: dict[str, Any] = {
+                    "tool_call_id": effective_call.id,
+                    "tool_call_index": tool_call_index,
+                    "tool_name": effective_call.tool_name,
+                    "error": guard_msg,
+                    "operation_id": operation_id,
+                }
+                if invoked_via is not None:
+                    guard_payload["invoked_via"] = invoked_via
                 guard_event = AgentEvent.create(
                     tenant_id=tenant_id,
                     session_id=session_id,
                     event_type=EventType.TOOL_ERROR,
                     task_id=task_id,
                     step_index=step_index,
-                    correlation_id=tool_call.id,
-                    payload={
-                        "tool_call_id": tool_call.id,
-                        "tool_call_index": tool_call_index,
-                        "tool_name": tool_call.tool_name,
-                        "error": guard_msg,
-                        "operation_id": operation_id,
-                    },
+                    correlation_id=effective_call.id,
+                    payload=guard_payload,
                 )
                 persisted_guard = await u.events.append(guard_event)
                 await self._publish_index_message(u, persisted_guard)
@@ -1859,7 +1995,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 LOGGER.warning(
                     "Operation 账本已处终态，阻止 inline 工具盲重跑",
                     extra={
-                        "tool_name": tool_call.tool_name,
+                        "tool_name": effective_call.tool_name,
                         "operation_id": operation_id,
                         "operation_status": existing_op.status.value,
                     },
@@ -1878,12 +2014,12 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         final_op: Operation
         cancellation_requested = False
         try:
-            if tool_call.tool_name == TOOL_SEARCH_NAME:
+            if effective_call.tool_name == TOOL_SEARCH_NAME:
                 # 检索是 Loop 的元能力，不是租户业务工具：范围由 Loop 用与执行
                 # 闸门相同的主体授权判定，不接受模型指定的范围。
                 result, discovered = await self._await_with_cancel(
                     self._run_tool_search(
-                        tool_call=tool_call,
+                        tool_call=effective_call,
                         tenant_id=tenant_id,
                         user_id=user_id,
                         session_tool_names=session_tool_names,
@@ -1894,13 +2030,13 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     ),
                     cancel_event,
                 )
-            elif tool_call.tool_name in _SKILL_TOOL_NAMES:
+            elif effective_call.tool_name in _SKILL_TOOL_NAMES:
                 # Skill 元能力：与 tools.search 同级，不经执行器、不走审批闸——
                 # 它们只读知识内容，不产生外部副作用。范围以 Session 配置为
                 # 唯一来源，范围外/未启用一律拒绝。
                 result, skill_anchor = await self._await_with_cancel(
                     self._run_skill_tool(
-                        tool_call=tool_call,
+                        tool_call=effective_call,
                         tenant_id=tenant_id,
                         session_skill_names=session_skill_names,
                         session_skill_versions=session_skill_versions,
@@ -1916,7 +2052,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     # 闸序保留：先走一遍执行闸的预检（授权/范围/审批，dry-run
                     # 不真正分派 endpoint），闸通过才允许提交 Execution。
                     await self._precheck_tool_gates(
-                        tool_call=tool_call,
+                        tool_call=effective_call,
                         tenant_id=tenant_id,
                         run_id=run_id,
                         task_id=task_id,
@@ -1931,7 +2067,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                         task_id=task_id,
                         run_id=run_id,
                         step_index=step_index,
-                        tool_call=tool_call,
+                        tool_call=effective_call,
                         tool=durable_tool,
                         user_id=user_id,
                         operation_id=operation_id,
@@ -1943,36 +2079,36 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                         # Worker 完成后由 Completion Handler 恢复任务补结果。
                         raise _ExecutionPending(
                             execution_id=str(execution.id),
-                            tool_call_id=tool_call.id,
-                            tool_name=tool_call.tool_name,
+                            tool_call_id=effective_call.id,
+                            tool_name=effective_call.tool_name,
                         )
                     if execution.status == ExecutionStatus.SUCCEEDED:
                         # 幂等命中且已完成（恢复重提）：直接读结果当成本轮结果。
                         assert self._execution_client is not None
                         output = await self._execution_client.load_result(execution)
                         result = ToolResult(
-                            tool_call_id=tool_call.id, output=output or "", error=None
+                            tool_call_id=effective_call.id, output=output or "", error=None
                         )
                     elif execution.status == ExecutionStatus.UNKNOWN:
                         result = ToolResult(
-                            tool_call_id=tool_call.id,
+                            tool_call_id=effective_call.id,
                             output="",
                             error="execution_unknown",
                         )
                     else:
                         # FAILED / CANCELLED / TIMED_OUT：按执行器错误反馈模型。
                         result = ToolResult(
-                            tool_call_id=tool_call.id,
+                            tool_call_id=effective_call.id,
                             output="",
                             error=f"execution_{execution.status.value}",
                         )
                 else:
                     result = await self._await_with_cancel(
                         self._tool_executor.execute(
-                            tool_call,
+                            effective_call,
                             tenant_id=tenant_id,
                             run_id=str(run_id),
-                            step_id=tool_call.id,
+                            step_id=effective_call.id,
                             timeout_seconds=timeout_seconds,
                             session_id=str(session_id),
                             task_id=str(task_id),
@@ -1995,9 +2131,9 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 final_op = op.mark_unknown(result_summary="tool returned an error")
                 event_type = EventType.TOOL_ERROR
                 event_payload = {
-                    "tool_call_id": tool_call.id,
+                    "tool_call_id": effective_call.id,
                     "tool_call_index": tool_call_index,
-                    "tool_name": tool_call.tool_name,
+                    "tool_name": effective_call.tool_name,
                     "error": "tool_result_error",
                     "operation_id": operation_id,
                 }
@@ -2005,15 +2141,14 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 final_op = op.mark_success(result_summary=result.output[:256])
                 event_type = EventType.TOOL_RESULT
                 event_payload = {
-                    "tool_call_id": tool_call.id,
+                    "tool_call_id": effective_call.id,
                     "tool_call_index": tool_call_index,
-                    "tool_name": tool_call.tool_name,
+                    "tool_name": effective_call.tool_name,
                     "output": result.output,
                     "operation_id": operation_id,
                 }
                 if discovered:
-                    # 检索命中清单写进事件：Worker 崩溃重放时据此重建已发现集合，
-                    # 否则模型的 pending tool_call 会指向本轮未注入的工具。
+                    # 检索命中清单写进事件：保留审计与历史兼容字段。
                     event_payload["discovered_tools"] = sorted(discovered)
                 if skill_anchor:
                     # Skill 版本锚点写进事件：恢复时优先用已持久化的加载结果，
@@ -2027,40 +2162,47 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 if context_policy is not None:
                     # 临时检索类结果当轮可见，但压缩摘要与后续任务的基础上下文排除。
                     event_payload["context_policy"] = context_policy
+            if invoked_via is not None:
+                event_payload["invoked_via"] = invoked_via
         except _LoopCancelled:
             # 取消底层调用后，副作用结果仍可能未知，先写 UNKNOWN 再停止 Loop。
             cancellation_requested = True
             final_op = op.mark_unknown(result_summary="tool execution cancelled")
             event_type = EventType.TOOL_ERROR
             event_payload = {
-                "tool_call_id": tool_call.id,
+                "tool_call_id": effective_call.id,
                 "tool_call_index": tool_call_index,
-                "tool_name": tool_call.tool_name,
+                "tool_name": effective_call.tool_name,
                 "error": "tool_cancelled",
                 "operation_id": operation_id,
             }
+            if invoked_via is not None:
+                event_payload["invoked_via"] = invoked_via
         except ToolApprovalRequiredError as exc:
             # 高危工具等待人工审批：副作用确定未发出，Operation 保持 PENDING
             # （PENDING 语义即「副作用意图已记录、尚未执行」），恢复执行时由
             # 审批闸按审批单状态裁决继续或拒绝。写 APPROVAL_REQUESTED 事件后
             # 上抛挂起信号，由 _run_task 收敛为 waiting_approval。
             final_op = op  # 保持 PENDING，不落终态
+            approval_payload: dict[str, Any] = {
+                "approval_id": exc.approval_id,
+                "tool_call_id": effective_call.id,
+                "tool_call_index": tool_call_index,
+                "tool_name": effective_call.tool_name,
+                "operation_id": operation_id,
+                "prompt": exc.prompt,
+                "expires_at": exc.expires_at,
+            }
+            if invoked_via is not None:
+                approval_payload["invoked_via"] = invoked_via
             approval_event = AgentEvent.create(
                 tenant_id=tenant_id,
                 session_id=session_id,
                 event_type=EventType.APPROVAL_REQUESTED,
                 task_id=task_id,
                 step_index=step_index,
-                correlation_id=tool_call.id,
-                payload={
-                    "approval_id": exc.approval_id,
-                    "tool_call_id": tool_call.id,
-                    "tool_call_index": tool_call_index,
-                    "tool_name": tool_call.tool_name,
-                    "operation_id": operation_id,
-                    "prompt": exc.prompt,
-                    "expires_at": exc.expires_at,
-                },
+                correlation_id=effective_call.id,
+                payload=approval_payload,
             )
             uow_ap = self._uow_factory()
             async with uow_ap as uap:
@@ -2081,8 +2223,8 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 await uap.commit()
             raise _ApprovalRequested(
                 approval_id=exc.approval_id,
-                tool_call_id=tool_call.id,
-                tool_name=tool_call.tool_name,
+                tool_call_id=effective_call.id,
+                tool_name=effective_call.tool_name,
                 operation_id=operation_id,
                 final_op=final_op,
                 discovered=discovered,
@@ -2093,40 +2235,46 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
             final_op = op.mark_failed(result_summary=f"approval_{exc.denial_kind}")
             event_type = EventType.TOOL_ERROR
             event_payload = {
-                "tool_call_id": tool_call.id,
+                "tool_call_id": effective_call.id,
                 "tool_call_index": tool_call_index,
-                "tool_name": tool_call.tool_name,
+                "tool_name": effective_call.tool_name,
                 "error": "approval_denied",
                 "denial_kind": exc.denial_kind,
                 "approval_id": exc.approval_id,
                 "operation_id": operation_id,
             }
+            if invoked_via is not None:
+                event_payload["invoked_via"] = invoked_via
         except (ToolNotFoundError, ToolAuthorizationError) as exc:
             # 工具不存在或权限不足可确定未发出副作用，记录 FAILED。
             final_op = op.mark_failed(result_summary=type(exc).__name__)
             event_type = EventType.TOOL_ERROR
             event_payload = {
-                "tool_call_id": tool_call.id,
+                "tool_call_id": effective_call.id,
                 "tool_call_index": tool_call_index,
-                "tool_name": tool_call.tool_name,
+                "tool_name": effective_call.tool_name,
                 "error": type(exc).__name__,
                 "operation_id": operation_id,
             }
+            if invoked_via is not None:
+                event_payload["invoked_via"] = invoked_via
         except ToolExecutorError as exc:
             # 超时、连接错误及其他执行器错误无法证明副作用结果，记录 UNKNOWN。
             final_op = op.mark_unknown(result_summary=type(exc).__name__)
             event_type = EventType.TOOL_ERROR
             event_payload = {
-                "tool_call_id": tool_call.id,
+                "tool_call_id": effective_call.id,
                 "tool_call_index": tool_call_index,
-                "tool_name": tool_call.tool_name,
+                "tool_name": effective_call.tool_name,
                 "error": type(exc).__name__,
                 "operation_id": operation_id,
             }
+            if invoked_via is not None:
+                event_payload["invoked_via"] = invoked_via
             LOGGER.warning(
                 "工具调用异常，Operation 标记为 UNKNOWN",
                 extra={
-                    "tool_name": tool_call.tool_name,
+                    "tool_name": effective_call.tool_name,
                     "operation_id": operation_id,
                     "error_type": type(exc).__name__,
                 },
@@ -2142,16 +2290,18 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
             final_op = op.mark_unknown(result_summary=type(exc).__name__)
             event_type = EventType.TOOL_ERROR
             event_payload = {
-                "tool_call_id": tool_call.id,
+                "tool_call_id": effective_call.id,
                 "tool_call_index": tool_call_index,
-                "tool_name": tool_call.tool_name,
+                "tool_name": effective_call.tool_name,
                 "error": type(exc).__name__,
                 "operation_id": operation_id,
             }
+            if invoked_via is not None:
+                event_payload["invoked_via"] = invoked_via
             LOGGER.warning(
                 "工具调用异常，Operation 标记为 UNKNOWN",
                 extra={
-                    "tool_name": tool_call.tool_name,
+                    "tool_name": effective_call.tool_name,
                     "operation_id": operation_id,
                     "error_type": type(exc).__name__,
                 },
@@ -2694,7 +2844,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         return (
             ToolResult(
                 tool_call_id=tool_call.id,
-                output=format_results(hits),
+                output=format_results(hits, include_schema=True),
                 error=None,
             ),
             names,
@@ -2867,6 +3017,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         tool_names: list[str],
         discovered: Collection[str] = (),
         budget_bytes: int | None = None,
+        stable_prefix: bool = False,
     ) -> tuple[list[Any], bool]:
         """从注册表加载当前可用工具的定义，返回（定义列表，是否因预算截断）。
 
@@ -2874,10 +3025,10 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         工具不存在或非 ACTIVE 时跳过；已不在该用户授权范围内时也跳过
         （闸门 2：按当时授权状态实时过滤，撤销后下一轮即失效）。
 
-        注入受 ``tool_injection_budget_bytes`` 约束：装得下就全量注入，行为与
-        引入预算前一致；装不下时按配置顺序填满预算，并追加 ``tools.search``，
-        由模型按关键词检索其余工具。``discovered`` 是此前检索命中的工具，无论
-        预算如何都会注入——模型已经选中它们，再让它搜一遍只是浪费一步。
+        注入受 ``tool_injection_budget_bytes`` 约束：装得下就全量注入；装不下时按配置顺序
+        填满预算。``stable_prefix=True``（主循环默认）时不再把检索命中的 ``discovered``
+        动态改写进顶层工具列表，而是固定追加 ``tools.search`` 与 ``tools.invoke``，保证
+        模型前缀 KV Cache 不因工具发现而全量失效。
         """
         from agentos.runtime.model_gateway import ToolDefinition
 
@@ -2903,9 +3054,9 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         permitted = [t for t in callable_tools if t.name in allowed]
         selected, truncated = fit_within_budget(permitted, budget)
 
-        if truncated:
+        if truncated and not stable_prefix:
             chosen = {t.name for t in selected}
-            # 检索命中的工具无条件追加：它们可能正好是被预算挡在外面的那些。
+            # 兼容直接调用方的旧语义：未启用稳定前缀模式时将命中工具追加进顶层列表。
             selected = selected + [
                 t for t in permitted if t.name in discovered and t.name not in chosen
             ]
@@ -2920,6 +3071,8 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         ]
         if truncated:
             definitions.append(search_definition())
+            if stable_prefix:
+                definitions.append(invoke_definition())
 
         if len(definitions) < len(tool_names):
             injected = {d.name for d in definitions}

@@ -32,7 +32,11 @@ def build_new_api_adapter(*, config: object, http_client: object) -> AIAdapterBu
     )
     usage_adapter = NewApiUsageAdapter()
     return AIAdapterBundle(
-        model=NewApiModelAdapter(client, usage_adapter=usage_adapter),
+        model=NewApiModelAdapter(
+            client,
+            usage_adapter=usage_adapter,
+            enable_explicit_cache_control=typed_config.enable_explicit_cache_control,
+        ),
         embedding=NewApiEmbeddingAdapter(
             client,
             model=typed_config.embedding_model,

@@ -26,17 +26,68 @@ from agentos.runtime.model_gateway import ProviderAdapter
 LOGGER = logging.getLogger(__name__)
 
 
+_EPHEMERAL_CACHE_CONTROL: dict[str, str] = {"type": "ephemeral"}
+
+
+def _canonicalize_json(value: Any) -> Any:
+    """递归按键名排序规范化 JSON 结构，消除 PG JSONB 反序列化键序漂移对前缀缓存的扰动。"""
+    if isinstance(value, dict):
+        return {k: _canonicalize_json(value[k]) for k in sorted(value)}
+    if isinstance(value, list):
+        return [_canonicalize_json(item) for item in value]
+    return value
+
+
+def _supports_explicit_cache_control(model: str) -> bool:
+    """判断模型渠道是否需要显式 Anthropic 风格 cache_control 断点。"""
+    return "claude" in model.lower()
+
+
+def _attach_message_cache_control(message_payload: dict[str, Any]) -> bool:
+    """为单条消息内容的末尾块附加 ephemeral cache_control；无法附加时返回 False。"""
+    content = message_payload.get("content")
+    if isinstance(content, str):
+        if not content:
+            return False
+        message_payload["content"] = [
+            {
+                "type": "text",
+                "text": content,
+                "cache_control": dict(_EPHEMERAL_CACHE_CONTROL),
+            }
+        ]
+        return True
+    if isinstance(content, list) and content:
+        last_block = content[-1]
+        if isinstance(last_block, dict):
+            last_block["cache_control"] = dict(_EPHEMERAL_CACHE_CONTROL)
+            return True
+    return False
+
+
 class NewApiModelAdapter(ProviderAdapter):
-    """Translate AgentOS model calls to New API chat completions."""
+    """将 AgentOS 模型调用翻译为 New API 的 OpenAI 兼容请求。"""
 
     def __init__(
         self,
         client: NewApiClient,
         *,
         usage_adapter: AIUsageAdapter | None = None,
+        enable_explicit_cache_control: bool = True,
     ) -> None:
         self._client = client
         self._usage_adapter = usage_adapter if usage_adapter is not None else NewApiUsageAdapter()
+        self._enable_explicit_cache_control = enable_explicit_cache_control
+
+    def _should_apply_cache_control(self, model_config: dict[str, Any]) -> bool:
+        """决定本次请求是否注入显式 cache_control 断点。"""
+        override = model_config.get("prompt_cache_control")
+        if isinstance(override, bool):
+            return override
+        if not self._enable_explicit_cache_control:
+            return False
+        model = str(model_config.get("model", "")).strip()
+        return _supports_explicit_cache_control(model)
 
     async def complete(
         self,
@@ -46,24 +97,53 @@ class NewApiModelAdapter(ProviderAdapter):
         model_config: dict[str, Any],
     ) -> ModelResponse:
         operation_id = str(uuid.uuid4())
+        apply_cache_control = self._should_apply_cache_control(model_config)
         payload = self._build_payload(
             messages=messages,
             tools=tools,
             model_config=model_config,
             stream=False,
+            apply_cache_control=apply_cache_control,
         )
         try:
             body, request_id = await self._client.post_json(
                 "/chat/completions", payload, operation_id=operation_id
             )
         except NewApiError as exc:
-            LOGGER.warning("New API chat request failed", extra={"operation_id": operation_id})
-            raise ExternalDependencyError(
-                "new_api",
-                operation_id,
-                retryable=exc.retryable,
-                status_code=exc.status_code or None,
-            ) from exc
+            if apply_cache_control and exc.status_code == 400:
+                LOGGER.warning(
+                    "上游模型渠道拒绝了显式 cache_control 断点，自动回退为标准前缀请求",
+                    extra={"operation_id": operation_id, "model": model_config.get("model", "")},
+                )
+                fallback_payload = self._build_payload(
+                    messages=messages,
+                    tools=tools,
+                    model_config=model_config,
+                    stream=False,
+                    apply_cache_control=False,
+                )
+                try:
+                    body, request_id = await self._client.post_json(
+                        "/chat/completions", fallback_payload, operation_id=operation_id
+                    )
+                except NewApiError as fallback_exc:
+                    LOGGER.warning(
+                        "New API 聊天请求回退后仍失败", extra={"operation_id": operation_id}
+                    )
+                    raise ExternalDependencyError(
+                        "new_api",
+                        operation_id,
+                        retryable=fallback_exc.retryable,
+                        status_code=fallback_exc.status_code or None,
+                    ) from fallback_exc
+            else:
+                LOGGER.warning("New API 聊天请求失败", extra={"operation_id": operation_id})
+                raise ExternalDependencyError(
+                    "new_api",
+                    operation_id,
+                    retryable=exc.retryable,
+                    status_code=exc.status_code or None,
+                ) from exc
         return self._parse_response(
             body,
             operation_id=operation_id,
@@ -120,11 +200,13 @@ class NewApiModelAdapter(ProviderAdapter):
     ) -> ModelResponse:
         """聚合流式文本和 tool-call delta，直到得到完整 ModelResponse。"""
         operation_id = str(uuid.uuid4())
+        apply_cache_control = self._should_apply_cache_control(model_config)
         payload = self._build_payload(
             messages=messages,
             tools=tools,
             model_config=model_config,
             stream=True,
+            apply_cache_control=apply_cache_control,
         )
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
@@ -142,10 +224,11 @@ class NewApiModelAdapter(ProviderAdapter):
                     captured_request_id = value.strip()
                     break
 
-        try:
+        async def _consume_stream(request_payload: dict[str, Any]) -> None:
+            nonlocal finish_reason, native_finish_reason, usage_body
             async for chunk in self._client.stream_sse(
                 "/chat/completions",
-                payload,
+                request_payload,
                 operation_id=operation_id,
                 on_response_headers=_capture_headers,
             ):
@@ -182,14 +265,48 @@ class NewApiModelAdapter(ProviderAdapter):
                     native_finish_reason = str(raw_native)
                 if isinstance(chunk.get("usage"), dict):
                     usage_body = chunk
+
+        try:
+            await _consume_stream(payload)
         except NewApiError as exc:
-            LOGGER.warning("New API chat stream failed", extra={"operation_id": operation_id})
-            raise ExternalDependencyError(
-                "new_api_stream",
-                operation_id,
-                retryable=exc.retryable,
-                status_code=exc.status_code or None,
-            ) from exc
+            if (
+                apply_cache_control
+                and exc.status_code == 400
+                and not content_parts
+                and not reasoning_parts
+                and not calls
+            ):
+                LOGGER.warning(
+                    "上游流式渠道拒绝了显式 cache_control 断点，自动回退为标准前缀流式请求",
+                    extra={"operation_id": operation_id, "model": model_config.get("model", "")},
+                )
+                fallback_payload = self._build_payload(
+                    messages=messages,
+                    tools=tools,
+                    model_config=model_config,
+                    stream=True,
+                    apply_cache_control=False,
+                )
+                try:
+                    await _consume_stream(fallback_payload)
+                except NewApiError as fallback_exc:
+                    LOGGER.warning(
+                        "New API 流式聊天请求回退后仍失败", extra={"operation_id": operation_id}
+                    )
+                    raise ExternalDependencyError(
+                        "new_api_stream",
+                        operation_id,
+                        retryable=fallback_exc.retryable,
+                        status_code=fallback_exc.status_code or None,
+                    ) from fallback_exc
+            else:
+                LOGGER.warning("New API 流式聊天请求失败", extra={"operation_id": operation_id})
+                raise ExternalDependencyError(
+                    "new_api_stream",
+                    operation_id,
+                    retryable=exc.retryable,
+                    status_code=exc.status_code or None,
+                ) from exc
         raw_calls = [calls[index] for index in sorted(calls)]
         parsed_calls = tuple(
             self._parse_tool_call(item) for item in raw_calls if isinstance(item, dict)
@@ -247,10 +364,11 @@ class NewApiModelAdapter(ProviderAdapter):
         tools: list[Any],
         model_config: dict[str, Any],
         stream: bool,
+        apply_cache_control: bool = False,
     ) -> dict[str, Any]:
         model = str(model_config.get("model", "")).strip()
         if not model:
-            raise ValueError("model_config.model must not be empty")
+            raise ValueError("model_config.model 不能为空")
         payload: dict[str, Any] = {
             "model": model,
             "messages": [cls._message_to_payload(message) for message in messages],
@@ -271,7 +389,46 @@ class NewApiModelAdapter(ProviderAdapter):
         ):
             if name in model_config:
                 payload[name] = model_config[name]
+        if apply_cache_control:
+            cls._apply_prompt_cache_control(payload)
         return payload
+
+    @staticmethod
+    def _apply_prompt_cache_control(payload: dict[str, Any]) -> None:
+        """按 Anthropic 兼容规范在稳定前缀末尾注入最多 3 个 ephemeral 缓存断点。
+
+        断点位置：
+        1. 最后一个 tool 定义末尾（缓存完整固定工具前缀）；
+        2. 连续前缀 system 消息的最后一条（缓存平台规则 + 会话指令 + 最新摘要）；
+        3. 末尾消息之前最近一条非空 user/assistant 历史消息（多步推理中缓存此前全部轮次）。
+        """
+        tools = payload.get("tools")
+        if isinstance(tools, list) and tools and isinstance(tools[-1], dict):
+            tools[-1]["cache_control"] = dict(_EPHEMERAL_CACHE_CONTROL)
+
+        raw_messages = payload.get("messages")
+        if not isinstance(raw_messages, list) or not raw_messages:
+            return
+
+        last_system_idx = -1
+        for idx, item in enumerate(raw_messages):
+            if isinstance(item, dict) and item.get("role") == "system":
+                last_system_idx = idx
+            else:
+                break
+        if last_system_idx >= 0:
+            _attach_message_cache_control(raw_messages[last_system_idx])
+
+        # 至少存在「稳定历史 + 当前尾消息」两条非 system 消息时，为倒数历史锚定断点。
+        if len(raw_messages) - 1 > last_system_idx + 1:
+            for idx in range(len(raw_messages) - 2, last_system_idx, -1):
+                candidate = raw_messages[idx]
+                if not isinstance(candidate, dict):
+                    continue
+                if candidate.get("role") not in {"user", "assistant"}:
+                    continue
+                if _attach_message_cache_control(candidate):
+                    break
 
     @staticmethod
     def _message_to_payload(message: ModelMessage) -> dict[str, Any]:
@@ -316,17 +473,18 @@ class NewApiModelAdapter(ProviderAdapter):
     @staticmethod
     def _tool_to_payload(tool: Any) -> dict[str, Any]:
         if isinstance(tool, dict):
-            if tool.get("type") == "function":
-                return tool
-            if "parameters" in tool:
-                return {"type": "function", "function": tool}
-            return tool
+            normalized = _canonicalize_json(tool)
+            if normalized.get("type") == "function":
+                return dict(normalized)
+            if "parameters" in normalized:
+                return {"type": "function", "function": normalized}
+            return dict(normalized)
         return {
             "type": "function",
             "function": {
                 "name": getattr(tool, "name", ""),
                 "description": getattr(tool, "description", ""),
-                "parameters": getattr(tool, "input_schema", {}),
+                "parameters": _canonicalize_json(getattr(tool, "input_schema", {})),
             },
         }
 

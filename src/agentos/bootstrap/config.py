@@ -99,6 +99,9 @@ class AppConfig:
     api_port: int = 8080
     worker_poll_interval_seconds: float = 1.0
     enable_token_streaming: bool = True
+    # 针对需要显式 cache_control 断点的渠道（如 Claude）自动注入前缀缓存标记；
+    # 其余自动前缀缓存模型（OpenAI/DeepSeek/Qwen/Gemini 等）保持标准请求形态。
+    enable_explicit_cache_control: bool = True
     log_level: str = "INFO"
     # Worker 进程角色：all=完整单进程（默认，兼容旧部署）；agent=只跑任务
     # 消费与恢复；execution=只跑 Execution 消费与恢复；control=只跑调度
@@ -234,6 +237,9 @@ class AppConfig:
                 minimum=0.01,
             ),
             enable_token_streaming=_read_bool(source, "AGENTOS_ENABLE_TOKEN_STREAMING", True),
+            enable_explicit_cache_control=_read_bool(
+                source, "AGENTOS_ENABLE_EXPLICIT_CACHE_CONTROL", True
+            ),
             log_level=source.get("AGENTOS_LOG_LEVEL", _DEFAULT_LOG_LEVEL).upper(),
             worker_role=source.get("AGENTOS_WORKER_ROLE", "all").lower(),
             execution_concurrency=_read_int(
