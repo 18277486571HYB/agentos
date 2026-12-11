@@ -248,6 +248,36 @@ async def run_worker(config: AppConfig) -> None:
 
         authorization_cache = AuthorizationSnapshotCache()
 
+        from agentos.application.sandbox_credential_service import SandboxCredentialService
+        from agentos.application.sandbox_service import SandboxService
+        from agentos.infrastructure.sandbox.engine import SandboxExecutionEngine
+        from agentos.infrastructure.sandbox.envelope_crypto import build_sandbox_cipher
+        from agentos.infrastructure.sandbox.runner import build_sandbox_runner
+        from agentos.infrastructure.tools.sandbox_tools import set_sandbox_service
+
+        sandbox_cipher = build_sandbox_cipher(
+            raw_master_key=config.sandbox_master_key,
+            environment=config.environment,
+        )
+        sandbox_credential_service = SandboxCredentialService(
+            uow_factory=typed_uow_factory,
+            cipher=sandbox_cipher,
+        )
+        sandbox_runner = build_sandbox_runner(
+            runtime_kind=config.sandbox_runtime,
+            docker_image=config.sandbox_docker_image,
+        )
+        sandbox_engine = SandboxExecutionEngine(
+            runner=sandbox_runner,
+            workspace_base_dir=config.sandbox_workspace_dir or None,
+        )
+        sandbox_service = SandboxService(
+            uow_factory=typed_uow_factory,
+            credential_service=sandbox_credential_service,
+            engine=sandbox_engine,
+        )
+        set_sandbox_service(sandbox_service)
+
         tool_executor, mcp_pool = _build_tool_executor(
             uow_factory=typed_uow_factory,
             artifact_storage_dir=config.artifact_storage_dir,
@@ -508,12 +538,21 @@ async def run_worker(config: AppConfig) -> None:
                 runner=run_blocking,
                 timeout_seconds=30.0,
             )
+            from agentos.application.execution_backends.sandbox import SandboxExecutionBackend
+
+            process_backend = SandboxExecutionBackend(
+                sandbox_service=sandbox_service,
+                artifact_store=execution_artifact_store,
+                default_timeout_seconds=config.sandbox_default_timeout_seconds,
+                default_memory_mb=config.sandbox_default_memory_mb,
+            )
             execution_handler = ExecutionHandler(
                 worker_id=worker_id,
                 uow_factory=typed_uow_factory,
                 lease_repo=execution_lease_repo,
                 inline_backend=inline_backend,
                 thread_backend=thread_backend,
+                process_backend=process_backend,
                 artifact_store=execution_artifact_store,
             )
             execution_consumer = RabbitMQConsumer(

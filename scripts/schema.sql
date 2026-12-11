@@ -618,6 +618,9 @@ CREATE POLICY tenant_isolation ON agent_settings
 -- ── subagent_delegations（Sub-Agent 委派调用树，含 RLS）──────────────────────
 \i src/agentos/infrastructure/postgres/sql/subagents_schema.sql
 
+-- ── tenant_credentials & sandbox_execution_audits（加密沙箱凭证与审计，含 RLS）
+\i src/agentos/infrastructure/postgres/sql/sandbox_schema.sql
+
 -- ── usage_idempotency_keys（计费幂等锁，不分区）──────────────────────────────
 \i src/agentos/infrastructure/postgres/sql/usage_idempotency_keys.sql
 

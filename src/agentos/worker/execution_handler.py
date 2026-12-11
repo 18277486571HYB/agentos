@@ -61,6 +61,7 @@ class ExecutionHandler:
         lease_repo: ExecutionLeaseRepository,
         inline_backend: ExecutionBackend,
         thread_backend: ExecutionBackend,
+        process_backend: ExecutionBackend | None = None,
         artifact_store: ExecutionArtifactStore | None = None,
         max_inline_result_chars: int = _MAX_INLINE_RESULT_CHARS,
     ) -> None:
@@ -72,6 +73,8 @@ class ExecutionHandler:
             ExecutionMode.INLINE: inline_backend,
             ExecutionMode.THREAD: thread_backend,
         }
+        if process_backend is not None:
+            self._backends[ExecutionMode.PROCESS] = process_backend
         self._artifact_store = artifact_store
         self._max_inline_result_chars = max_inline_result_chars
 

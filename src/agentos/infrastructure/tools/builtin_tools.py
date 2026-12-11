@@ -885,4 +885,5 @@ async def system_base64_decode(args: dict[str, Any], ctx: ToolInvocationContext)
 
 def register_all_builtin_tools() -> None:
     """触发所有 @register_tool 装饰器的注册（模块导入时已执行，此函数幂等）。"""
-    pass  # 模块级 @register_tool 在 import 时已经注册完毕
+    # 确保跨模块内置工具装饰器在启动时均完成注册
+    from agentos.infrastructure.tools import sandbox_tools  # noqa: F401

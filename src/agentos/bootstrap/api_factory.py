@@ -578,10 +578,22 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             status_guard=tenant_status_guard,
             exporter=TenantDataExportReader(pool_manager=tenant_pools),
         )
+        from agentos.application.sandbox_credential_service import SandboxCredentialService
+        from agentos.infrastructure.sandbox.envelope_crypto import build_sandbox_cipher
+
+        sandbox_cipher = build_sandbox_cipher(
+            raw_master_key=config.sandbox_master_key,
+            environment=config.environment,
+        )
+        sandbox_credential_service = SandboxCredentialService(
+            uow_factory=cast(Callable[[], UnitOfWork], app.state.container.uow_factory),
+            cipher=sandbox_cipher,
+        )
         app.state.container = replace(
             app.state.container,
             tenant_manager=tenant_manager,
             tenant_status_guard=tenant_status_guard,
+            sandbox_credential_service=sandbox_credential_service,
         )
         LOGGER.info(
             "租户管理服务已就绪（provisioner=%s）",
@@ -712,8 +724,10 @@ def create_app(
     app.include_router(plugins_router.router)
     app.include_router(skills_router.router)
     from agentos.interface.routes import memories as memories_router
+    from agentos.interface.routes import sandbox as sandbox_router
 
     app.include_router(memories_router.router)
+    app.include_router(sandbox_router.router)
     from agentos.interface.routes import tools as tools_router
 
     app.include_router(tools_router.router)

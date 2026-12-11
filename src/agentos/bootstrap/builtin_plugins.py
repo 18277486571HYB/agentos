@@ -32,6 +32,7 @@ from agentos.infrastructure.tools.history_tools import (
 )
 from agentos.infrastructure.tools.memory_tools import MEMORY_TOOLS
 from agentos.infrastructure.tools.ops_tools import OPS_TOOLS
+from agentos.infrastructure.tools.sandbox_tools import SANDBOX_TOOLS
 
 if TYPE_CHECKING:
     from agentos.domain.ports import UnitOfWork
@@ -413,6 +414,17 @@ _BUILTIN_PLUGINS = [
         ),
         "entry_endpoint": "inprocess://admin",
         "tools": ADMIN_TOOLS,
+    },
+    {
+        "name": "com.chatmov.builtin.sandbox",
+        "display_name": "企业加密沙箱",
+        "version": "1.0.0",
+        "description": (
+            "在隔离加密工作区运行脚本与敏感附件脱敏分析，"
+            "支持经 Egress Proxy 代理注密调用外部受限接口及任务结束 Crypto-Shredding"
+        ),
+        "entry_endpoint": "inprocess://sandbox",
+        "tools": SANDBOX_TOOLS,
     },
 ]
 

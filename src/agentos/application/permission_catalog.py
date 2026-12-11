@@ -92,6 +92,13 @@ API_RESOURCES: dict[str, tuple[str, dict[str, str]]] = {
             "update": "修改设置",
         },
     ),
+    "sandbox": (
+        "加密沙箱",
+        {
+            "read": "查询沙箱凭证与审计",
+            "update": "管理沙箱加密凭证",
+        },
+    ),
 }
 
 

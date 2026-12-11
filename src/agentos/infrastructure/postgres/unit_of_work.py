@@ -26,6 +26,7 @@ from agentos.infrastructure.postgres.artifact_repository import PostgresArtifact
 from agentos.infrastructure.postgres.authorization_snapshot_repository import (
     PostgresAuthorizationSnapshotRepository,
 )
+from agentos.infrastructure.postgres.credential_repository import PostgresCredentialRepository
 from agentos.infrastructure.postgres.event_chunk_repository import (
     PostgresEventChunkRepository,
 )
@@ -39,6 +40,7 @@ from agentos.infrastructure.postgres.operation_repository import PostgresOperati
 from agentos.infrastructure.postgres.outbox_repository import PostgresOutboxRepository
 from agentos.infrastructure.postgres.plugin_repository import PostgresPluginRepository
 from agentos.infrastructure.postgres.run_repository import PostgresRunRepository
+from agentos.infrastructure.postgres.sandbox_audit_repository import PostgresSandboxAuditRepository
 from agentos.infrastructure.postgres.session_repository import PostgresSessionRepository
 from agentos.infrastructure.postgres.settings_repository import PostgresSettingsRepository
 from agentos.infrastructure.postgres.skill_repository import PostgresSkillRepository
@@ -93,6 +95,8 @@ class PostgresUnitOfWork:
         self.skills: PostgresSkillRepository
         self.subagents: PostgresSubAgentRepository
         self.memories: PostgresMemoryRepository
+        self.credentials: PostgresCredentialRepository
+        self.sandbox_audits: PostgresSandboxAuditRepository
         self.settings: PostgresSettingsRepository
         self.admin_queries: PostgresAdminQueryRepository
 
@@ -126,6 +130,8 @@ class PostgresUnitOfWork:
         self.skills = PostgresSkillRepository(self._conn)
         self.subagents = PostgresSubAgentRepository(self._conn)
         self.memories = PostgresMemoryRepository(self._conn)
+        self.credentials = PostgresCredentialRepository(self._conn)
+        self.sandbox_audits = PostgresSandboxAuditRepository(self._conn)
         self.settings = PostgresSettingsRepository(self._conn)
         self.admin_queries = PostgresAdminQueryRepository(self._conn)
         return self

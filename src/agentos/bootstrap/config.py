@@ -218,6 +218,13 @@ class AppConfig:
     quota_max_inflight_tasks: int = _DEFAULT_QUOTA_MAX_INFLIGHT_TASKS
     approval_policy: str = _DEFAULT_APPROVAL_POLICY
     approval_timeout_seconds: int = _DEFAULT_APPROVAL_TIMEOUT_SECONDS
+    # 企业级加密执行沙箱（第一阶段）：运行时类型、信封主密钥、镜像、临时目录与配额。
+    sandbox_runtime: str = "subprocess"
+    sandbox_master_key: str = ""
+    sandbox_docker_image: str = "python:3.11-slim"
+    sandbox_workspace_dir: str = ""
+    sandbox_default_timeout_seconds: int = 30
+    sandbox_default_memory_mb: int = 512
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> AppConfig:
@@ -540,6 +547,29 @@ class AppConfig:
                 minimum=30,
                 maximum=86_400,
             ),
+            sandbox_runtime=(
+                source.get("AGENTOS_SANDBOX_RUNTIME", "subprocess").strip().lower() or "subprocess"
+            ),
+            sandbox_master_key=source.get("AGENTOS_SANDBOX_MASTER_KEY", ""),
+            sandbox_docker_image=(
+                source.get("AGENTOS_SANDBOX_DOCKER_IMAGE", "python:3.11-slim").strip()
+                or "python:3.11-slim"
+            ),
+            sandbox_workspace_dir=source.get("AGENTOS_SANDBOX_WORKSPACE_DIR", "").strip(),
+            sandbox_default_timeout_seconds=_read_int(
+                source,
+                "AGENTOS_SANDBOX_TIMEOUT_SECONDS",
+                30,
+                minimum=1,
+                maximum=300,
+            ),
+            sandbox_default_memory_mb=_read_int(
+                source,
+                "AGENTOS_SANDBOX_MEMORY_MB",
+                512,
+                minimum=64,
+                maximum=4096,
+            ),
         )
         config.validate()
         return config
@@ -550,6 +580,11 @@ class AppConfig:
             raise ConfigurationError(
                 f"AGENTOS_APPROVAL_POLICY 只允许 none / high_only / medium_up，"
                 f"当前为 {self.approval_policy!r}"
+            )
+        if self.sandbox_runtime not in ("subprocess", "docker", "gvisor", "firecracker"):
+            raise ConfigurationError(
+                "AGENTOS_SANDBOX_RUNTIME 只允许 subprocess / docker / gvisor / firecracker，"
+                f"当前为 {self.sandbox_runtime!r}"
             )
         if not self.environment.strip():
             raise ConfigurationError("AGENTOS_ENVIRONMENT must not be empty")

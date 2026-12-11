@@ -36,6 +36,7 @@ from agentos.domain.operation import Operation
 from agentos.domain.plugin import Plugin, PluginStatus
 from agentos.domain.ports_settings import SettingsRepository
 from agentos.domain.run import AgentRun, AgentStep
+from agentos.domain.sandbox import SandboxExecutionAudit, TenantCredential
 from agentos.domain.session import Session, SessionViewerScope
 from agentos.domain.skill import Skill, SkillResource, SkillResourceMeta, SkillStatus
 from agentos.domain.subagent import (
@@ -1062,6 +1063,50 @@ class MemoryRepository(Protocol):
 
 
 @runtime_checkable
+class CredentialRepository(Protocol):
+    """租户加密托管凭证持久化端口（仅存信封密文，不存明文）。"""
+
+    async def upsert(self, credential: TenantCredential) -> TenantCredential:
+        """创建或按 (tenant_id, name) 幂等轮换加密凭证。"""
+        ...
+
+    async def get_by_name(self, tenant_id: str, name: str) -> TenantCredential | None:
+        """按租户与凭证名称查询（含 revoked 供状态判定）。"""
+        ...
+
+    async def get_by_id(self, credential_id: uuid.UUID, tenant_id: str) -> TenantCredential | None:
+        """按 ID 与租户查询加密凭证。"""
+        ...
+
+    async def list_by_tenant(
+        self, tenant_id: str, *, include_revoked: bool = False
+    ) -> list[TenantCredential]:
+        """列出租户下的托管凭证。"""
+        ...
+
+    async def revoke(
+        self, credential_id: uuid.UUID, tenant_id: str, *, updated_at: datetime
+    ) -> bool:
+        """吊销指定凭证；命中并更新返回 True。"""
+        ...
+
+
+@runtime_checkable
+class SandboxAuditRepository(Protocol):
+    """沙箱执行审计持久化端口（append-only）。"""
+
+    async def record(self, audit: SandboxExecutionAudit) -> None:
+        """写入一条沙箱执行审计记录。"""
+        ...
+
+    async def list_by_tenant(
+        self, tenant_id: str, *, limit: int = 50, offset: int = 0
+    ) -> list[SandboxExecutionAudit]:
+        """分页列出租户沙箱执行审计，按时间倒序。"""
+        ...
+
+
+@runtime_checkable
 class OperationRepository(Protocol):
     """Operation 幂等账本持久化端口。
 
@@ -1293,6 +1338,8 @@ class UnitOfWork(Protocol):
     skills: SkillRepository
     subagents: SubAgentRepository
     memories: MemoryRepository
+    credentials: CredentialRepository
+    sandbox_audits: SandboxAuditRepository
     settings: SettingsRepository
     outbox: OutboxPort
     admin_queries: AdminQueryRepository
