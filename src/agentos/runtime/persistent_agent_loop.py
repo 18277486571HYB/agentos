@@ -47,6 +47,7 @@ from agentos.domain.errors import (
 )
 from agentos.domain.event import AgentEvent, EventType
 from agentos.domain.execution import ExecutionStatus
+from agentos.domain.hooks import SessionHooksConfig, parse_session_hooks
 from agentos.domain.inline_attachment import InlineAttachment
 from agentos.domain.loop import (
     DeltaKind,
@@ -69,6 +70,11 @@ from agentos.domain.tool_authorization import SYSTEM_CODE
 from agentos.domain.usage import UsageCategory, UsageRecord
 from agentos.prompts import load_base_agent_prompt
 from agentos.runtime.context import AgentContext
+from agentos.runtime.hook_evaluator import (
+    apply_after_tool,
+    evaluate_before_finish,
+    evaluate_before_tool,
+)
 from agentos.runtime.loop import AgentLoop
 from agentos.runtime.skill_loader import (
     SKILL_GREP_RESOURCES_NAME,
@@ -544,10 +550,11 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         # 解析失败不阻断执行：回落到 Catalog 全集 + 关闭原生图片，逻辑保持安全失败。
         settings = await self._resolve_settings(tenant_id)
 
-        # 1. 加载 Session 中保存的通用 Agent 配置与 Sub-Agent 层级元数据
+        # 1. 加载 Session 中保存的通用 Agent 配置、Hooks 与 Sub-Agent 层级元数据
         agent_config, session_user_id, loop_config, subagent_meta = await self._load_agent_config(
             session_id=session_id, tenant_id=tenant_id
         )
+        session_hooks = parse_session_hooks(agent_config.get("hooks"))
         raw_depth = subagent_meta.get("spawn_depth", 0)
         spawn_depth = (
             int(raw_depth) if isinstance(raw_depth, int) and not isinstance(raw_depth, bool) else 0
@@ -624,6 +631,10 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         execution_error: BaseException | None = None
         tool_diagnostics = ToolLoopDiagnostics()
         repeat_detected = False
+        # 生命周期 Hook 状态：记录本 Task 已成功执行的工具集合与验收打回次数、临时纠偏提示。
+        succeeded_tools: set[str] = set()
+        finish_gate_retries = 0
+        runtime_nudges: list[str] = []
         # 本轮是否因等待人工审批而挂起：决定 AgentRun 的收尾状态。
         approval_requested = False
         # 检索命中的工具名。初始为 None：只有真的触发预算截断时才从事件流重建，
@@ -728,6 +739,14 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     images_tokens=images_tokens,
                     event_cache=session_events_cache,
                 )
+                for cached_ev in session_events_cache:
+                    if (
+                        cached_ev.task_id == task_id
+                        and cached_ev.event_type == EventType.TOOL_RESULT
+                    ):
+                        done_tool = cached_ev.payload.get("tool_name")
+                        if isinstance(done_tool, str) and done_tool:
+                            succeeded_tools.add(done_tool)
 
                 # 如果上一轮已经把 assistant 的 tool_calls 写入事件，但 Worker 在
                 # 写 TOOL_RESULT 前崩溃，ContextEngine 会把这些调用标成 pending。
@@ -765,6 +784,8 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                             spawn_depth=spawn_depth,
                             root_task_id=root_task_uuid,
                             root_session_id=root_session_uuid,
+                            session_hooks=session_hooks,
+                            succeeded_tools=succeeded_tools,
                         )
                     except _ApprovalRequested as pending:
                         # 恢复路径再次命中需审批的调用（批次里还有未批准的）：
@@ -806,15 +827,24 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 # model_config 显式写了 max_tokens 时才以用户值为准（历史兼容）。
                 # 不写进 Session 配置，避免把运行策略悄悄持久化成模型参数。
                 model_config_value.setdefault("max_tokens", loop_config.max_tokens_per_step)
-                inference_messages = ctx.message_list
+                inference_messages = list(ctx.message_list)
+                # 注入临时运行时纠偏提示（死循环提醒 / before_finish 验收打回意见），
+                # 仅在当步生效，不污染长期对话历史。
+                if runtime_nudges:
+                    for nudge in runtime_nudges:
+                        inference_messages.append(
+                            ModelMessage(role=MessageRole.SYSTEM, content=nudge)
+                        )
+                    runtime_nudges.clear()
                 # 原生图片只在本次任务的首次推理轮次附带：图片已在首轮进入事件流，
                 # 后续轮次重复发送只会重复计费并挤占上下文。
                 if native_images and not images_stripped and steps_executed == 0:
                     inference_messages = self._attach_native_images(
                         inference_messages, native_images
                     )
+                effective_model_config = dict(agent_config["model_config"])
                 try:
-                    response = await self._inference_attempt(
+                    response, effective_model_config = await self._inference_with_fallback(
                         messages=inference_messages,
                         tools=tools,
                         model_config=model_config_value,
@@ -825,6 +855,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                         task_id=task_id,
                         run_id=run.id,
                         step_index=steps_executed,
+                        allow_request_shape_bubble=bool(native_images and not images_stripped),
                     )
                 except _LoopCancelled:
                     finish_reason = "cancelled"
@@ -850,7 +881,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                                 "status_code": infer_exc.status_code,
                             },
                         )
-                        retry_messages = ctx.message_list + [
+                        retry_messages = inference_messages + [
                             ModelMessage(
                                 role=MessageRole.SYSTEM,
                                 content=self._image_rejected_note(
@@ -859,7 +890,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                             )
                         ]
                         try:
-                            response = await self._inference_attempt(
+                            response, effective_model_config = await self._inference_with_fallback(
                                 messages=retry_messages,
                                 tools=tools,
                                 model_config=model_config_value,
@@ -870,6 +901,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                                 task_id=task_id,
                                 run_id=run.id,
                                 step_index=steps_executed,
+                                allow_request_shape_bubble=False,
                             )
                         except _LoopCancelled:
                             finish_reason = "cancelled"
@@ -894,7 +926,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     finish_reason = "cancelled"
                     break
 
-                # 写入 MODEL_RESPONSE 事件和本轮 Step
+                # 写入 MODEL_RESPONSE 事件和本轮 Step（记录实际完成推理的模型标识）
                 await self._persist_step(
                     run_id=run.id,
                     session_id=session_id,
@@ -902,7 +934,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     task_id=task_id,
                     step_index=steps_executed - 1,
                     response=response,
-                    model_config=dict(agent_config["model_config"]),
+                    model_config=effective_model_config,
                     agent_id=run.agent_id,
                     lease_worker_id=lease_worker_id,
                     fencing_token=fencing_token,
@@ -915,11 +947,31 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     repeat_count = tool_diagnostics.observe(response)
                     if repeat_count >= loop_config.repeat_tool_call_threshold:
                         repeat_detected = True
+                        breaker_at = (
+                            loop_config.repeat_tool_call_threshold
+                            + loop_config.repeat_tool_call_breaker_offset
+                        )
+                        if repeat_count >= breaker_at:
+                            finish_reason = "repeat_tool_call_breaker"
+                            error_message = (
+                                f"连续 {repeat_count} 步发出完全相同的工具调用，"
+                                "已触发死循环硬熔断（请调整参数或提示词后重试）"
+                            )
+                            LOGGER.error(
+                                "触发死循环硬熔断，强制终止任务",
+                                extra={
+                                    "task_id": str(task_id),
+                                    "repeat_count": repeat_count,
+                                    "breaker_at": breaker_at,
+                                },
+                            )
+                            break
                         LOGGER.warning(
-                            "检测到重复工具调用，继续执行但记录非收敛诊断",
+                            "检测到重复工具调用，已注入纠偏提示",
                             extra={
                                 "task_id": str(task_id),
                                 "repeat_count": repeat_count,
+                                "breaker_at": breaker_at,
                                 "tool_calls": [
                                     {
                                         "id": call.id,
@@ -930,10 +982,54 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                                 ],
                             },
                         )
+                        runtime_nudges.append(
+                            f"系统纠偏提醒：你已连续 {repeat_count} 次以完全相同的参数调用"
+                            "相同工具。请不要重复完全一致的调用，请更换查询条件/工具，"
+                            "或直接基于已掌握的事实完成作答；"
+                            f"若连续达到 {breaker_at} 次将触发熔断终止。"
+                        )
 
-                # 模型响应已持久化后：没有 tool_calls 代表 Agent 已得到最终答案；
-                # 有 tool_calls 则执行工具，工具结果/错误会在下一轮重新进入上下文。
+                # 模型响应已持久化后：没有 tool_calls 代表 Agent 准备提交最终答案；
+                # 若配置了 before_finish 确定性验收门禁，必须通过门禁才能结束任务。
                 if not response.has_tool_calls:
+                    if session_hooks.before_finish is not None:
+                        gate = session_hooks.before_finish
+                        gate_decision = evaluate_before_finish(
+                            gate,
+                            final_output=response.content,
+                            succeeded_tools=succeeded_tools,
+                        )
+                        if not gate_decision.allowed:
+                            if finish_gate_retries < gate.max_retries:
+                                finish_gate_retries += 1
+                                LOGGER.info(
+                                    "before_finish 验收门禁未通过，打回模型修正",
+                                    extra={
+                                        "task_id": str(task_id),
+                                        "retry": finish_gate_retries,
+                                        "max_retries": gate.max_retries,
+                                        "reason": gate_decision.reason,
+                                    },
+                                )
+                                runtime_nudges.append(
+                                    f"输出验收未通过（第 {finish_gate_retries}/{gate.max_retries}"
+                                    f" 次修正机会）：{gate_decision.reason}。"
+                                    "请严格补齐或修正后重新给出最终答复。"
+                                )
+                                continue
+                            if gate.on_exhausted == "allow":
+                                LOGGER.warning(
+                                    "before_finish 重试耗尽，按 on_exhausted=allow 策略放行",
+                                    extra={"task_id": str(task_id), "reason": gate_decision.reason},
+                                )
+                            else:
+                                finish_reason = "hook_rejected"
+                                error_message = f"输出验收门禁未通过：{gate_decision.reason}"
+                                LOGGER.warning(
+                                    "before_finish 重试耗尽，按 fail 策略拒绝交付",
+                                    extra={"task_id": str(task_id), "reason": gate_decision.reason},
+                                )
+                                break
                     finish_reason = "stop"
                     break
 
@@ -973,6 +1069,8 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                         spawn_depth=spawn_depth,
                         root_task_id=root_task_uuid,
                         root_session_id=root_session_uuid,
+                        session_hooks=session_hooks,
+                        succeeded_tools=succeeded_tools,
                     )
                 except _ApprovalRequested as pending:
                     # 高危工具等待人工审批：挂起调用的 Operation 保持 PENDING、
@@ -1362,7 +1460,9 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     event_cache=event_cache,
                 )
 
-            detached_engine = self._context_engine_factory(cast(EventStore, _DetachedEventStore()))
+            detached_engine = self._context_engine_factory(
+                cast("EventStore", _DetachedEventStore())
+            )
             if callable(getattr(detached_engine, "prepare_compression", None)) and callable(
                 getattr(detached_engine, "commit_compression_draft", None)
             ):
@@ -1573,6 +1673,93 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
             "你无法查看这些图片的像素内容，请不要臆测图片内容；"
             "如需用户补充信息，或确有必要，请直接向用户说明「当前模型无法查看该图片」。"
         )
+
+    async def _inference_with_fallback(
+        self,
+        *,
+        messages: list[ModelMessage],
+        tools: list[Any],
+        model_config: dict[str, Any],
+        loop_config: LoopConfig,
+        cancel_event: asyncio.Event,
+        tenant_id: str,
+        session_id: uuid.UUID,
+        task_id: uuid.UUID,
+        run_id: uuid.UUID,
+        step_index: int,
+        allow_request_shape_bubble: bool = False,
+    ) -> tuple[ModelResponse, dict[str, Any]]:
+        """带多路备用模型降级链的推理入口（超时或可重试故障自动切换备用模型）。"""
+        primary = str(model_config.get("model") or "").strip()
+        raw_cfg_fallbacks = model_config.get("fallback_models") or ()
+        cfg_fallbacks = (
+            [str(m).strip() for m in raw_cfg_fallbacks if isinstance(m, str) and m.strip()]
+            if isinstance(raw_cfg_fallbacks, (list, tuple))
+            else []
+        )
+        candidates = tuple(
+            dict.fromkeys([m for m in (primary, *cfg_fallbacks, *loop_config.fallback_models) if m])
+        )
+        if len(candidates) <= 1:
+            resp = await self._inference_attempt(
+                messages=messages,
+                tools=tools,
+                model_config=model_config,
+                loop_config=loop_config,
+                cancel_event=cancel_event,
+                tenant_id=tenant_id,
+                session_id=session_id,
+                task_id=task_id,
+                run_id=run_id,
+                step_index=step_index,
+            )
+            return resp, dict(model_config)
+
+        for idx, candidate_model in enumerate(candidates):
+            candidate_cfg = {**model_config, "model": candidate_model}
+            has_next = idx < len(candidates) - 1
+            try:
+                resp = await self._inference_attempt(
+                    messages=messages,
+                    tools=tools,
+                    model_config=candidate_cfg,
+                    loop_config=loop_config,
+                    cancel_event=cancel_event,
+                    tenant_id=tenant_id,
+                    session_id=session_id,
+                    task_id=task_id,
+                    run_id=run_id,
+                    step_index=step_index,
+                )
+                return resp, candidate_cfg
+            except _LoopCancelled:
+                raise
+            except DeadlineExceededError:
+                if not has_next:
+                    raise
+                LOGGER.warning(
+                    "模型推理超时，自动降级切换备用模型",
+                    extra={
+                        "task_id": str(task_id),
+                        "failed_model": candidate_model,
+                        "next_model": candidates[idx + 1],
+                    },
+                )
+            except ExternalDependencyError as exc:
+                if idx == 0 and allow_request_shape_bubble and self._is_request_shape_error(exc):
+                    raise
+                if not exc.retryable or not has_next:
+                    raise
+                LOGGER.warning(
+                    "模型服务限流或临时异常，自动降级切换备用模型",
+                    extra={
+                        "task_id": str(task_id),
+                        "failed_model": candidate_model,
+                        "next_model": candidates[idx + 1],
+                        "status_code": exc.status_code,
+                    },
+                )
+        raise ExternalDependencyError("model_provider", retryable=False)
 
     async def _inference_attempt(
         self,
@@ -1819,6 +2006,8 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         spawn_depth: int = 0,
         root_task_id: uuid.UUID | None = None,
         root_session_id: uuid.UUID | None = None,
+        session_hooks: SessionHooksConfig | None = None,
+        succeeded_tools: set[str] | None = None,
     ) -> list[str]:
         """并发执行所有工具调用，每次调用前写 Operation PENDING，完成后更新终态。
 
@@ -1866,6 +2055,8 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                 spawn_depth=spawn_depth,
                 root_task_id=root_task_id,
                 root_session_id=root_session_id,
+                session_hooks=session_hooks,
+                succeeded_tools=succeeded_tools,
             )
             for index, tc in enumerate(tool_calls)
             if tc.id not in completed_ids
@@ -1921,6 +2112,8 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
         spawn_depth: int = 0,
         root_task_id: uuid.UUID | None = None,
         root_session_id: uuid.UUID | None = None,
+        session_hooks: SessionHooksConfig | None = None,
+        succeeded_tools: set[str] | None = None,
     ) -> list[str]:
         """执行单个工具调用并持久化 Operation 和 TOOL_RESULT 事件。
 
@@ -1978,6 +2171,78 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     persisted_inv = await u_inv.events.append(invalid_event)
                     await self._publish_index_message(u_inv, persisted_inv)
                     await u_inv.commit()
+                return []
+
+        # before_tool 确定性生命周期钩子：在任何外部副作用或 Execution 提交前校验业务工具参数规则
+        if (
+            session_hooks is not None
+            and session_hooks.before_tool
+            and effective_call.tool_name not in _SKILL_TOOL_NAMES
+            and effective_call.tool_name != TOOL_SEARCH_NAME
+            and effective_call.tool_name not in SUBAGENT_TOOL_NAMES
+        ):
+            hook_decision = evaluate_before_tool(
+                session_hooks,
+                tool_name=effective_call.tool_name,
+                args=effective_call.args,
+            )
+            if not hook_decision.allowed:
+                blocked_op_id = f"op-{task_id}-{effective_call.id}"
+                blocked_op = Operation.create(
+                    operation_id=blocked_op_id,
+                    tenant_id=tenant_id,
+                    category=f"tool_call.{effective_call.tool_name}",
+                    intent=f"执行工具 {effective_call.tool_name}（step_index={step_index}）",
+                    metadata={
+                        "tool_call_id": effective_call.id,
+                        "tool_name": effective_call.tool_name,
+                    },
+                ).mark_failed(result_summary="blocked_by_before_tool_hook")
+                blocked_payload: dict[str, Any] = {
+                    "tool_call_id": effective_call.id,
+                    "tool_call_index": tool_call_index,
+                    "tool_name": effective_call.tool_name,
+                    "error": hook_decision.reason,
+                    "operation_id": blocked_op_id,
+                }
+                if invoked_via is not None:
+                    blocked_payload["invoked_via"] = invoked_via
+                blocked_event = AgentEvent.create(
+                    tenant_id=tenant_id,
+                    session_id=session_id,
+                    event_type=EventType.TOOL_ERROR,
+                    task_id=task_id,
+                    step_index=step_index,
+                    correlation_id=effective_call.id,
+                    payload=blocked_payload,
+                )
+                uow_hook = self._uow_factory()
+                async with uow_hook as u_hk:
+                    await self._lock_session_for_write(
+                        u_hk,
+                        session_id=session_id,
+                        tenant_id=tenant_id,
+                    )
+                    await self._lock_current_lease(
+                        u_hk,
+                        task_id=task_id,
+                        lease_worker_id=lease_worker_id,
+                        fencing_token=fencing_token,
+                    )
+                    existing_hk = await u_hk.operations.get(blocked_op_id, tenant_id)
+                    if existing_hk is None:
+                        await u_hk.operations.save(blocked_op)
+                    persisted_hk = await u_hk.events.append(blocked_event)
+                    await self._publish_index_message(u_hk, persisted_hk)
+                    await u_hk.commit()
+                LOGGER.warning(
+                    "before_tool 规则拦截工具调用",
+                    extra={
+                        "task_id": str(task_id),
+                        "tool_name": effective_call.tool_name,
+                        "reason": hook_decision.reason,
+                    },
+                )
                 return []
 
         # durable 判定先行：工具注册声明 durable 且 ExecutionClient 已注入时，
@@ -2234,13 +2499,22 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     "operation_id": operation_id,
                 }
             else:
-                final_op = op.mark_success(result_summary=result.output[:256])
+                final_output_text = result.output
+                if session_hooks is not None and session_hooks.after_tool:
+                    final_output_text, _ = apply_after_tool(
+                        session_hooks,
+                        tool_name=effective_call.tool_name,
+                        output=final_output_text,
+                    )
+                if succeeded_tools is not None:
+                    succeeded_tools.add(effective_call.tool_name)
+                final_op = op.mark_success(result_summary=final_output_text[:256])
                 event_type = EventType.TOOL_RESULT
                 event_payload = {
                     "tool_call_id": effective_call.id,
                     "tool_call_index": tool_call_index,
                     "tool_name": effective_call.tool_name,
-                    "output": result.output,
+                    "output": final_output_text,
                     "operation_id": operation_id,
                 }
                 if discovered:

@@ -111,6 +111,8 @@ class SettingsDefaults:
             "context_retrieval_top_k": base.context_retrieval_top_k,
             "context_recent_window": base.context_recent_window,
             "repeat_tool_call_threshold": base.repeat_tool_call_threshold,
+            "repeat_tool_call_breaker_offset": base.repeat_tool_call_breaker_offset,
+            "fallback_models": list(base.fallback_models),
             "tool_injection_budget_bytes": base.tool_injection_budget_bytes,
             "tool_search_top_k": base.tool_search_top_k,
             "context_summary_budget_tokens": base.context_summary_budget_tokens,

@@ -31,6 +31,8 @@ MAX_CONTEXT_SUMMARY_INPUT_TOKENS = 2_000_000
 MAX_CONTEXT_RETRIEVAL_TOP_K = 50
 MAX_CONTEXT_RECENT_WINDOW = 200
 MAX_REPEAT_TOOL_CALL_THRESHOLD = 50
+MAX_REPEAT_BREAKER_OFFSET = 10
+MAX_FALLBACK_MODELS = 5
 MAX_TOOL_INJECTION_BUDGET_BYTES = 1_048_576
 MAX_TOOL_SEARCH_TOP_K = 50
 MAX_CONTEXT_SUMMARY_BUDGET_TOKENS = 64_000
@@ -281,6 +283,11 @@ class LoopConfig:
     context_retrieval_top_k: int = 10
     context_recent_window: int = 20
     repeat_tool_call_threshold: int = 3
+    # 死循环硬熔断余量：连续重复达到 threshold 时注入纠偏提示，
+    # 达到 threshold + repeat_tool_call_breaker_offset 时直接熔断终止任务。
+    repeat_tool_call_breaker_offset: int = 2
+    # 主模型遇到限流/临时故障/超时时的多路备用模型降级链（按序回退）。
+    fallback_models: tuple[str, ...] = ()
     # 工具定义注入预算：按序列化后的字节数计，不用字符数近似 token。
     # 会话可用工具的总定义体积超过预算时，只注入能吃下的部分，其余由
     # ``tools.search`` 按关键词检索后追加；未超预算时全量注入，行为不变。
@@ -505,4 +512,27 @@ class LoopConfig:
             if not isinstance(model_name, str) or len(model_name) > MAX_SUBAGENT_MODEL_NAME_CHARS:
                 raise ValueError(
                     f"{field_name} 必须是长度不超过 {MAX_SUBAGENT_MODEL_NAME_CHARS} 的字符串"
+                )
+        if (
+            isinstance(self.repeat_tool_call_breaker_offset, bool)
+            or not 0 <= self.repeat_tool_call_breaker_offset <= MAX_REPEAT_BREAKER_OFFSET
+        ):
+            raise ValueError(
+                f"repeat_tool_call_breaker_offset 必须在 0..{MAX_REPEAT_BREAKER_OFFSET} 范围内，"
+                f"当前值：{self.repeat_tool_call_breaker_offset}"
+            )
+        if (
+            not isinstance(self.fallback_models, tuple)
+            or len(self.fallback_models) > MAX_FALLBACK_MODELS
+        ):
+            raise ValueError(f"fallback_models 最多支持 {MAX_FALLBACK_MODELS} 个备用模型")
+        for idx, fb_model in enumerate(self.fallback_models):
+            if (
+                not isinstance(fb_model, str)
+                or not fb_model.strip()
+                or len(fb_model) > MAX_SUBAGENT_MODEL_NAME_CHARS
+            ):
+                raise ValueError(
+                    f"fallback_models[{idx}] 必须是非空且不超过 "
+                    f"{MAX_SUBAGENT_MODEL_NAME_CHARS} 字符的模型名"
                 )

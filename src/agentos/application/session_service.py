@@ -14,6 +14,7 @@ from agentos.application.session_access_policy import resolve_viewer_scope
 from agentos.application.skill_availability import resolve_session_skills
 from agentos.application.tool_authorization_service import assert_tools_allowed
 from agentos.domain.errors import ConflictError, ForbiddenError, NotFoundError
+from agentos.domain.hooks import HookConfigError, parse_session_hooks
 from agentos.domain.runtime_policy import RuntimePolicyError, parse_runtime_policy
 from agentos.domain.session import Session, SessionConfigLockedError, SessionStatus
 from agentos.domain.tool_authorization import SYSTEM_CODE
@@ -123,7 +124,8 @@ class SessionApplicationService:
         # 在这里返回明确的 409，而不是等任务跑起来才变成「执行异常」。
         try:
             parse_runtime_policy(config.get("runtime_policy"))
-        except RuntimePolicyError as exc:
+            parse_session_hooks(config.get("hooks"))
+        except (RuntimePolicyError, HookConfigError) as exc:
             raise ConflictError(str(exc)) from exc
 
     async def get_session(

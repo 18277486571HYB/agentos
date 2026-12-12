@@ -195,6 +195,10 @@ class CreateSessionRequest(_BaseDTO):
     runtime_policy: dict[str, Any] = Field(
         default_factory=dict, description="运行限制，例如 max_steps"
     )
+    hooks: dict[str, Any] | None = Field(
+        default=None,
+        description="会话级确定性生命周期 Hook 配置（before_tool / after_tool / before_finish）",
+    )
     title: str = Field(
         default="", max_length=MAX_SESSION_TITLE_CHARS, description="会话标题，可为空"
     )
@@ -225,6 +229,10 @@ class UpdateSessionConfigRequest(_BaseDTO):
     )
     runtime_policy: dict[str, Any] = Field(
         default_factory=dict, description="运行限制，例如 max_steps"
+    )
+    hooks: dict[str, Any] | None = Field(
+        default=None,
+        description="会话级确定性生命周期 Hook 配置（before_tool / after_tool / before_finish）",
     )
 
 

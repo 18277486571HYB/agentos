@@ -44,6 +44,7 @@ _FLOAT_FIELDS = frozenset(
 
 _nullable_int_fields = frozenset({"context_recent_tokens"})
 _STR_FIELDS = frozenset({"subagent_fast_model", "subagent_strong_model"})
+_STR_LIST_FIELDS = frozenset({"fallback_models"})
 
 _FIELD_NAMES = frozenset(field.name for field in fields(LoopConfig))
 
@@ -106,6 +107,17 @@ def _resolve(defaults: LoopConfig, values: dict[str, Any], name: str) -> int:
 
 
 def _coerce(key: str, value: Any) -> Any:
+    if key in _STR_LIST_FIELDS:
+        if value is None:
+            return ()
+        if not isinstance(value, (list, tuple)):
+            raise RuntimePolicyError(f"runtime_policy.{key} 必须是字符串列表")
+        items: list[str] = []
+        for idx, item in enumerate(value):
+            if not isinstance(item, str) or not item.strip():
+                raise RuntimePolicyError(f"runtime_policy.{key}[{idx}] 必须是非空字符串")
+            items.append(item.strip())
+        return tuple(dict.fromkeys(items))
     if key in _STR_FIELDS:
         if value is None:
             return ""

@@ -244,15 +244,18 @@ async def create_session(
     # 平台管理员机器令牌（Console 调试通道）不归属人类用户授权快照，跳过部门/角色范围校验。
     bypass_tool_scope = principal.is_machine and is_platform_admin(principal)
     try:
+        create_cfg: dict[str, Any] = {
+            "instructions": body.instructions,
+            "model_config": body.model_config_data,
+            "tool_names": body.tool_names,
+            "skill_names": body.skill_names,
+            "runtime_policy": body.runtime_policy,
+        }
+        if body.hooks is not None:
+            create_cfg["hooks"] = body.hooks
         session = await svc.create_session(
             tenant_id=principal.tenant_id,
-            config={
-                "instructions": body.instructions,
-                "model_config": body.model_config_data,
-                "tool_names": body.tool_names,
-                "skill_names": body.skill_names,
-                "runtime_policy": body.runtime_policy,
-            },
+            config=create_cfg,
             user_id=principal.user_id,
             title=body.title,
             bypass_tool_scope=bypass_tool_scope,
@@ -307,16 +310,19 @@ async def update_session_config(
     svc = _get_session_svc(request)
     bypass_tool_scope = principal.is_machine and is_platform_admin(principal)
     try:
+        update_cfg: dict[str, Any] = {
+            "instructions": body.instructions,
+            "model_config": body.model_config_data,
+            "tool_names": body.tool_names,
+            "skill_names": body.skill_names,
+            "runtime_policy": body.runtime_policy,
+        }
+        if body.hooks is not None:
+            update_cfg["hooks"] = body.hooks
         session = await svc.update_session_config(
             tenant_id=principal.tenant_id,
             session_id=session_id,
-            config={
-                "instructions": body.instructions,
-                "model_config": body.model_config_data,
-                "tool_names": body.tool_names,
-                "skill_names": body.skill_names,
-                "runtime_policy": body.runtime_policy,
-            },
+            config=update_cfg,
             user_id=principal.user_id,
             bypass_tool_scope=bypass_tool_scope,
         )
