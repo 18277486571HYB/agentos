@@ -200,9 +200,21 @@ class AppConfig:
     event_retention_days: int = _DEFAULT_EVENT_RETENTION_DAYS
     usage_retention_days: int = _DEFAULT_USAGE_RETENTION_DAYS
     usage_idempotency_retention_days: int = _DEFAULT_USAGE_IDEMPOTENCY_RETENTION_DAYS
-    # 产物存储目录：内置文档写入工具的落盘根目录（按租户/任务分目录）。
-    # 留空 = 不启用产物写入（document.write_* 工具回报不可用）。
+    # 产物存储：支持 local（受控本地目录）与 s3（兼容 S3/MinIO/OSS 对象存储）。
+    # local 模式下 artifact_storage_dir 留空表示不启用产物写入；
+    # s3 模式下需配置 s3_endpoint_url / s3_bucket / s3_access_key_id / s3_secret_access_key。
+    artifact_storage_backend: str = "local"
     artifact_storage_dir: str = _DEFAULT_ARTIFACT_STORAGE_DIR
+    s3_endpoint_url: str = ""
+    s3_public_endpoint_url: str = ""
+    s3_bucket: str = ""
+    s3_region: str = "us-east-1"
+    s3_access_key_id: str = ""
+    s3_secret_access_key: str = ""
+    s3_key_prefix: str = "artifacts"
+    s3_use_path_style: bool = True
+    s3_timeout_seconds: float = 30.0
+    s3_presign_expires_seconds: int = 300
     # 插件端点白名单（逗号分隔的主机名 / *.domain / *）；空表示只允许公网主机。
     plugin_endpoint_allowlist: tuple[str, ...] = ()
     # 插件上传后是否需要显式审批才能安装。
@@ -485,8 +497,23 @@ class AppConfig:
                 minimum=0,
                 maximum=36500,
             ),
+            artifact_storage_backend=(
+                source.get("AGENTOS_ARTIFACT_STORAGE_BACKEND", "local").strip().lower() or "local"
+            ),
             artifact_storage_dir=source.get(
                 "AGENTOS_ARTIFACT_STORAGE_DIR", _DEFAULT_ARTIFACT_STORAGE_DIR
+            ),
+            s3_endpoint_url=source.get("AGENTOS_S3_ENDPOINT_URL", "").strip(),
+            s3_public_endpoint_url=source.get("AGENTOS_S3_PUBLIC_ENDPOINT_URL", "").strip(),
+            s3_bucket=source.get("AGENTOS_S3_BUCKET", "").strip(),
+            s3_region=(source.get("AGENTOS_S3_REGION", "us-east-1").strip() or "us-east-1"),
+            s3_access_key_id=source.get("AGENTOS_S3_ACCESS_KEY_ID", "").strip(),
+            s3_secret_access_key=source.get("AGENTOS_S3_SECRET_ACCESS_KEY", ""),
+            s3_key_prefix=source.get("AGENTOS_S3_KEY_PREFIX", "artifacts").strip(),
+            s3_use_path_style=_read_bool(source, "AGENTOS_S3_USE_PATH_STYLE", True),
+            s3_timeout_seconds=_read_float(source, "AGENTOS_S3_TIMEOUT_SECONDS", 30.0, minimum=1.0),
+            s3_presign_expires_seconds=_read_int(
+                source, "AGENTOS_S3_PRESIGN_EXPIRES_SECONDS", 300, minimum=10, maximum=86_400
             ),
             plugin_endpoint_allowlist=_read_csv(
                 source,
@@ -576,6 +603,27 @@ class AppConfig:
 
     def validate(self) -> None:
         """校验进程启动前的不变量。"""
+        if self.artifact_storage_backend not in ("local", "s3"):
+            raise ConfigurationError(
+                "AGENTOS_ARTIFACT_STORAGE_BACKEND 只允许 local 或 s3，"
+                f"当前为 {self.artifact_storage_backend!r}"
+            )
+        if self.artifact_storage_backend == "s3":
+            missing_s3 = [
+                env_name
+                for env_name, val in (
+                    ("AGENTOS_S3_ENDPOINT_URL", self.s3_endpoint_url),
+                    ("AGENTOS_S3_BUCKET", self.s3_bucket),
+                    ("AGENTOS_S3_ACCESS_KEY_ID", self.s3_access_key_id),
+                    ("AGENTOS_S3_SECRET_ACCESS_KEY", self.s3_secret_access_key),
+                )
+                if not val.strip()
+            ]
+            if missing_s3:
+                raise ConfigurationError(
+                    "启用 S3 产物存储（AGENTOS_ARTIFACT_STORAGE_BACKEND=s3）时必须配置："
+                    + ", ".join(missing_s3)
+                )
         if self.approval_policy not in ("none", "high_only", "medium_up"):
             raise ConfigurationError(
                 f"AGENTOS_APPROVAL_POLICY 只允许 none / high_only / medium_up，"

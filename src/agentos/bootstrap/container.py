@@ -93,6 +93,8 @@ class ApplicationContainer:
     quota_service: Any | None = None
     # 企业级加密沙箱托管凭证治理服务。
     sandbox_credential_service: Any | None = None
+    # 产物存储统一读取器（支持 s3:// 与 file:// 平滑迁移）。
+    artifact_blob_reader: Any | None = None
 
 
 def build_container(config: AppConfig) -> ApplicationContainer:

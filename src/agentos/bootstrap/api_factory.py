@@ -232,6 +232,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings_listen_task = None
     authorization_bus = None
     authorization_listen_task = None
+    s3_client: Any = None
 
     LOGGER.info(
         "AgentOS 启动",
@@ -589,11 +590,42 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             uow_factory=cast(Callable[[], UnitOfWork], app.state.container.uow_factory),
             cipher=sandbox_cipher,
         )
+        from agentos.infrastructure.storage.s3_artifact_store import (
+            CompositeArtifactBlobReader,
+            S3ObjectClient,
+            S3StorageConfig,
+        )
+
+        if config.artifact_storage_backend == "s3":
+            s3_client = S3ObjectClient(
+                S3StorageConfig(
+                    endpoint_url=config.s3_endpoint_url,
+                    public_endpoint_url=config.s3_public_endpoint_url,
+                    bucket=config.s3_bucket,
+                    region=config.s3_region,
+                    access_key_id=config.s3_access_key_id,
+                    secret_access_key=config.s3_secret_access_key,
+                    key_prefix=config.s3_key_prefix,
+                    use_path_style=config.s3_use_path_style,
+                    timeout_seconds=config.s3_timeout_seconds,
+                    presign_expires_seconds=config.s3_presign_expires_seconds,
+                )
+            )
+            LOGGER.info("产物读取器已启用 S3 对象存储模式（bucket=%s）", config.s3_bucket)
+        artifact_blob_reader = (
+            CompositeArtifactBlobReader(
+                s3_client=s3_client,
+                local_root=config.artifact_storage_dir.strip() or None,
+            )
+            if (s3_client is not None or config.artifact_storage_dir.strip())
+            else None
+        )
         app.state.container = replace(
             app.state.container,
             tenant_manager=tenant_manager,
             tenant_status_guard=tenant_status_guard,
             sandbox_credential_service=sandbox_credential_service,
+            artifact_blob_reader=artifact_blob_reader,
         )
         LOGGER.info(
             "租户管理服务已就绪（provisioner=%s）",
@@ -652,6 +684,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         if _httpx_client is not None:
             await _httpx_client.aclose()
             LOGGER.info("httpx 客户端已关闭")
+        if s3_client is not None:
+            await s3_client.aclose()
+            LOGGER.info("S3 对象存储客户端已关闭")
 
 
 def create_app(

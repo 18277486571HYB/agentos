@@ -32,11 +32,16 @@ def _get_artifact_svc(request: Request) -> ArtifactApplicationService:
     container = request.app.state.container
     uow_factory = container.uow_factory
     storage_root = container.config.artifact_storage_dir.strip()
+    blob_reader = getattr(container, "artifact_blob_reader", None)
     if uow_factory is None:
         raise HTTPException(status_code=503, detail="数据库连接尚未就绪，请稍后重试")
-    if not storage_root:
+    if not storage_root and blob_reader is None:
         raise HTTPException(status_code=503, detail="产物存储未配置，暂不可读取文件")
-    return ArtifactApplicationService(uow_factory(), storage_root=storage_root)
+    return ArtifactApplicationService(
+        uow_factory(),
+        storage_root=storage_root,
+        blob_reader=blob_reader,
+    )
 
 
 @router.get(
@@ -108,6 +113,48 @@ async def get_artifact_content(
             "Cache-Control": "private, max-age=60",
         },
     )
+
+
+@router.get(
+    "/sessions/{session_id}/artifacts/{artifact_id}/download-url",
+    dependencies=[require_permission("agentos:api:artifact:read")],
+    summary="获取产物短期预签名下载链接（对象存储模式）",
+    description=(
+        "当产物存储在 S3/MinIO/OSS 时返回短期预签名下载 URL；本地文件模式请直接访问 /content。"
+    ),
+)
+async def get_artifact_download_url(
+    session_id: uuid.UUID,
+    artifact_id: uuid.UUID,
+    principal: PrincipalDep,
+    request: Request,
+    download: bool = False,
+) -> dict[str, object]:
+    svc = _get_artifact_svc(request)
+    expires = int(getattr(request.app.state.container.config, "s3_presign_expires_seconds", 300))
+    try:
+        artifact, url = await svc.get_download_url(
+            tenant_id=principal.tenant_id,
+            session_id=session_id,
+            artifact_id=artifact_id,
+            expires_seconds=expires,
+            download=download,
+        )
+    except NotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PolicyViolationError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    if artifact.status != ArtifactStatus.READY:
+        raise HTTPException(status_code=409, detail="产物尚未就绪或已失效")
+    if url is None:
+        raise HTTPException(
+            status_code=409, detail="当前产物为本地存储，请直接请求 /content 接口读取"
+        )
+    return {
+        "artifact_id": str(artifact.id),
+        "download_url": url,
+        "expires_in_seconds": expires,
+    }
 
 
 __all__ = ["router"]

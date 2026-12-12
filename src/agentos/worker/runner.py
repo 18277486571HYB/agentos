@@ -114,6 +114,7 @@ async def run_worker(config: AppConfig) -> None:
     authorization_listen_task: asyncio.Task[Any] | None = None
     http_client: Any = None
     es_client: Any = None
+    s3_client: Any = None
     task_consumer: Any = None
     index_consumer: EventIndexConsumer | None = None
     outbox_relay: OutboxRelay | None = None
@@ -278,9 +279,38 @@ async def run_worker(config: AppConfig) -> None:
         )
         set_sandbox_service(sandbox_service)
 
+        custom_sink_factory = None
+        if config.artifact_storage_backend == "s3":
+            from agentos.infrastructure.storage.s3_artifact_store import (
+                S3ArtifactSinkFactory,
+                S3ObjectClient,
+                S3StorageConfig,
+            )
+
+            s3_client = S3ObjectClient(
+                S3StorageConfig(
+                    endpoint_url=config.s3_endpoint_url,
+                    public_endpoint_url=config.s3_public_endpoint_url,
+                    bucket=config.s3_bucket,
+                    region=config.s3_region,
+                    access_key_id=config.s3_access_key_id,
+                    secret_access_key=config.s3_secret_access_key,
+                    key_prefix=config.s3_key_prefix,
+                    use_path_style=config.s3_use_path_style,
+                    timeout_seconds=config.s3_timeout_seconds,
+                    presign_expires_seconds=config.s3_presign_expires_seconds,
+                )
+            )
+            custom_sink_factory = S3ArtifactSinkFactory(
+                client=s3_client,
+                uow_factory=typed_uow_factory,
+            )
+            LOGGER.info("产物写入已启用 S3 对象存储模式（bucket=%s）", config.s3_bucket)
+
         tool_executor, mcp_pool = _build_tool_executor(
             uow_factory=typed_uow_factory,
             artifact_storage_dir=config.artifact_storage_dir,
+            artifact_sink_factory=custom_sink_factory,
             quota_limits_resolver=_quota_limits_resolver(settings_resolver),
             permission_cache=authorization_cache,
             settings_defaults=settings_defaults,
@@ -354,19 +384,28 @@ async def run_worker(config: AppConfig) -> None:
                 LOGGER.exception("Skill 检索索引启动重建失败（检索回落内存匹配）")
 
         from agentos.application.execution_service import ExecutionServiceClient
+        from agentos.application.ports.execution import ExecutionArtifactStore
         from agentos.infrastructure.storage.local_artifact_store import (
             LocalExecutionArtifactStore,
         )
 
-        # durable 附件与大结果走受管 Artifact 目录，避免大块 base64 / 输出塞进 JSONB。
-        execution_artifact_store = (
-            LocalExecutionArtifactStore(
+        # durable 附件与大结果走受管 Artifact 存储（优先 S3 对象存储，回落本地目录）。
+        execution_artifact_store: ExecutionArtifactStore | None = None
+        if s3_client is not None:
+            from agentos.infrastructure.storage.s3_artifact_store import (
+                S3ExecutionArtifactStore,
+            )
+
+            execution_artifact_store = S3ExecutionArtifactStore(
+                client=s3_client,
+                uow_factory=typed_uow_factory,
+                local_fallback_root=config.artifact_storage_dir.strip() or None,
+            )
+        elif config.artifact_storage_dir.strip():
+            execution_artifact_store = LocalExecutionArtifactStore(
                 root=config.artifact_storage_dir,
                 uow_factory=typed_uow_factory,
             )
-            if config.artifact_storage_dir.strip()
-            else None
-        )
 
         # durable 工具的执行客户端：Loop 提交 Execution 后挂起，完成通知再恢复。
         # 始终装配——是否走该路径由 tool_registry.execution_policy 决定，
@@ -782,6 +821,11 @@ async def run_worker(config: AppConfig) -> None:
                 await http_client.aclose()
             except Exception:
                 LOGGER.exception("关闭 HTTP 客户端失败")
+        if s3_client is not None:
+            try:
+                await s3_client.aclose()
+            except Exception:
+                LOGGER.exception("关闭 S3 对象存储客户端失败")
         if mcp_pool is not None:
             try:
                 await mcp_pool.close()
@@ -946,6 +990,7 @@ def _build_tool_executor(
     *,
     uow_factory: Callable[[], UnitOfWork],
     artifact_storage_dir: str,
+    artifact_sink_factory: Any | None = None,
     quota_limits_resolver: Callable[[str], Awaitable[Any]] | None = None,
     permission_cache: Any | None = None,
     settings_defaults: Any | None = None,
@@ -982,8 +1027,8 @@ def _build_tool_executor(
     set_admin_uow_factory(uow_factory)
     # 跨会话长期记忆工具同样按租户库查询与写入。
     set_memory_uow_factory(uow_factory)
-    sink_factory = None
-    if artifact_storage_dir.strip():
+    sink_factory = artifact_sink_factory
+    if sink_factory is None and artifact_storage_dir.strip():
         from agentos.infrastructure.storage.local_artifact_store import (
             LocalArtifactSinkFactory,
         )
@@ -993,8 +1038,8 @@ def _build_tool_executor(
             uow_factory=uow_factory,
         )
         LOGGER.info("产物写入已启用，存储目录=%s", artifact_storage_dir)
-    else:
-        LOGGER.info("未配置 AGENTOS_ARTIFACT_STORAGE_DIR，文档写入工具不启用")
+    elif sink_factory is None:
+        LOGGER.info("未配置产物存储后端，文档写入工具不启用")
 
     inprocess_executor = InProcessToolExecutor(
         InlineAttachmentResolverFactory(),

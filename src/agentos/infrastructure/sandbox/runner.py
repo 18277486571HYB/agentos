@@ -156,15 +156,25 @@ def _clip_output(text: str, limit: int) -> str:
     return text[:limit] + f"\n...[输出超出 {limit} 字符限制已截断]"
 
 
+_ENTRY_WRAPPER_CODE = (
+    "import os, runpy, sys\n"
+    "work_dir = os.environ.get('AGENTOS_WORKSPACE_DIR', '').strip()\n"
+    "if work_dir and work_dir not in sys.path:\n"
+    "    sys.path.insert(0, work_dir)\n"
+    "runpy.run_path('main.py', run_name='__main__')\n"
+)
+
+
 def _prepare_entry_scripts(
     *,
     request: SandboxExecRequest,
     workspace: EncryptedEphemeralWorkspace,
 ) -> str:
-    """在工作区写入安全辅助库与执行入口脚本，返回入口文件名。"""
+    """在工作区写入安全辅助库、隔离入口包装与业务脚本，返回入口文件名。"""
     workspace.write_work_file("agentos_sandbox_helper.py", _SANDBOX_HELPER_CODE)
     workspace.write_work_file("main.py", request.code)
-    return "main.py"
+    workspace.write_work_file("_agentos_entry.py", _ENTRY_WRAPPER_CODE)
+    return "_agentos_entry.py"
 
 
 def _minimal_env(

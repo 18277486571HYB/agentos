@@ -20,15 +20,23 @@ from agentos.domain.artifact import Artifact
 from agentos.domain.errors import NotFoundError, PolicyViolationError
 
 if TYPE_CHECKING:
+    from agentos.application.ports.artifact_storage import ArtifactBlobReader
     from agentos.domain.ports import UnitOfWork
 
 
 class ArtifactApplicationService:
     """聚合产物列表与内容读取用例的应用服务。"""
 
-    def __init__(self, uow: UnitOfWork, *, storage_root: str) -> None:
+    def __init__(
+        self,
+        uow: UnitOfWork,
+        *,
+        storage_root: str = "",
+        blob_reader: ArtifactBlobReader | None = None,
+    ) -> None:
         self._uow = uow
         self._storage_root = storage_root
+        self._blob_reader = blob_reader
 
     async def list_by_task(
         self,
@@ -44,6 +52,22 @@ class ArtifactApplicationService:
                 raise NotFoundError("Task", str(task_id))
             return await uow.artifacts.list_by_task(task_id, tenant_id)
 
+    async def _load_authorized_artifact(
+        self,
+        *,
+        tenant_id: str,
+        session_id: uuid.UUID,
+        artifact_id: uuid.UUID,
+    ) -> Artifact:
+        async with self._uow as uow:
+            artifact = await uow.artifacts.get(artifact_id, tenant_id)
+            if artifact is None:
+                raise NotFoundError("Artifact", str(artifact_id))
+            task = await uow.tasks.get(artifact.task_id, tenant_id)
+            if task is None or task.session_id != session_id:
+                raise NotFoundError("Artifact", str(artifact_id))
+        return artifact
+
     async def read_content(
         self,
         *,
@@ -52,13 +76,14 @@ class ArtifactApplicationService:
         artifact_id: uuid.UUID,
     ) -> tuple[Artifact, bytes]:
         """读取产物内容；返回元数据与文件字节。"""
-        async with self._uow as uow:
-            artifact = await uow.artifacts.get(artifact_id, tenant_id)
-            if artifact is None:
-                raise NotFoundError("Artifact", str(artifact_id))
-            task = await uow.tasks.get(artifact.task_id, tenant_id)
-            if task is None or task.session_id != session_id:
-                raise NotFoundError("Artifact", str(artifact_id))
+        artifact = await self._load_authorized_artifact(
+            tenant_id=tenant_id,
+            session_id=session_id,
+            artifact_id=artifact_id,
+        )
+        if self._blob_reader is not None:
+            content = await self._blob_reader.read_bytes(artifact)
+            return artifact, content
         path = self._resolve_path(artifact)
         try:
             # 产物可能很大，同步 read_bytes 会阻塞 API 事件循环；
@@ -67,6 +92,30 @@ class ArtifactApplicationService:
         except OSError as exc:
             raise NotFoundError("Artifact", str(artifact_id)) from exc
         return artifact, content
+
+    async def get_download_url(
+        self,
+        *,
+        tenant_id: str,
+        session_id: uuid.UUID,
+        artifact_id: uuid.UUID,
+        expires_seconds: int = 300,
+        download: bool = False,
+    ) -> tuple[Artifact, str | None]:
+        """签发短期预签名下载 URL；不支持预签名（如本地文件）时返回 (artifact, None)。"""
+        artifact = await self._load_authorized_artifact(
+            tenant_id=tenant_id,
+            session_id=session_id,
+            artifact_id=artifact_id,
+        )
+        if self._blob_reader is None:
+            return artifact, None
+        url = self._blob_reader.generate_presigned_url(
+            artifact,
+            expires_seconds=expires_seconds,
+            download=download,
+        )
+        return artifact, url
 
     def _resolve_path(self, artifact: Artifact) -> Path:
         """把 storage_uri 解析为受管目录内的真实路径。"""
