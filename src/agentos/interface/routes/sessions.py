@@ -230,7 +230,8 @@ def _fallback_settings(request: Request) -> SettingsSnapshot:
     summary="创建 Session",
     description=(
         "为当前租户创建新的通用 Agent Session，初始状态为 `idle`。\n\n"
-        "- 请求体直接携带指令、模型和工具配置。\n"
+        "- `tool_names` 省略或为 `null` 时自动按当前用户权限挂载全部可用工具；"
+        "传入具体列表时按权限自动求交集，传 `[]` 表示纯对话不挂工具。\n"
         "- `tenant_id` 由认证令牌自动提取。"
     ),
     response_model=SessionResponse,
@@ -296,8 +297,8 @@ async def get_session(
     summary="更新 Session 运行配置",
     description=(
         "更新 Session 的指令、模型、工具与运行策略；标题与历史消息保持不变。"
-        "典型用途：老会话补齐新上线的内置工具。仅 IDLE 状态允许更新，"
-        "RUNNING/WAITING 期间返回 409。"
+        "`tool_names` 省略或为 `null` 时按当前用户权限挂载全部可用工具，"
+        "传入列表时自动求权限交集。仅 IDLE 状态允许更新，RUNNING/WAITING 期间返回 409。"
     ),
     response_model=SessionResponse,
 )

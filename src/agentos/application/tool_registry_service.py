@@ -21,6 +21,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from agentos.application.tool_authorization_service import filter_authorized_tool_entities
 from agentos.domain.errors import ConflictError, NotFoundError
 from agentos.domain.tool import Tool, ToolOrigin, ToolStatus, ToolStatusError
 
@@ -54,9 +55,39 @@ class ToolRegistryService:
         plugin: str | None = None,
         limit: int = 50,
         offset: int = 0,
+        authorized_only: bool = False,
+        user_id: str | None = None,
+        bypass_tool_scope: bool = False,
     ) -> ToolPage:
-        """列出本租户可见的工具（含平台内置），可按来源、状态、关键字与插件过滤。"""
+        """列出本租户可见的工具（含平台内置），支持按来源、状态、关键字、插件与当前用户权限过滤。"""
         async with self._uow_factory() as uow:
+            if authorized_only and user_id:
+                effective_status = status if status is not None else ToolStatus.ACTIVE
+                all_items = list(
+                    await uow.tools.list(
+                        tenant_id,
+                        origin=origin,
+                        status=effective_status,
+                        query=query,
+                        plugin=plugin,
+                        limit=500,
+                        offset=0,
+                    )
+                )
+                if bypass_tool_scope:
+                    filtered = [t for t in all_items if t.is_callable]
+                else:
+                    filtered = await filter_authorized_tool_entities(
+                        uow,
+                        tenant_id=tenant_id,
+                        user_id=user_id,
+                        tools=all_items,
+                    )
+                return ToolPage(
+                    items=filtered[offset : offset + limit],
+                    total=len(filtered),
+                )
+
             items = await uow.tools.list(
                 tenant_id,
                 origin=origin,

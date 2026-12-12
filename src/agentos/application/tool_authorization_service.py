@@ -20,12 +20,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
 from agentos.application.authorization_cache import AuthorizationSnapshotCache
 from agentos.application.authorization_context_judge import subject_allows_tool
 from agentos.domain.errors import ForbiddenError, InvalidArgumentError
+from agentos.domain.tool import Tool, ToolStatus
 from agentos.domain.tool_authorization import SYSTEM_CODE, ToolGrantAction
 
 if TYPE_CHECKING:
@@ -59,6 +60,102 @@ async def assert_tools_allowed(
             denials=denied,
             source="tool_authorization",
         )
+
+
+def _tool_required_permissions(tool: Tool) -> list[str]:
+    raw = tool.metadata.get("required_permissions")
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return [str(item) for item in raw if isinstance(item, str) and item.strip()]
+
+
+async def filter_authorized_tool_entities(
+    uow: UnitOfWork,
+    *,
+    tenant_id: str,
+    user_id: str,
+    tools: Sequence[Tool],
+) -> list[Tool]:
+    """按当前用户实时授权（启用状态 × 部门/角色范围 × 权限码）过滤并保序返回可用工具。"""
+    callable_unique: list[Tool] = []
+    seen_names: set[str] = set()
+    for tool in tools:
+        if not tool.is_callable or tool.name in seen_names:
+            continue
+        seen_names.add(tool.name)
+        callable_unique.append(tool)
+    if not callable_unique:
+        return []
+
+    candidate_names = [t.name for t in callable_unique]
+    allowed_names = await uow.tool_auth.authorized_names(
+        tenant_id, user_id, candidate_names, system_code=SYSTEM_CODE
+    )
+    scoped = [t for t in callable_unique if t.name in allowed_names]
+    if not scoped:
+        return []
+
+    needs_perm_check = any(_tool_required_permissions(t) for t in scoped)
+    if not needs_perm_check:
+        return scoped
+
+    snapshot_repo = getattr(uow, "authorization_snapshot", None)
+    if snapshot_repo is None:
+        return scoped
+    user_perms = frozenset(await snapshot_repo.user_permissions(tenant_id, SYSTEM_CODE, user_id))
+    return [t for t in scoped if set(_tool_required_permissions(t)).issubset(user_perms)]
+
+
+async def resolve_authorized_tools(
+    uow: UnitOfWork,
+    *,
+    tenant_id: str,
+    user_id: str,
+    requested_tool_names: list[str] | None,
+    bypass_tool_scope: bool = False,
+) -> list[str]:
+    """在写事务内解析并收敛会话工具清单：
+
+    - ``requested_tool_names is None``：自动查询当前租户全部启用工具（含内置与插件），
+      并按当前用户真实权限自动过滤挂载；
+    - ``requested_tool_names == []``：显式声明纯对话模式，不挂载任何业务工具；
+    - 非空列表：与用户真实权限求交集（保序去重），无权或已下线工具自动剔除。
+    """
+    if requested_tool_names is not None and not requested_tool_names:
+        return []
+
+    if requested_tool_names is None:
+        candidates = list(
+            await uow.tools.list(
+                tenant_id,
+                status=ToolStatus.ACTIVE,
+                limit=500,
+                offset=0,
+            )
+        )
+        ordered_candidates = candidates
+    else:
+        wanted = list(dict.fromkeys(requested_tool_names))
+        found = await uow.tools.list_by_names(wanted, tenant_id)
+        by_name = {tool.name: tool for tool in found}
+        ordered_candidates = [by_name[name] for name in wanted if name in by_name]
+
+    if bypass_tool_scope:
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for tool in ordered_candidates:
+            if tool.is_callable and tool.name not in seen:
+                seen.add(tool.name)
+                deduped.append(tool.name)
+        return deduped
+
+    authorized = await filter_authorized_tool_entities(
+        uow,
+        tenant_id=tenant_id,
+        user_id=user_id,
+        tools=ordered_candidates,
+    )
+    return [tool.name for tool in authorized]
 
 
 class ToolAuthorizationService:

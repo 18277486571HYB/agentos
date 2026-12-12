@@ -27,6 +27,7 @@ from agentos.domain.errors import ConflictError, NotFoundError
 from agentos.domain.tool import Tool, ToolOrigin, ToolStatus
 from agentos.interface.auth_deps import PrincipalDep, bound_tenant_id
 from agentos.interface.permission_guard import require_permission
+from agentos.interface.platform_auth import is_platform_admin
 
 router = APIRouter(prefix="/v1/tools", tags=["工具"])
 
@@ -133,10 +134,14 @@ async def list_tools(
     plugin: Annotated[
         str | None, Query(description="按插件过滤：插件 manifest_name，只返回该插件声明的工具")
     ] = None,
+    authorized_only: Annotated[
+        bool, Query(description="是否仅返回当前用户有权调用的已启用工具")
+    ] = False,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> ToolPageResponse:
     """列出本租户可见的工具清单（含平台内置工具）。"""
+    bypass_tool_scope = principal.is_machine and is_platform_admin(principal)
     page: ToolPage = await _get_service(request).list_tools(
         tenant_id=_bound_tenant_id(principal),
         origin=_parse_origin(origin),
@@ -145,6 +150,9 @@ async def list_tools(
         plugin=plugin,
         limit=limit,
         offset=offset,
+        authorized_only=authorized_only,
+        user_id=principal.user_id,
+        bypass_tool_scope=bypass_tool_scope,
     )
     return ToolPageResponse(items=[_to_response(t) for t in page.items], total=page.total)
 

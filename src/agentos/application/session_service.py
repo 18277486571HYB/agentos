@@ -12,8 +12,8 @@ from typing import TYPE_CHECKING, Any
 
 from agentos.application.session_access_policy import resolve_viewer_scope
 from agentos.application.skill_availability import resolve_session_skills
-from agentos.application.tool_authorization_service import assert_tools_allowed
-from agentos.domain.errors import ConflictError, ForbiddenError, NotFoundError
+from agentos.application.tool_authorization_service import resolve_authorized_tools
+from agentos.domain.errors import ConflictError, NotFoundError
 from agentos.domain.hooks import HookConfigError, parse_session_hooks
 from agentos.domain.runtime_policy import RuntimePolicyError, parse_runtime_policy
 from agentos.domain.session import Session, SessionConfigLockedError, SessionStatus
@@ -41,12 +41,13 @@ class SessionApplicationService:
         """创建 IDLE 状态的新通用 Agent Session。"""
         self._validate_config(config)
         async with self._uow as uow:
-            # 与写入同事务：判定与落库之间不会出现授权被撤销的竞态。
-            await self._validate_tools_for_session(
+            # 与写入同事务：按用户真实权限自动挂载全部可用工具（tool_names=None），
+            # 或按候选清单求权限交集，消除调用方预先查权拼列表的负担。
+            resolved_tools = await resolve_authorized_tools(
                 uow,
                 tenant_id=tenant_id,
                 user_id=user_id,
-                tool_names=list(config.get("tool_names") or []),
+                requested_tool_names=config.get("tool_names"),
                 bypass_tool_scope=bypass_tool_scope,
             )
             # skill_names 在同一事务内解析成版本锚定（name/version/
@@ -55,6 +56,7 @@ class SessionApplicationService:
             # 保留为展示口径。
             config = {
                 **config,
+                "tool_names": resolved_tools,
                 "skills": await resolve_session_skills(
                     uow,
                     tenant_id=tenant_id,
@@ -72,50 +74,15 @@ class SessionApplicationService:
         return session
 
     @staticmethod
-    async def _validate_tools_for_session(
-        uow: UnitOfWork,
-        *,
-        tenant_id: str,
-        user_id: str,
-        tool_names: list[str],
-        bypass_tool_scope: bool,
-    ) -> None:
-        """校验会话配置的工具列表。
-
-        - 普通用户与租户令牌：严格按部门/角色范围执行 ``assert_tools_allowed``；
-        - 平台管理员机器令牌（Console 调试通道）：不归属人类用户授权快照，跳过
-          部门/角色范围限制，但仍校验工具在注册表中存在且处于可调用状态。
-        """
-        if not bypass_tool_scope:
-            await assert_tools_allowed(
-                uow,
-                tenant_id=tenant_id,
-                user_id=user_id,
-                tool_names=tool_names,
-            )
-            return
-        wanted = list(dict.fromkeys(tool_names))
-        if not wanted:
-            return
-        found = await uow.tools.list_by_names(wanted, tenant_id)
-        callable_names = {tool.name for tool in found if tool.is_callable}
-        missing = tuple(name for name in wanted if name not in callable_names)
-        if missing:
-            raise ForbiddenError(
-                "以下工具不存在或已停用：「" + "、".join(missing) + "」",
-                denials=missing,
-                source="tool_authorization",
-            )
-
-    @staticmethod
     def _validate_config(config: dict[str, Any]) -> None:
         model = config.get("model_config") or {}
         if not isinstance(model, dict) or not model.get("provider") or not model.get("model"):
             raise ConflictError("config.model_config 必须包含 provider 和 model")
-        tools = config.get("tool_names", [])
-        bad_tool = any(not isinstance(name, str) or not name for name in tools)
-        if not isinstance(tools, list) or bad_tool:
-            raise ConflictError("config.tool_names 必须是非空字符串列表")
+        tools = config.get("tool_names")
+        if tools is not None:
+            bad_tool = any(not isinstance(name, str) or not name for name in tools)
+            if not isinstance(tools, list) or bad_tool:
+                raise ConflictError("config.tool_names 必须是非空字符串列表或 null")
         skills = config.get("skill_names", [])
         bad_skill = any(not isinstance(name, str) or not name for name in skills)
         if not isinstance(skills, list) or bad_skill:
@@ -157,16 +124,17 @@ class SessionApplicationService:
         """
         self._validate_config(config)
         async with self._uow as uow:
-            # 授权以操作者为准而不是会话创建者：变更配置的人必须自己有权使用这些工具。
-            await self._validate_tools_for_session(
+            # 授权以操作者为准而不是会话创建者：变更配置的人按其本人权限收敛工具集。
+            resolved_tools = await resolve_authorized_tools(
                 uow,
                 tenant_id=tenant_id,
                 user_id=user_id,
-                tool_names=list(config.get("tool_names") or []),
+                requested_tool_names=config.get("tool_names"),
                 bypass_tool_scope=bypass_tool_scope,
             )
             config = {
                 **config,
+                "tool_names": resolved_tools,
                 "skills": await resolve_session_skills(
                     uow,
                     tenant_id=tenant_id,

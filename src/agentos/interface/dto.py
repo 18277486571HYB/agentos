@@ -182,10 +182,13 @@ class CreateSessionRequest(_BaseDTO):
         alias="model_config",
         description="模型配置，必须包含 provider 和 model",
     )
-    tool_names: list[str] = Field(
-        default_factory=list,
+    tool_names: list[str] | None = Field(
+        default=None,
         max_length=MAX_SESSION_TOOL_NAMES,
-        description="本次会话允许使用的工具名称",
+        description=(
+            "可选：限定本次会话允许使用的工具子集；不传或传 null 时自动按当前用户权限"
+            "挂载全部可用工具，传 [] 表示纯对话不挂工具"
+        ),
     )
     skill_names: list[str] = Field(
         default_factory=list,
@@ -217,10 +220,13 @@ class UpdateSessionConfigRequest(_BaseDTO):
         alias="model_config",
         description="模型配置，必须包含 provider 和 model",
     )
-    tool_names: list[str] = Field(
-        default_factory=list,
+    tool_names: list[str] | None = Field(
+        default=None,
         max_length=MAX_SESSION_TOOL_NAMES,
-        description="本次会话允许使用的工具名称",
+        description=(
+            "可选：限定本次会话允许使用的工具子集；不传或传 null 时自动按当前用户权限"
+            "挂载全部可用工具，传 [] 表示纯对话不挂工具"
+        ),
     )
     skill_names: list[str] = Field(
         default_factory=list,
