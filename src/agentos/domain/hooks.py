@@ -114,6 +114,14 @@ class SessionHooksConfig:
     def is_empty(self) -> bool:
         return not self.before_tool and not self.after_tool and self.before_finish is None
 
+    def for_subagent(self) -> SessionHooksConfig:
+        """构造子 Agent 继承的 Hooks：保留工具级安检与脱敏，剥离主任务交卷验收门禁。"""
+        return SessionHooksConfig(
+            before_tool=self.before_tool,
+            after_tool=self.after_tool,
+            before_finish=None,
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "before_tool": [h.to_dict() for h in self.before_tool],

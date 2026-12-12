@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -27,6 +27,7 @@ from agentos.domain.errors import (
     PolicyViolationError,
 )
 from agentos.domain.event import AgentEvent, EventType
+from agentos.domain.hooks import parse_session_hooks
 from agentos.domain.loop import LoopConfig
 from agentos.domain.session import Session, SessionStatus
 from agentos.domain.subagent import (
@@ -212,6 +213,7 @@ class SubAgentService:
         requested_tool_names: list[str] | None = None,
         requested_skill_names: list[str] | None = None,
         max_steps: int | None = None,
+        parent_hooks: Mapping[str, Any] | None = None,
     ) -> SubAgentDelegation:
         """创建并入队一个子 Agent；同一 ``parent_tool_call_id`` 恢复重放时幂等返回。"""
         resolved_mode = mode if isinstance(mode, SubAgentMode) else SubAgentMode(str(mode))
@@ -289,20 +291,25 @@ class SubAgentService:
                 "spawn_depth": next_depth,
             }
 
+            inherited_hooks = parse_session_hooks(parent_hooks).for_subagent()
+            child_config: dict[str, Any] = {
+                "instructions": _build_child_instructions(
+                    role=clean_role,
+                    expected_output=expected_output,
+                    base_instructions=base_instructions,
+                ),
+                "model_config": child_model_config,
+                "tool_names": child_tools,
+                "skill_names": child_skills,
+                "skills": anchored_skills,
+                "runtime_policy": child_policy,
+            }
+            if not inherited_hooks.is_empty:
+                child_config["hooks"] = inherited_hooks.to_dict()
+
             child_session = Session.create(
                 tenant_id=tenant_id,
-                config={
-                    "instructions": _build_child_instructions(
-                        role=clean_role,
-                        expected_output=expected_output,
-                        base_instructions=base_instructions,
-                    ),
-                    "model_config": child_model_config,
-                    "tool_names": child_tools,
-                    "skill_names": child_skills,
-                    "skills": anchored_skills,
-                    "runtime_policy": child_policy,
-                },
+                config=child_config,
                 user_id=user_id,
                 title=f"[Sub-Agent] {clean_role}",
                 metadata={"subagent": subagent_meta},

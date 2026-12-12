@@ -15,7 +15,7 @@ import base64
 import json
 import logging
 import uuid
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
@@ -3532,6 +3532,8 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     if isinstance(raw_steps, int) and not isinstance(raw_steps, bool)
                     else None
                 )
+                raw_hooks = agent_config.get("hooks")
+                parent_hooks = dict(raw_hooks) if isinstance(raw_hooks, Mapping) else None
                 delegation = await svc.delegate_or_spawn(
                     tenant_id=tenant_id,
                     user_id=effective_user_id,
@@ -3556,6 +3558,7 @@ class PersistentAgentLoop(AgentLoop[PersistentLoopRequest, PersistentLoopResult]
                     requested_tool_names=req_tools,
                     requested_skill_names=req_skills,
                     max_steps=req_steps,
+                    parent_hooks=parent_hooks,
                 )
                 if mode == "delegate" and not delegation.status.is_terminal:
                     raise _SubAgentPending(
